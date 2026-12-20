@@ -96,7 +96,7 @@ func (s *Store) Status(profile string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	connected := p.Subject != "" && (p.ExpiresAt > s.now().Unix() || p.RefreshToken != "")
+	connected := !p.Refreshing && p.Subject != "" && (p.ExpiresAt > s.now().Unix() || p.RefreshToken != "")
 	return Status{ID: p.ID, Connected: connected, Enabled: connected && p.enabled()}, nil
 }
 
