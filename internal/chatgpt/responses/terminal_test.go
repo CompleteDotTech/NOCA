@@ -23,6 +23,7 @@ func TestPodmanTerminalEvidence(t *testing.T) {
 	if os.Getenv("NOCA_TEST_TERMINAL_PORT") == "" {
 		t.Skip("requires a disposable terminal controller")
 	}
+	t.Setenv("NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS", "4")
 	port, err := strconv.Atoi(os.Getenv("NOCA_TEST_TERMINAL_PORT"))
 	if err != nil || port < 1 || port > 65535 || os.Getenv("NOCA_AGENT_SERVICES__AUTH_TOKEN") == "" {
 		t.Fatal("configure a local terminal port and controller token")

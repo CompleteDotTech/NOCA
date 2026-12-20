@@ -103,6 +103,8 @@ func proofVolume(t *testing.T) string {
 
 func podmanAgent(t *testing.T, image string, upstream *syntheticUpstream) func(...string) agentResult {
 	t.Helper()
+	// The operator's host override takes precedence over the fixture's TOML.
+	t.Setenv("NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS", "4")
 	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "synthetic-controller-token")
 	name := proofVolume(t)
 	var stdout bytes.Buffer
