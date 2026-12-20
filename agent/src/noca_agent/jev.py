@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Coroutine
 from pathlib import Path
 from time import monotonic
@@ -18,7 +19,7 @@ from .jev_client import MAX_IMAGE_BYTES, MODEL, decide, validate_image
 from .visual_tools import select_artifact
 
 if TYPE_CHECKING:
-    from .executor import _RunHooks
+    from .executor import Observation, _RunHooks
 
 
 _T = TypeVar("_T")
@@ -26,6 +27,21 @@ _T = TypeVar("_T")
 
 class _PredictionBudgetReserved(Exception):
     """A pending Jev batch can no longer leave room for a prediction."""
+
+
+def _controller_digest(value: Any, path: str) -> str | None:
+    """Find the Computer Interaction image paired with this exact saved path."""
+    if isinstance(value, dict):
+        if value.get("screenshot") == path and isinstance(value.get("image"), dict):
+            return value["image"].get("sha256")
+        value = value.values()
+    elif not isinstance(value, list):
+        return None
+    for child in value:
+        digest = _controller_digest(child, path)
+        if digest is not None:
+            return digest
+    return None
 
 
 class JevContext:
@@ -47,13 +63,21 @@ class JevContext:
         cancel = self.hooks.cancel
         if cancel is None:
             return await operation
-        try:
-            self.check_cancel()
-        except BaseException:
-            operation.close()
-            raise
 
-        work = asyncio.create_task(operation)
+        caller = asyncio.current_task()
+
+        async def run() -> _T:
+            # A queued stop can arrive between creating this task and dispatch.
+            try:
+                if caller is not None and caller.cancelling():
+                    raise asyncio.CancelledError
+                self.check_cancel()
+            except BaseException:
+                operation.close()
+                raise
+            return await operation
+
+        work = asyncio.create_task(run())
         interrupted = asyncio.create_task(cancel.wait())
         try:
             await asyncio.wait((work, interrupted), return_when=asyncio.FIRST_COMPLETED)
@@ -64,7 +88,7 @@ class JevContext:
             interrupted.cancel()
             await asyncio.gather(work, interrupted, return_exceptions=True)
 
-    def _artifact(self, observation_id: str, artifact_index: int | None) -> tuple[int, Path]:
+    def _artifact(self, observation_id: str, artifact_index: int | None) -> tuple[int, Path, Observation]:
         self.check_cancel()
         observation = next((o for o in self.observations if o.id == observation_id), None)
         if observation is None or observation.tool not in {
@@ -77,21 +101,26 @@ class JevContext:
         if (image.parent != self.hooks.artifacts or image.stem != f"{observation_id}-{index}"
                 or observation.artifact_media_type(path) not in {"image/png", "image/jpeg"}):
             raise ModelRetry("Select a retained screenshot from this step.")
-        return index, image
+        return index, image, observation
 
     def artifact_index(self, observation_id: str, artifact_index: int | None = None) -> int:
         """Resolve the index of the chosen screenshot without opening it."""
-        index, _ = self._artifact(observation_id, artifact_index)
+        index, _, _ = self._artifact(observation_id, artifact_index)
         return index
 
     def image(self, observation_id: str, artifact_index: int | None = None) -> bytes:
         """Accept only an executor-created image from the current step."""
-        _, image = self._artifact(observation_id, artifact_index)
+        _, image, observation = self._artifact(observation_id, artifact_index)
         try:
             if image.is_symlink() or not image.is_file():
                 raise ValueError
             with image.open("rb") as handle:
                 raw = handle.read(MAX_IMAGE_BYTES + 1)
+            digest = getattr(observation, "artifact_sha256", {}).get(str(image))
+            if digest is None and observation.tool != "browser":
+                digest = _controller_digest(observation.result, str(image))
+            if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError
             validate_image(raw)
             return raw
         except (OSError, ValueError):
@@ -101,6 +130,10 @@ class JevContext:
         """One reserved request per batch. Leave room for the next executor turn."""
         self.check_cancel()
         hooks = self.hooks
+
+        if hooks.substeps >= hooks.substep_limit:
+            hooks.emit("jev_skipped", reason="substep_budget")
+            return None
 
         def budget_available() -> bool:
             local = hooks.limit is None or hooks.requests + 1 < hooks.limit

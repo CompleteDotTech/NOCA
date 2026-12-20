@@ -16,6 +16,17 @@ from noca_agent import jev_client
 from noca_agent.jev_client import decide, validate_image
 
 
+@pytest.mark.parametrize(("probability", "threshold", "expected"), [
+    (0.1, 0.9, True),
+    (0.33, 0.67, True),
+    (0.33000000000000007, 0.67, False),
+    (0, 1.0, True),
+    (1e-18, 1.0, False),
+])
+def test_confidently_negative(probability, threshold, expected):
+    assert jev_client.confidently_negative(probability, threshold) is expected
+
+
 def image(size=(400, 300), fmt="PNG"):
     output = BytesIO()
     Image.new("RGB", size, "red").save(output, fmt)
@@ -94,6 +105,19 @@ def test_bad_image_and_collisions_do_not_reserve():
     validate_image(image())
 
 
+def test_truncated_exif_is_rejected_before_reservation():
+    raw = BytesIO()
+    Image.new("RGB", (400, 300)).save(raw, "PNG", exif=b"II*\x00")
+    with pytest.raises(ValueError):
+        validate_image(raw.getvalue())
+
+    def unexpected(*args):
+        pytest.fail("unexpected reservation or request")
+
+    assert run(unexpected, {}, {"q": {"type": "noul"}}, images={"screen": raw.getvalue()},
+               reserve=unexpected) == (None, 0, 0)
+
+
 def test_reserve_exception_propagates():
     def reserve():
         raise RuntimeError("budget")
@@ -163,6 +187,24 @@ def test_normalization_rejects_apng_and_rotates_exif():
         return response({"q": {"type": "noul", "noul": 0.95}})
 
     assert run(handler, {}, {"q": {"type": "noul"}}, images={"screen": raw.getvalue()})[1:] == (9, 3)
+
+
+@pytest.mark.parametrize("transparent", [None, 32768])
+def test_preparation_preserves_grayscale_range_and_exact_transparency(transparent):
+    raw = BytesIO()
+    with Image.new("I;16", (400, 300)) as image16:
+        image16.putpixel((1, 0), 32768)
+        image16.putpixel((2, 0), 32769)
+        image16.putpixel((3, 0), 65535)
+        image16.save(raw, "PNG", transparency=transparent)
+
+    with Image.open(BytesIO(jev_client._prepare_image(raw.getvalue()))) as prepared:
+        assert prepared.mode == ("RGB" if transparent is None else "RGBA")
+        with prepared.convert("RGBA") as pixels:
+            assert pixels.getpixel((0, 0)) == (0, 0, 0, 255)
+            assert pixels.getpixel((1, 0)) == (128, 128, 128, 255 if transparent is None else 0)
+            assert pixels.getpixel((2, 0)) == (128, 128, 128, 255)
+            assert pixels.getpixel((3, 0)) == (255, 255, 255, 255)
 
 
 def test_rejects_compressed_or_ambiguous_responses():

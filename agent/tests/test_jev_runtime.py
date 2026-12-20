@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import hashlib
 from io import BytesIO
 import json
 import unittest
@@ -78,6 +79,12 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["event"] for e in self.audit], ["jev_request", "jev_response", "jev_skipped"])
         self.assertNotIn("private", json.dumps(self.audit))
 
+    async def test_no_submission_after_the_final_prediction_substep(self):
+        self.hooks.substeps = self.hooks.substep_limit
+        self.assertIsNone(await self.ctx.ask({}, self.questions))
+        self.assertEqual((self.requests, self.reserved, self.ctx.usage.requests), ([], [], 0))
+        self.assertEqual(self.audit[-1]["reason"], "substep_budget")
+
     async def test_sibling_reservations_are_checked_again_before_submission(self):
         # The other step reserves during the handoff to the cancellable task.
         availability = iter([True, False])
@@ -136,6 +143,25 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.hooks.cancel = None
         await self._assert_cancelled_request(asyncio.Task.cancel, asyncio.CancelledError)
 
+    async def test_caller_cancellation_during_handoff_prevents_submission(self):
+        request = asyncio.create_task(self.ctx.ask({}, self.questions))
+        asyncio.get_running_loop().call_soon(request.cancel)
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        self.assertEqual((self.requests, self.reserved, self.ctx.usage.requests), ([], [], 0))
+
+    async def test_step_cancellation_during_handoff_prevents_starting_read(self):
+        started = False
+
+        async def read():
+            nonlocal started
+            started = True
+
+        asyncio.get_running_loop().call_soon(self.cancel.set)
+        with self.assertRaises(_Interrupted):
+            await self.ctx.cancellable(read())
+        self.assertFalse(started)
+
     async def test_failed_read_drains_step_listener(self):
         tasks_before = asyncio.all_tasks()
 
@@ -168,5 +194,36 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.ctx.image(obs.id)
         obs.tool = "browser"
         latest.unlink()
+        with self.assertRaises(ModelRetry):
+            self.ctx.image(obs.id)
+
+    def test_replaced_screenshots_must_match_their_own_capture(self):
+        def screenshot(color):
+            with BytesIO() as buffer, Image.new("RGB", (280, 280), color) as image:
+                image.save(buffer, "PNG")
+                return buffer.getvalue()
+
+        first, last = screenshot("red"), screenshot("green")
+        paths = [self.hooks.artifacts / f"obs-2-{index}.png" for index in range(2)]
+        results = []
+        for path, raw in zip(paths, (first, last)):
+            path.write_bytes(raw)
+            results.append({"successor": {"screenshot": str(path), "image": {
+                "sha256": hashlib.sha256(raw).hexdigest(), "decoded_bytes": len(raw)}}})
+        obs = Observation("obs-2", "computer_action", "action", {"data": {"results": results}},
+                          [str(path) for path in paths])
+        self.hooks.observations.append(obs)
+        self.assertEqual(self.ctx.image(obs.id), last)
+        paths[0].write_bytes(last)
+        with self.assertRaises(ModelRetry):
+            self.ctx.image(obs.id, 0)
+        self.assertEqual(self.ctx.image(obs.id), last)
+
+        # Browser captures lack the Computer Interaction image descriptor.
+        obs.tool = "browser"
+        obs.result = {"screenshot": str(paths[1])}
+        obs.artifact_sha256 = {str(paths[1]): hashlib.sha256(last).hexdigest()}
+        self.assertEqual(self.ctx.image(obs.id), last)
+        paths[1].write_bytes(first)
         with self.assertRaises(ModelRetry):
             self.ctx.image(obs.id)
