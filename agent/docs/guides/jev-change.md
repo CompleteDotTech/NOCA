@@ -15,7 +15,12 @@ to ask whether that particular visible change occurred. Keep the condition
 specific and at most 500 characters.
 
 The tool compares decoded pixels locally using each image's display orientation.
-When the pixels differ, Jev assesses whether a change is meaningful or cosmetic
+It preserves 16-bit grayscale samples and treats a switch to or from this mode
+as a difference. Matching screens require no Jev request. Otherwise, the tool
+can send both screenshots and the optional condition in one request. Follow the
+[router setup](jev.md#host-setup) to enable image forwarding.
+
+Jev assesses whether a change is meaningful or cosmetic
 and, if requested, whether the specific change occurred. The result can be
 uncertain, including when Jev is unavailable. These are advisory assessments of
 retained images. They do not establish the current screen state, authorize an

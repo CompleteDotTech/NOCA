@@ -20,7 +20,7 @@ def png(color, *, compression=0, size=(2, 2)):
     return out.getvalue()
 
 
-def run(before, after, answers=None, **kwargs):
+def run(before, after, answers=None, *, threshold=0.9, **kwargs):
     images = {"first": before, "second": after}
     last_indices = {"first": 1, "second": 2}
 
@@ -33,7 +33,7 @@ def run(before, after, answers=None, **kwargs):
         return last_indices[identifier] if index is None else index
 
     ctx = SimpleNamespace(image=image, artifact_index=artifact_index,
-                          ask=AsyncMock(return_value=answers), threshold=0.9)
+                          ask=AsyncMock(return_value=answers), threshold=threshold)
     result = asyncio.run(tools(ctx)[0]("first", "second", **kwargs))
     return result, ctx
 
@@ -46,6 +46,33 @@ def test_identical_decoded_pixels_skip_jev():
     assert result["before_artifact_index"] == 1
     assert result["after_artifact_index"] == 2
     ctx.ask.assert_not_awaited()
+
+
+def test_identical_retained_bytes_do_not_require_another_decode(monkeypatch):
+    def unexpected_decode(*args):
+        pytest.fail("Identical, validated screenshots were decoded again")
+
+    monkeypatch.setattr("noca_agent.jev_change._open_image", unexpected_decode)
+    result, ctx = run(png("red"), png("red"))
+    assert result["change"] == "unchanged"
+    ctx.ask.assert_not_awaited()
+
+
+def test_high_bit_depth_and_partial_edge_tiles():
+    def gray(last_pixel, compression=0):
+        with Image.new("I;16", (519, 515), 1024) as image, BytesIO() as output:
+            image.putpixel((518, 514), last_pixel)
+            image.save(output, format="PNG", compress_level=compression)
+            return output.getvalue()
+
+    before = gray(1024)
+    result, ctx = run(before, gray(1024, compression=9))
+    assert result["change"] == "unchanged"
+    ctx.ask.assert_not_awaited()
+    for value in (1025, 64000):
+        result, ctx = run(before, gray(value))
+        assert result["change"] == "uncertain"
+        ctx.ask.assert_awaited_once()
 
 
 def test_comparison_respects_jpeg_orientation():
@@ -79,10 +106,33 @@ def test_differing_pixels_batch_questions_and_cite_sources():
     assert kwargs["images"] == {"before_screen": before, "after_screen": after}
 
 
-@pytest.mark.parametrize("probability, change, condition", [(0.1, "cosmetic", "no"), (0.9, "meaningful", "yes")])
-def test_confidence_boundary_is_inclusive(probability, change, condition):
+def test_compares_two_screens_from_one_action_batch(tmp_path):
+    from noca_agent.config import load_settings
+    from noca_agent.executor import Observation
+    from noca_agent.jev import JevContext
+
+    settings = load_settings(environ={"NOCA_AGENT_JEV__CHANGE": "true"})
+    paths = [tmp_path / f"obs-1-{i}.png" for i in range(2)]
+    paths[0].write_bytes(png("red"))
+    paths[1].write_bytes(png("blue"))
+    obs = Observation("obs-1", "computer_action", "batch", {}, list(map(str, paths)))
+    hooks = SimpleNamespace(clients=SimpleNamespace(settings=settings), observations=[obs],
+                            check_cancel=lambda: None, pause=None, artifacts=tmp_path)
+    ctx = JevContext(hooks, "computer_use", None)
+    ctx.ask = AsyncMock(return_value=None)
+    result = asyncio.run(ctx.tools()[0]("obs-1", "obs-1", before_artifact_index=0))
+    assert result["before_artifact_index"] == 0
+    assert result["after_artifact_index"] == 1
+    assert ctx.ask.await_args.kwargs["images"] == {"before_screen": png("red"), "after_screen": png("blue")}
+
+
+@pytest.mark.parametrize("threshold, probability, change, condition", [
+    (0.9, 0.1, "cosmetic", "no"), (0.9, 0.9, "meaningful", "yes"),
+    (0.93, 0.07, "cosmetic", "no"), (1.0, 1e-25, "uncertain", "uncertain"),
+])
+def test_confidence_boundary_is_inclusive(threshold, probability, change, condition):
     answers = {"meaningful": {"noul": probability}, "condition": {"noul": probability}}
-    result, _ = run(png("red"), png("blue"), answers, condition="Text changed")
+    result, _ = run(png("red"), png("blue"), answers, threshold=threshold, condition="Text changed")
     assert result["change"] == change
     assert result["condition_observed"] == condition
 

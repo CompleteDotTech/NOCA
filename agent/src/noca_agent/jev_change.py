@@ -7,22 +7,45 @@ from typing import Annotated
 from pydantic import Field
 from pydantic_ai import ModelRetry
 
-from .jev_client import _open_image
+from .jev_client import _open_image, confidently_negative
+
+
+def _tile_pixels(image, box) -> bytes:
+    with image.crop(box) as tile:
+        # Pillow clamps 16-bit gray values above 255 when converting to RGBA.
+        if tile.mode in {"I;16", "RGBA"}:
+            return tile.tobytes()
+        with tile.convert("RGBA") as rgba:
+            return rgba.tobytes()
 
 
 def _same_pixels(before: bytes, after: bytes) -> bool:
     """Compare orientation-corrected pixels, including alpha."""
+    # Both inputs have already been validated by the retained-image reader.
+    if before == after:
+        return True
     with _open_image(before) as first, _open_image(after) as second:
         if first.size != second.size:
             return False
-        return first.convert("RGBA").tobytes() == second.convert("RGBA").tobytes()
+        if "I;16" in (first.mode, second.mode) and (
+            first.mode != second.mode or first.info.get("transparency") != second.info.get("transparency")
+        ):
+            return False
+        # Bound temporary buffers and stop on the first difference, even on 4K screens.
+        width, height = first.size
+        for y in range(0, height, 512):
+            for x in range(0, width, 512):
+                box = (x, y, min(x + 512, width), min(y + 512, height))
+                if _tile_pixels(first, box) != _tile_pixels(second, box):
+                    return False
+        return True
 
 
 def _decision(answer: dict, threshold: float) -> str:
     probability = answer["noul"]
     if probability >= threshold:
         return "yes"
-    if 1 - probability >= threshold:
+    if confidently_negative(probability, threshold):
         return "no"
     return "uncertain"
 
