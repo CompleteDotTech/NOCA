@@ -129,10 +129,7 @@ class VisualCaptureService:
 
         # Preserve the admitted root's generation for a scoped display even
         # when the caller explicitly named that same output.
-        if isinstance(query.display_id, UnsetType) or (
-            root.descriptor.kind == RootKind.DISPLAY
-            and capabilities.platform_details.get("scoped_display_id") == query.display_id
-        ):
+        if isinstance(query.display_id, UnsetType) or "scoped_display_ids" in capabilities.platform_details:
             adapter_request = AdapterCaptureRequest(
                 context=context,
                 root=root,

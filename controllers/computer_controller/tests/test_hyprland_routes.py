@@ -20,7 +20,7 @@ from computer_controller.tests.test_hyprland_native import FakeHyprland
 POINT = {"point": {"space": "capture_px", "x": 10, "y": 10}}
 
 
-class HyprlandRoutesTests(unittest.TestCase):
+class HyprlandRouteFixture(unittest.TestCase):
     def setUp(self):
         self.desktop = FakeHyprland()
         tokens = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tokens"
@@ -49,6 +49,8 @@ class HyprlandRoutesTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["data"]
 
+
+class HyprlandRoutesTests(HyprlandRouteFixture):
     def test_diagnostics_use_only_the_scoped_wayland_backend(self):
         headers = {"Authorization": "Bearer diagnostics"}
         with patch("computer_controller.services.http_diagnostics.get_input_backend_status") as probe:

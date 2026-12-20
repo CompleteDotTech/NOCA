@@ -160,7 +160,9 @@ def _utc_timestamp() -> str:
 
 def hyprland_requested(env: Mapping[str, str]) -> bool:
     # A partial scope must fail closed, even when XWayland set DISPLAY.
-    return "NOCA_HYPRLAND_OUTPUT" in env or "NOCA_HYPRLAND_WORKSPACE" in env
+    return any(name in env for name in (
+        "NOCA_HYPRLAND_OUTPUT", "NOCA_HYPRLAND_WORKSPACE", "NOCA_HYPRLAND_TARGETS",
+    ))
 
 
 def resolve_desktop_resource_key(

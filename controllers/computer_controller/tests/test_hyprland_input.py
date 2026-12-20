@@ -76,7 +76,7 @@ class HyprlandInputTests(unittest.TestCase):
             **kwargs,
         )
         if bind:
-            self.executor.bind_preflight(self.context, 4, points=((10, 20),))
+            self.executor.bind_preflight(self.context, 4, display_id="DP-2", points=((10, 20),))
         self.executor.dispatch_pointer(self.session, request, self.trace)
 
     def keyboard(self, operation=KeyboardOperation.TYPE_TEXT, *, bind=True, **kwargs):
@@ -87,7 +87,7 @@ class HyprlandInputTests(unittest.TestCase):
             expected_focus_root_id=self.root_id, **kwargs,
         )
         if bind:
-            self.executor.bind_preflight(self.context, 4, "window")
+            self.executor.bind_preflight(self.context, 4, "window", display_id="DP-2")
         self.executor.dispatch_keyboard(self.session, request, self.trace)
 
     def test_move_then_click_uses_relative_coordinates_and_readback(self):
@@ -180,13 +180,13 @@ class HyprlandInputTests(unittest.TestCase):
         for update in ({"lease_id": "lease_old"}, {"physical_input_token_id": "stale"},
                        {"action_index": 2}):
             self.executor.bind_preflight(
-                self.context.model_copy(update=update), 4, points=((10, 20),)
+                self.context.model_copy(update=update), 4, display_id="DP-2", points=((10, 20),)
             )
             with self.assertRaises(RuntimeError):
                 self.pointer(bind=False)
         with self.assertRaises(RuntimeError):
             self.pointer(end_desktop_px=IntPoint(x=11, y=20))
-        self.executor.bind_preflight(self.context, 4, points=((10, 20),))
+        self.executor.bind_preflight(self.context, 4, display_id="DP-2", points=((10, 20),))
         with self.assertRaises(RuntimeError):
             self.keyboard(bind=False, text="test")
         self.context = self.context.model_copy(update={"physical_input_token_id": "foreign"})
@@ -210,7 +210,9 @@ class HyprlandInputTests(unittest.TestCase):
         text = "-M ctrl café 🐍"
         self.keyboard(text=text)
         self.tool.assert_called_once_with(("wtype", "-"), self.deadline, env=self.native.env, stdin=text.encode())
-        self.native.check_target.assert_called_once_with(self.deadline, focus="window", expected_provider_generation=4)
+        self.native.check_target.assert_called_once_with(
+            self.deadline, display_id="DP-2", focus="window", expected_provider_generation=4,
+        )
         self.assertNotIn(text, repr(vars(self.trace)))
         self.assertTrue(self.trace.provider_accepted)
         with self.assertRaises(RuntimeError):

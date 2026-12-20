@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 CompleteDotTech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Observe an explicitly selected, visible Hyprland workspace on one output."""
+"""Observe explicitly permitted, visible Hyprland workspaces by output."""
 
 from __future__ import annotations
 
@@ -44,6 +44,48 @@ class HyprlandUnavailable(LinuxNativeError):
         self.reason = reason
 
 
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("duplicate output")
+    return values
+
+
+def _targets(env: Mapping[str, str]) -> dict[str, frozenset[int]]:
+    """Parse the entire allowlist or disable the provider. Keep configured order."""
+    if "NOCA_HYPRLAND_TARGETS" in env:
+        if "NOCA_HYPRLAND_OUTPUT" in env or "NOCA_HYPRLAND_WORKSPACE" in env:
+            return {}
+        value = env["NOCA_HYPRLAND_TARGETS"]
+        if not isinstance(value, str) or len(value) > 65_536:
+            return {}
+        try:
+            raw = json.loads(value, object_pairs_hook=_unique_object)
+        except (ValueError, RecursionError):
+            return {}
+    else:
+        output = env.get("NOCA_HYPRLAND_OUTPUT")
+        workspace = env.get("NOCA_HYPRLAND_WORKSPACE")
+        if not isinstance(output, str) or not isinstance(workspace, str):
+            return {}
+        if not re.fullmatch("[1-9][0-9]{0,9}", workspace):
+            return {}
+        raw = {output: [int(workspace)]}
+    if not isinstance(raw, dict) or not 1 <= len(raw) <= 64:
+        return {}
+    targets = {}
+    for name, ids in raw.items():
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", name)
+            or not isinstance(ids, list) or not 1 <= len(ids) <= 256
+            or any(type(w) is not int or not 0 < w < 2**31 for w in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            return {}
+        targets[name] = frozenset(ids)
+    return targets
+
+
 def _integer(value: object) -> int:
     if type(value) is not int or abs(value) > 2**31 - 1:
         raise HyprlandUnavailable("invalid_hyprctl_response")
@@ -53,6 +95,7 @@ def _integer(value: object) -> int:
 @dataclass(frozen=True)
 class _Output:
     monitor: int
+    workspace: int
     display: NativeDisplay
     focused: bool
 
@@ -75,15 +118,13 @@ def _bounds(m: dict) -> NativeRect:
     return NativeRect(_integer(m["x"]), _integer(m["y"]), w, h)
 
 
-def _output(m: dict, workspace: int, monitors: list) -> _Output:
+def _output(m: dict, workspaces: frozenset[int], monitors: list, *, primary: bool) -> _Output | None:
+    if m["disabled"] is not False or m["dpmsStatus"] is not True or m["mirrorOf"] != "none":
+        return None
+    workspace = _integer(m["activeWorkspace"].get("id", 0))
     special = m["specialWorkspace"]
-    if (
-        m["disabled"] is not False or m["dpmsStatus"] is not True
-        or m["mirrorOf"] != "none"
-        or _integer(m["activeWorkspace"].get("id", 0)) != workspace
-        or special.get("id") or special["name"] or special.get("address")
-    ):
-        raise HyprlandUnavailable("hyprland_workspace_unavailable")
+    if workspace not in workspaces or special.get("id") or special["name"] or special.get("address"):
+        return None
     bounds = _bounds(m)
     for other in monitors:
         if other is m or other["disabled"] or not other["dpmsStatus"] or other["mirrorOf"] != "none":
@@ -93,9 +134,9 @@ def _output(m: dict, workspace: int, monitors: list) -> _Output:
             b.x < bounds.x + bounds.width and bounds.x < b.x + b.width
             and b.y < bounds.y + bounds.height and bounds.y < b.y + b.height
         ):
-            raise HyprlandUnavailable("overlapping_outputs")
+            return None
     return _Output(
-        _integer(m["id"]), NativeDisplay(m["name"], bounds, m["scale"], True),
+        _integer(m["id"]), workspace, NativeDisplay(m["name"], bounds, m["scale"], primary),
         m["focused"] is True,
     )
 
@@ -111,7 +152,10 @@ class HyprlandVisualNative:
     ) -> None:
         source = os.environ if env is None else env
         session = session_environment(source)
-        for name in ("NOCA_HYPRLAND_OUTPUT", "NOCA_HYPRLAND_WORKSPACE", "WAYLAND_SOCKET"):
+        for name in (
+            "NOCA_HYPRLAND_OUTPUT", "NOCA_HYPRLAND_WORKSPACE",
+            "NOCA_HYPRLAND_TARGETS", "WAYLAND_SOCKET",
+        ):
             if name in source:
                 session[name] = source[name]
         self._env = MappingProxyType(session)
@@ -121,13 +165,22 @@ class HyprlandVisualNative:
         self._closed = False
         self._scope = None
         self._generation = 0
-        self._output = self._env.get("NOCA_HYPRLAND_OUTPUT", "")
-        workspace = self._env.get("NOCA_HYPRLAND_WORKSPACE", "")
-        self._workspace = int(workspace) if re.fullmatch("[1-9][0-9]{0,9}", workspace) else 0
+        self._targets = _targets(self._env)
 
     @property
     def env(self) -> Mapping[str, str]:
         return self._env
+
+    @property
+    def default_display_id(self) -> str | None:
+        return next(iter(self._targets), None)
+
+    def _select(self, outputs: dict[str, _Output], display_id: str | None) -> _Output:
+        # Never fall back to another monitor when the default leaves scope.
+        name = self.default_display_id if display_id is None else display_id
+        if name is None or name not in outputs:
+            raise HyprlandUnavailable("display_not_found")
+        return outputs[name]
 
     def _checkpoint(self, deadline: int) -> None:
         if self._closed:
@@ -150,14 +203,13 @@ class HyprlandVisualNative:
             return data
         raise HyprlandUnavailable("invalid_hyprctl_response")
 
-    def _read(self, deadline: int) -> tuple[_Output, tuple]:
+    def _read(self, deadline: int) -> tuple[dict[str, _Output], tuple]:
         self._checkpoint(deadline)
         instance = self._env.get("HYPRLAND_INSTANCE_SIGNATURE")
         socket = self._env.get("WAYLAND_DISPLAY")
         if (
             _session_type(self._env) != "wayland" or not instance or not socket
-            or self._env.get("WAYLAND_SOCKET") or not 0 < self._workspace < 2**31
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", self._output)
+            or self._env.get("WAYLAND_SOCKET") or not self._targets
         ):
             raise HyprlandUnavailable("hyprland_scope_not_configured")
         if not all(
@@ -172,21 +224,33 @@ class HyprlandVisualNative:
         if len(matches) != 1 or _integer(matches[0]["pid"]) <= 0:
             raise HyprlandUnavailable("hyprland_instance_mismatch")
         monitors = self._query("monitors", deadline)
-        selected = [row for row in monitors if row.get("name") == self._output]
-        if len(selected) != 1:
-            raise HyprlandUnavailable("display_not_found")
-        output = _output(selected[0], self._workspace, monitors)
+        by_name = {m["name"]: m for m in monitors}
+        monitor_ids = {_integer(m["id"]) for m in monitors}
+        if len(by_name) != len(monitors) or len(monitor_ids) != len(monitors):
+            raise HyprlandUnavailable("ambiguous_outputs")
+        outputs = {}
+        for name, workspaces in self._targets.items():
+            if name not in by_name:
+                continue
+            output = _output(by_name[name], workspaces, monitors, primary=name == self.default_display_id)
+            if output is not None:
+                outputs[name] = output
+        if not outputs:
+            raise HyprlandUnavailable("hyprland_workspace_unavailable")
         # Never retain titles, serials or workspace names from other outputs.
         topology = tuple(sorted(
             (m["name"], m["id"], m["x"], m["y"], m["width"], m["height"],
              m["scale"], m["transform"], m["mirrorOf"], m["disabled"], m["dpmsStatus"])
             for m in monitors
         ))
-        return output, (matches[0]["pid"], topology)
+        # Distinguish even two permitted workspaces on the very same monitor.
+        # A focus change alone must not invalidate a pointer move across outputs.
+        active = tuple((name, output.workspace) for name, output in outputs.items())
+        return outputs, (matches[0]["pid"], topology, active)
 
-    def _observe(self, deadline: int, expected: int | None = None) -> _Output:
+    def _observe(self, deadline: int, expected: int | None = None) -> dict[str, _Output]:
         try:
-            output, scope = self._read(deadline)
+            outputs, scope = self._read(deadline)
         except HyprlandUnavailable:
             self._scope = None
             raise
@@ -200,7 +264,7 @@ class HyprlandVisualNative:
             self._scope = scope
         if expected is not None and self._generation != expected:
             raise HyprlandUnavailable("provider_generation_changed")
-        return output
+        return outputs
 
     def capabilities(self) -> NativeCapabilities:
         with self._lock:
@@ -209,11 +273,11 @@ class HyprlandVisualNative:
                 "wayland_backend": "hyprland",
                 "coordinate_unit": "logical_pixels",
                 "desktop_origin": "compositor_layout",
+                "scoped_display_ids": [],
             }
             reason = None
             try:
-                self._observe(self._clock() + 1_000_000_000)
-                details["scoped_display_id"] = self._output
+                details["scoped_display_ids"] = list(self._observe(self._clock() + 1_000_000_000))
             except HyprlandUnavailable as exc:
                 reason = exc.reason
                 details["unavailable_reason"] = reason
@@ -238,25 +302,32 @@ class HyprlandVisualNative:
         self, absolute_deadline_monotonic_ns: int, *, expected_provider_generation: int | None = None,
     ) -> NativeScreenGeometry:
         with self._lock:
-            display = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation).display
-            b = display.bounds
+            outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
+            displays = tuple(output.display for output in outputs.values())
+            left = min(d.bounds.x for d in displays)
+            top = min(d.bounds.y for d in displays)
+            width = max(d.bounds.x + d.bounds.width for d in displays) - left
+            height = max(d.bounds.y + d.bounds.height for d in displays) - top
             return NativeScreenGeometry(
-                b, (display,), OutputTransform(b.x, b.y, b.width, b.height)
+                NativeRect(left, top, width, height), displays,
+                OutputTransform(left, top, width, height),
             )
 
     def enumerate_roots_with_generation(
         self, *, absolute_deadline_monotonic_ns: int, include_transient: bool, pid: int | None,
     ) -> tuple[int, tuple[NativeRoot, ...]]:
         with self._lock:
-            output = self._observe(absolute_deadline_monotonic_ns)
-            root = NativeRoot(
-                provider_identity=f"hyprland-output:{output.monitor}:{self._workspace}",
-                surface_identity=f"hyprland:display:{self._output}",
+            outputs = self._observe(absolute_deadline_monotonic_ns)
+            if pid is not None:
+                return self._generation, ()
+            roots = tuple(NativeRoot(
+                provider_identity=f"hyprland-output:{output.monitor}:{output.workspace}",
+                surface_identity=f"hyprland:display:{name}",
                 surface_id=None, kind=RootKind.DISPLAY, title=None, app_name=None,
                 pid=None, process_generation=None, bounds=output.display.bounds,
                 active=True, focused=False, visible=True, minimized=False, transient=False,
-            )
-            return self._generation, (root,) if pid is None else ()
+            ) for name, output in outputs.items())
+            return self._generation, roots
 
     def _cursor(self, deadline: int) -> tuple[int, int]:
         pos = self._query("cursorpos", deadline)
@@ -267,10 +338,10 @@ class HyprlandVisualNative:
         for_motion: bool = False,
     ) -> tuple[int, int]:
         with self._lock:
-            output = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
+            outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
             position = self._cursor(absolute_deadline_monotonic_ns)
             # Relative movement needs a starting point even on another display.
-            if not for_motion and not output.display.bounds.contains(*position):
+            if not for_motion and not any(o.display.bounds.contains(*position) for o in outputs.values()):
                 raise HyprlandUnavailable("cursor_outside_display")
             return position
 
@@ -289,7 +360,7 @@ class HyprlandVisualNative:
             or window.get("acceptsInput") is not True or window.get("pinned", False) is not False
             or _integer(window.get("monitor")) != output.monitor
             or not isinstance(window.get("workspace"), dict)
-            or _integer(window["workspace"].get("id", 0)) != self._workspace
+            or _integer(window["workspace"].get("id", 0)) != output.workspace
         ):
             return None
         pid = _integer(window.get("pid"))
@@ -298,7 +369,7 @@ class HyprlandVisualNative:
             return None
         # Do not expose raw compositor addresses. A display can own keyboard
         # focus only while the same active client still belongs to this scope.
-        value = f"{self._generation}:{output.monitor}:{pid}:{stable}"
+        value = f"{self._generation}:{output.monitor}:{output.workspace}:{pid}:{stable}"
         identity = hashlib.blake2s(value.encode(), digest_size=16).hexdigest()
         return NativeRoot(
             provider_identity=f"hyprland-active:{identity}",
@@ -316,18 +387,19 @@ class HyprlandVisualNative:
         with self._lock:
             if points or expected_pid is not None or expected_process_generation is not None:
                 raise HyprlandUnavailable("window_scope_unsupported")
-            output = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
-            root = self._focus(output, absolute_deadline_monotonic_ns)
+            outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
+            focused = [o for o in outputs.values() if o.focused]
+            root = self._focus(focused[0], absolute_deadline_monotonic_ns) if len(focused) == 1 else None
             if root is None or root.surface_id != surface_id:
                 return NativeWindowPreflight(None, None, None, ())
             return NativeWindowPreflight(root, surface_id, surface_id, ())
 
     def check_target(
-        self, deadline_ns: int, *, point: tuple[int, int] | None = None,
+        self, deadline_ns: int, *, display_id: str | None = None, point: tuple[int, int] | None = None,
         focus: str | None = None, expected_provider_generation: int | None = None,
     ) -> None:
         with self._lock:
-            output = self._observe(deadline_ns, expected_provider_generation)
+            output = self._select(self._observe(deadline_ns, expected_provider_generation), display_id)
             if point is not None and focus is None and output.display.bounds.contains(*point):
                 return
             if focus is not None and point is None:
@@ -342,7 +414,7 @@ class HyprlandVisualNative:
         expected_provider_generation: int | None = None, expected_pid: int | None = None,
         expected_process_generation: int | None = None,
     ) -> NativeCapture:
-        if display_id not in (None, self._output) or any(
+        if (display_id is not None and display_id not in self._targets) or any(
             v is not None for v in (surface_id, expected_pid, expected_process_generation)
         ):
             raise HyprlandUnavailable("display_not_found")
@@ -350,18 +422,19 @@ class HyprlandVisualNative:
             raise HyprlandUnavailable("capture_media_type_unsupported")
         deadline = absolute_deadline_monotonic_ns
         with self._lock:
-            output = self._observe(deadline, expected_provider_generation)
+            output = self._select(self._observe(deadline, expected_provider_generation), display_id)
+            name = output.display.display_id
             generation = self._generation
             focused = self._focus(output, deadline)
             try:
                 data = self._run(
-                    ("grim", "-c", "-s", "1", "-o", self._output, "-"),
+                    ("grim", "-c", "-s", "1", "-o", name, "-"),
                     deadline, env=self._env, limit=64 << 20,
                 )
             except ToolError:
                 raise HyprlandUnavailable("grim_unavailable") from None
             cursor = self._cursor(deadline)
-            after = self._observe(deadline, generation)
+            after = self._select(self._observe(deadline, generation), name)
             if after != output or self._focus(after, deadline) != focused:
                 raise HyprlandUnavailable("capture_target_changed")
             bounds = output.display.bounds
@@ -379,7 +452,7 @@ class HyprlandVisualNative:
             self._checkpoint(deadline)
             return NativeCapture(
                 image_bytes=data, media_type=media_type, bounds=bounds, scale=output.display.scale,
-                display_id=self._output, cursor_position=cursor if bounds.contains(*cursor) else None,
+                display_id=name, cursor_position=cursor if bounds.contains(*cursor) else None,
                 captured_at=_timestamp(),
                 focused_window=focused,
             )

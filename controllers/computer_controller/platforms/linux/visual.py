@@ -981,7 +981,7 @@ class LinuxVisualAdapter:
 
 
 class HyprlandVisualAdapter(LinuxVisualAdapter):
-    """Expose one configured display, including for unqualified screenshots."""
+    """Keep each screenshot, action and lease on the same authorized output."""
 
     provider = "linux-hyprland"
     display_prefix = "hyprland:display:"
@@ -992,6 +992,13 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
         self._native = native
         self._scheduler = scheduler
         self._input = input_controller.HyprlandInputExecutor(native)
+
+    def capture_surface_identity(self, display_id: str | UnsetType) -> str:
+        if isinstance(display_id, UnsetType):
+            display_id = self._native.default_display_id
+        if not display_id:
+            raise VisualCaptureError("No default Hyprland output configured.")
+        return self.display_prefix + display_id
 
     def _input_ready(self, native) -> bool:
         return native.preflight_ready and all(
@@ -1013,7 +1020,8 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
     ) -> AdapterVisualPreflightResult:
         self._require_context(request.context)
         target = request.target
-        if target.root.descriptor.kind != RootKind.DISPLAY:
+        display_id = self._display_id(target.root.native_surface_identity)
+        if target.root.descriptor.kind != RootKind.DISPLAY or display_id is None:
             raise LinuxVisualUnsupported("hyprland_display_required")
         try:
             result = super().preflight_visual(request)
@@ -1035,10 +1043,12 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
         if isinstance(facts, AdapterFocusPreflightFacts):
             if (facts.root_exists and facts.focus_root_id == target.root.descriptor.root_id
                     and not isinstance(target.focused_window, UnsetType)):
-                self._input.bind_preflight(request.context, generation, target.focused_window)
+                self._input.bind_preflight(
+                    request.context, generation, target.focused_window, display_id=display_id,
+                )
         elif facts.root_exists and all(p.inside_root for p in facts.points):
             points = tuple((p.desktop_point.x, p.desktop_point.y) for p in facts.points)
-            self._input.bind_preflight(request.context, generation, points=points)
+            self._input.bind_preflight(request.context, generation, display_id=display_id, points=points)
         return result
 
 

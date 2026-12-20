@@ -2497,10 +2497,10 @@ class HyprlandInputExecutor:
 
     def bind_preflight(
         self, context: AdapterContext, generation: int, focus: str | None = None,
-        *, points: tuple[tuple[int, int], ...] = (),
+        *, display_id: str, points: tuple[tuple[int, int], ...] = (),
     ) -> None:
         with self._lock:
-            self._preflight = (context, generation, focus, tuple(points))
+            self._preflight = (context, generation, display_id, focus, tuple(points))
 
     def _consume(self, session: PhysicalInputSession, context: AdapterContext, *, point=None):
         # Context includes the lease, physical token and transaction action.
@@ -2509,13 +2509,13 @@ class HyprlandInputExecutor:
         if (binding is None or binding[0] != context
                 or context.physical_input_token_id != session.token.token_id):
             raise RuntimeError("missing matching Hyprland preflight")
-        _, generation, focus, points = binding
+        _, generation, display_id, focus, points = binding
         if point is None:
             if not focus or points:
                 raise RuntimeError("missing focused window")
         elif points != (point,) or focus is not None:
             raise RuntimeError("unexpected pointer target")
-        return generation, focus
+        return generation, display_id, focus
 
     def _submit(self, session, trace, deadline, kind, argv, *, stdin=None):
         from computer_controller.platforms.linux.wayland_tools import run_tool
@@ -2557,11 +2557,11 @@ class HyprlandInputExecutor:
 
         deadline = request.context.absolute_deadline_monotonic_ns
         point = request.end_desktop_px.x, request.end_desktop_px.y
-        generation, _ = self._consume(session, request.context, point=point)
+        generation, display_id, _ = self._consume(session, request.context, point=point)
         session.checkpoint()
         if operation == PointerOperation.MOVE and request.duration_ms:
             _sleep_with_checkpoints(session, request.duration_ms / 1000)
-        self._native.check_target(deadline, point=point, expected_provider_generation=generation)
+        self._native.check_target(deadline, display_id=display_id, point=point, expected_provider_generation=generation)
         before = self._native.cursor_position(
             deadline, expected_provider_generation=generation, for_motion=True,
         )
@@ -2575,7 +2575,7 @@ class HyprlandInputExecutor:
         for index in range(repeats):
             if index and interval:
                 _sleep_with_checkpoints(session, interval / 1000)
-            self._native.check_target(deadline, point=point, expected_provider_generation=generation)
+            self._native.check_target(deadline, display_id=display_id, point=point, expected_provider_generation=generation)
             trace.final_cursor_position = None
             actual = self._native.cursor_position(deadline, expected_provider_generation=generation)
             trace.system_pointer_moved = actual != before
@@ -2625,7 +2625,7 @@ class HyprlandInputExecutor:
     ) -> None:
         trace.backend_name = "wtype"
         deadline = request.context.absolute_deadline_monotonic_ns
-        generation, focus = self._consume(session, request.context)
+        generation, display_id, focus = self._consume(session, request.context)
         interval = 0
         if request.operation == KeyboardOperation.TYPE_TEXT:
             text = request.text
@@ -2646,7 +2646,7 @@ class HyprlandInputExecutor:
             if index and interval:
                 _sleep_with_checkpoints(session, interval / 1000)
             session.checkpoint()
-            self._native.check_target(deadline, focus=focus, expected_provider_generation=generation)
+            self._native.check_target(deadline, display_id=display_id, focus=focus, expected_provider_generation=generation)
             self._submit(session, trace, deadline, request.operation.value, command, stdin=data)
         trace.complete()
 

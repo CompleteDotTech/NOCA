@@ -442,7 +442,8 @@ class Phase1HttpApplicationService:
                     result,
                     principal_hash=principal_hash,
                     provider=self._visual_provider,
-                    authoritative=authoritative,
+                    # Display-only providers never filter out transient windows.
+                    authoritative=authoritative or (pid is None and self._visual_provider == "linux-hyprland"),
                     discovered_at=self._clock.wall_timestamp(),
                     absolute_deadline_monotonic_ns=(
                         absolute_deadline_monotonic_ns
@@ -632,6 +633,11 @@ class Phase1HttpApplicationService:
                 self._roots.require_live(item.root_id, principal_hash=principal_hash)
                 for item in roots
             ]
+            if self._visual_provider == "linux-hyprland":
+                # Acquire the lease for the actual requested output. Never let
+                # enumeration order or a hidden default choose another display.
+                selected = self._visual_adapter.capture_surface_identity(query.display_id)
+                records = [root for root in records if root.native_surface_identity == selected]
             candidates = sorted(
                 records,
                 key=lambda item: item.descriptor.kind != RootKind.DESKTOP,
