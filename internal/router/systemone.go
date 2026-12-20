@@ -138,15 +138,19 @@ func (p *Proxy) forwardSystemOne(w http.ResponseWriter, r *http.Request, body []
 	client := &http.Client{Transport: p.client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "SystemOne request timed out")
-		} else {
-			writeError(w, http.StatusBadGateway, "upstream_error", "SystemOne request failed")
-		}
+		writeSystemOneTransportError(w, err)
 		return
 	}
 	defer func() { _ = response.Body.Close() }()
 	writeSystemOneResponse(w, response)
+}
+
+func writeSystemOneTransportError(w http.ResponseWriter, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "SystemOne request timed out")
+		return
+	}
+	writeError(w, http.StatusBadGateway, "upstream_error", "SystemOne request failed")
 }
 
 func validateSystemOne(payload map[string]any, header http.Header, allowImages bool) (bool, bool) {
@@ -231,7 +235,11 @@ func writeSystemOneResponse(w http.ResponseWriter, response *http.Response) {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, systemOneResponseLimit+1))
-	if err != nil || len(body) > systemOneResponseLimit || !json.Valid(body) {
+	if err != nil {
+		writeSystemOneTransportError(w, err)
+		return
+	}
+	if len(body) > systemOneResponseLimit || !json.Valid(body) {
 		writeError(w, http.StatusBadGateway, "upstream_error", "invalid SystemOne response")
 		return
 	}
