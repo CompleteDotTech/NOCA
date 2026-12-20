@@ -49,6 +49,23 @@ func TestConfigOwnership(t *testing.T) {
 	}
 }
 
+func TestRequestBudgetOverride(t *testing.T) {
+	var launcher Launcher
+	for _, bad := range []string{"", "0", "-2", "sensitive"} {
+		t.Setenv(requestLimitEnv, bad)
+		if _, err := launcher.effectiveConfig([]byte(testConfig)); err == nil || strings.Contains(err.Error(), "sensitive") {
+			t.Errorf("expected a redacted error for %q", bad)
+		}
+	}
+	t.Setenv(requestLimitEnv, "1")
+	for _, limits := range []string{"", "[limits]\nmax_model_requests=12"} {
+		cfg, err := launcher.effectiveConfig([]byte(testConfig + limits))
+		if err != nil || cfg.Limits.Requests != 1 {
+			t.Errorf("expected a one-request relay budget, got %d: %v", cfg.Limits.Requests, err)
+		}
+	}
+}
+
 // Implement both sides of bind so that the test can rotate the host token
 // or replace the local profile between catalog lookup and the next prediction.
 type account struct {
@@ -138,6 +155,7 @@ func TestPodmanArgumentsAndFileLifetime(t *testing.T) {
 		t.Skip("Linux tmpfs mounts")
 	}
 	out := fakePodman(t)
+	t.Setenv(requestLimitEnv, "1")
 	a := &account{"registration", "fake-host-token"}
 	l := Launcher{ConfigDir: t.TempDir(), Volume: "state", Profile: "lab", Profiles: a, Provider: a, Stdout: out, Stderr: io.Discard}
 	// NOCA's model validator strips surrounding whitespace before use.
@@ -152,6 +170,9 @@ func TestPodmanArgumentsAndFileLifetime(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyArguments(t, out.String(), image)
+		if !strings.Contains(out.String(), "NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=1\n") {
+			t.Error("container missed the host request cap")
+		}
 	}
 }
 

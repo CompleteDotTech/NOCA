@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -91,6 +92,23 @@ func parseConfig(data []byte, fork bool) (config, error) {
 	}
 	if c.Services.CA != "" && c.Services.CA != "/config/service-ca.pem" {
 		return c, errors.New("use /config/service-ca.pem for the private controller CA")
+	}
+	return c, nil
+}
+
+// Resolve the operator's request cap once for both the relay and the agent.
+// Podman does not inherit NOCA settings from the host automatically.
+func (l *Launcher) effectiveConfig(data []byte) (config, error) {
+	c, err := parseConfig(data, l.ForkImage != "")
+	if err != nil {
+		return c, err
+	}
+	if raw, set := os.LookupEnv(requestLimitEnv); set {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 {
+			return c, fmt.Errorf("%s must be a positive integer", requestLimitEnv)
+		}
+		c.Limits.Requests = limit
 	}
 	return c, nil
 }
@@ -231,7 +249,7 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string) 
 	if err != nil {
 		return err
 	}
-	cfg, err := parseConfig(data, l.ForkImage != "")
+	cfg, err := l.effectiveConfig(data)
 	if err != nil {
 		return err
 	}

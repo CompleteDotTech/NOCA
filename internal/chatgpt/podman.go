@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	relayPort = 18427
-	modelEnv  = "NOCA_AGENT_MODELS__DEFAULT__"
+	relayPort       = 18427
+	modelEnv        = "NOCA_AGENT_MODELS__DEFAULT__"
+	requestLimitEnv = "NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS"
 
 	// Snapshot filenames shared by the host writer and the bind mounts.
 	agentConfigName = "agent.toml"
@@ -87,7 +88,7 @@ func (l *Launcher) configuredOptions(options []string, command string, s *podman
 	options = append(options, s.mount(modelKeyName, "/run/noca-model-key"),
 		"--env", fmt.Sprintf("%sBASE_URL=http://127.0.0.1:%d/p/%s/v1", modelEnv, relayPort, s.profileID),
 		"--env", modelEnv+"API_KEY_FILE=/run/noca-model-key",
-		"--env", fmt.Sprintf("NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=%d", s.maxRequests))
+		"--env", fmt.Sprintf("%s=%d", requestLimitEnv, s.maxRequests))
 	if l.ForkImage != "" {
 		options = append(options, "--env", modelEnv+"CHATGPT_PLAN=true")
 	} else {
