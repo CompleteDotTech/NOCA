@@ -131,6 +131,42 @@ class HyprlandCombinedTests(HyprlandMultiDisplayFixture):
         self.assertTrue(result["dispatched"], result)
         self.assertEqual(result["execution"]["desktop_coordinates"], {"x": -30, "y": 20})
 
+    def test_desktop_and_display_actions_invalidate_each_others_older_captures(self):
+        def submit_click(state_id):
+            return self.client.post("/mouse/click", json={"state_id": state_id, "target": LEFT})
+
+        # Exercise both directions in one session, so the display's own
+        # epoch differs from the desktop epoch when its successor is made.
+        for source, other in ((self.combined, self.capture), (self.capture, self.combined)):
+            with self.subTest(source=source.__name__):
+                older = other()["header"]
+                latest = source()["header"]
+                result = self.data(submit_click(latest["state_id"]))
+                self.assertTrue(result["results"][0]["dispatched"], result)
+                self.pointer_device.reset_mock()
+                denied = submit_click(older["state_id"])
+                self.assertEqual(denied.status_code, 409)
+                self.assertEqual(denied.json()["error"]["code"], "state_stale")
+                self.pointer_device.button.assert_not_called()
+                self.pointer_device.move.assert_not_called()
+                successor = self.data(submit_click(result["final_successor_state_id"]))
+                self.assertTrue(successor["results"][0]["dispatched"], successor)
+
+    def test_display_capture_waits_for_input_on_the_other_display(self):
+        state = self.capture()
+        handle = self.data(self.client.post("/holds/start", json={
+            "state_id": state["header"]["state_id"],
+            "hold": {"action": "mouse_down", "target": LEFT},
+        }))
+        try:
+            response = self.client.get("/screenshot/", params={"display_id": "DP-1", "deadline_ms": 100})
+            self.assertEqual(response.status_code, 504)
+            self.assertEqual(response.json()["error"]["code"], "deadline_exceeded")
+            self.assertEqual(self.captures(), ["DP-2"])
+        finally:
+            self.data(self.client.post("/holds/release", json={"hold_id": handle["hold_id"]}))
+        self.assertEqual(self.capture(display_id="DP-1")["geometry"]["display_id"], "DP-1")
+
     def test_one_step_drag_cannot_jump_over_a_gap_or_an_unapproved_output(self):
         self.right["x"] = 1
         for occupied in (False, True):

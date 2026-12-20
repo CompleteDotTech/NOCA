@@ -174,6 +174,8 @@ class SemanticStateRecord(StrictModel):
 
 class VisualStateRecord(StrictModel):
     root_bounds: Omittable[Rect] = Field(default_factory=lambda: UNSET)
+    # A display can also be changed through a wider desktop capture.
+    desktop_epoch: Omittable[Annotated[int, Field(ge=0)]] = Field(default_factory=lambda: UNSET)
     focused_window: Omittable[Annotated[str, Field(min_length=1, max_length=1024)]] = Field(default_factory=lambda: UNSET)
     contract_version: Literal[1]
     header: StateHeader

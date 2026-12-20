@@ -110,6 +110,7 @@ class VisualCaptureService:
         principal_hash: str,
         root: RootRecord,
         resource_epoch: int,
+        desktop_epoch: int | None = None,
         predecessor_state_id: str | None = None,
         cancellation: Cancellation | None = None,
     ) -> VisualCaptureData:
@@ -120,6 +121,9 @@ class VisualCaptureService:
             root=root,
             resource_epoch=resource_epoch,
         )
+        scoped_display = context.provider == "linux-hyprland" and root.descriptor.kind == RootKind.DISPLAY
+        if scoped_display and (type(desktop_epoch) is not int or desktop_epoch < 0):
+            raise VisualCaptureError("display capture lacks a desktop epoch")
         capabilities = self._adapter.capabilities()
         if AdapterMethod.CAPTURE_VISUAL not in capabilities.methods:
             raise VisualCaptureUnsupported("visual capture is not advertised")
@@ -195,6 +199,8 @@ class VisualCaptureService:
             "cursor": result.cursor,
             "estimated_bytes": 0,
         }
+        if scoped_display:
+            record_values["desktop_epoch"] = desktop_epoch
         if predecessor_state_id is not None:
             record_values["predecessor_state_id"] = predecessor_state_id
         record = VisualStateRecord(
@@ -224,6 +230,7 @@ class VisualCaptureService:
         principal_hash: str,
         root: RootRecord,
         resource_epoch: int,
+        desktop_epoch: int | None = None,
         predecessor_state_id: str,
         cancellation: Cancellation,
     ) -> VisualCaptureData:
@@ -235,6 +242,7 @@ class VisualCaptureService:
             principal_hash=principal_hash,
             root=root,
             resource_epoch=resource_epoch,
+            desktop_epoch=desktop_epoch,
             predecessor_state_id=predecessor_state_id,
             cancellation=cancellation,
         )

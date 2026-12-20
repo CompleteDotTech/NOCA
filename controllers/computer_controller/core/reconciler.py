@@ -350,9 +350,8 @@ class StrictReconciler:
         state_key = self._validate_state_binding(record, root, context.auth.principal_hash)
         self._validate_actionability(found, record, semantic_worker)
         claims = self._claims_for_lane(
-            lane,
+            record,
             state_key,
-            record.header.resource_epoch,
             context.auth.principal_hash,
             visual,
         )
@@ -689,7 +688,7 @@ class StrictReconciler:
             )
         if binding.current_epoch != record.header.resource_epoch:
             self._reject_state_stale(
-                record.header,
+                record.header.resource_epoch,
                 authoritative_key,
                 binding.current_epoch,
             )
@@ -697,14 +696,13 @@ class StrictReconciler:
 
     def _claims_for_lane(
         self,
-        lane,
+        record,
         state_key,
-        state_epoch,
         principal_hash,
         visual,
     ):
-        epochs = {state_key: state_epoch}
-        if lane == Lane.VISUAL:
+        epochs = {state_key: record.header.resource_epoch}
+        if isinstance(record, VisualStateRecord):
             if visual is None:
                 self._reject_unsupported("computer.act.visual", "reconciler")
             desktop = self._scheduler.inspect_resource_binding(
@@ -730,7 +728,19 @@ class StrictReconciler:
                     },
                     retryable=False,
                 )
-            epochs[visual.desktop_resource_key] = desktop.current_epoch
+            # Keep the observation's epoch through lease acquisition, even
+            # if another action ran between the two binding inspections.
+            if state_key == desktop.resource_key:
+                expected = record.header.resource_epoch
+            elif not isinstance(record.desktop_epoch, UnsetType):
+                expected = record.desktop_epoch
+            elif visual.provider == "linux-hyprland":
+                self._reject_invalid_target("state", "missing captured desktop epoch")
+            else:
+                expected = desktop.current_epoch
+            if expected != desktop.current_epoch:
+                self._reject_state_stale(expected, desktop.resource_key, desktop.current_epoch)
+            epochs[desktop.resource_key] = expected
         return tuple(
             ResourceClaim(
                 resource_key=key,
@@ -1168,13 +1178,13 @@ class StrictReconciler:
             retryable=False,
         )
 
-    def _reject_state_stale(self, header, resource_key, current_epoch):
+    def _reject_state_stale(self, state_epoch, resource_key, current_epoch):
         self._reject(
             ErrorCode.STATE_STALE,
             "The state resource epoch is stale.",
             {
                 "resource_key": resource_key,
-                "state_epoch": header.resource_epoch,
+                "state_epoch": state_epoch,
                 "current_epoch": current_epoch,
             },
         )

@@ -485,6 +485,7 @@ async def lifespan(app: FastAPI):
         clock=clock,
         scheduler=scheduler,
         root_discovery=app.state.root_discovery,
+        desktop_resource_key=desktop_key,
         visual_adapter=visual_adapter,
         visual_provider=visual_provider,
         visual_platform=visual_platform,

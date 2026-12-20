@@ -339,6 +339,7 @@ class ActionCoordinator:
         )
         hold_id = f"{plan.transaction_id}:base"
         lease: LeaseGrant | None = None
+        desktop_key: str | None = None
         token_id: str | None = None
         hold_acquired = False
         results: list[ActionResult] = []
@@ -498,6 +499,7 @@ class ActionCoordinator:
                         plan,
                         lease_id=lease.lease_id,
                         root_resource_epoch=root_epoch,
+                        desktop_epoch=current_epochs[desktop_key] if desktop_key is not None else None,
                         action_index=results[-1].index,
                         cancellation=cancellation,
                         visual_platform=visual_platform,
@@ -1727,6 +1729,10 @@ def _validate_accepted_plan(plan: TransactionExecutionPlan) -> None:
         desktop_keys = [key for key in aggregate_keys if resource_class(key) == "desktop"]
         if len(desktop_keys) != 1:
             raise ValueError("visual plans require exactly one desktop claim")
+        if not isinstance(base.visual.desktop_epoch, UnsetType):
+            desktop = next(c for c in plan.aggregate_resource_claims if c.resource_key == desktop_keys[0])
+            if desktop.expected_epoch != base.visual.desktop_epoch:
+                raise ValueError("desktop claim differs from captured desktop epoch")
 
     expected_claims = list(plan.aggregate_resource_claims)
     for index, action_plan in enumerate(plan.actions):
