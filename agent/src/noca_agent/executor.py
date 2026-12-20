@@ -869,7 +869,7 @@ async def execute_step(
             )
         reference = {o.id for o in hooks.observations if o.tool in NON_EVIDENCE_TOOLS}
         if any(item in reference for item in evidence):
-            raise ModelRetry("History, skill instructions and advice cannot establish this step's result. "
+            raise ModelRetry("History, skill instructions and advice are not this step's evidence. "
                              "Cite the original observation or gather fresh evidence.")
         known = {o.id for o in hooks.observations}
         if any(item not in known for item in evidence):
