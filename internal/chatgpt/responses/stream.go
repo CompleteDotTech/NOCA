@@ -5,11 +5,10 @@ package responses
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -53,9 +52,8 @@ func readStream(r io.Reader, tools toolSet, limit int64) ([]byte, *Error) {
 		started = true
 		event = frame{}
 	}
-	if !started && len(event.data) == 0 && errors.Is(scanner.Err(), context.DeadlineExceeded) {
-		return nil, transportFailure(scanner.Err())
-	}
+	// HTTP 200 already acknowledged the request. Even a timeout before
+	// the first data frame cannot prove generation never started.
 	return nil, interrupted()
 }
 
@@ -151,6 +149,7 @@ type outputItem struct {
 	Content []struct {
 		Type          string
 		Text, Refusal *string
+		Logprobs      []*struct{}
 	}
 }
 
@@ -186,7 +185,7 @@ func (item outputItem) validMessage() bool {
 	for _, part := range item.Content {
 		switch part.Type {
 		case "output_text":
-			if part.Text == nil {
+			if part.Text == nil || slices.Contains(part.Logprobs, nil) {
 				return false
 			}
 		case "refusal":
@@ -225,7 +224,7 @@ func (item outputItem) hasResult() bool {
 		return item.Type == "function_call"
 	}
 	for _, part := range item.Content {
-		if part.Type == "refusal" || (part.Text != nil && *part.Text != "") {
+		if part.Type == "refusal" || (part.Text != nil && strings.TrimSpace(*part.Text) != "") {
 			return true
 		}
 	}
@@ -237,7 +236,11 @@ func (t toolSet) validResponse(raw json.RawMessage) bool {
 		ID, Object, Model, Status string
 		Error                     *json.RawMessage
 		IncompleteDetails         *json.RawMessage `json:"incomplete_details"`
-		Output                    []outputItem
+		// The SDK reads these fields when present. Check their wire types
+		// while preserving the original metadata in the returned JSON.
+		CreatedAt *float64 `json:"created_at"`
+		Usage     *struct{}
+		Output    []outputItem
 	}
 	if json.Unmarshal(raw, &response) != nil || response.ID == "" || response.Object != "response" || response.Model == "" ||
 		response.Status != "completed" || response.Error != nil || response.IncompleteDetails != nil {

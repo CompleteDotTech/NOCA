@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,6 +29,12 @@ func (m mockTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return m(r)
 }
 
+func wroteHeaders(req *http.Request) {
+	if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.WroteHeaders != nil {
+		trace.WroteHeaders()
+	}
+}
+
 func testClient(t *testing.T, status int, body, media string, check func(*http.Request)) *Client {
 	t.Helper()
 	client := New()
@@ -37,6 +44,7 @@ func testClient(t *testing.T, status int, body, media string, check func(*http.R
 		if calls != 1 || r.Header.Get("Authorization") != "Bearer synthetic" {
 			t.Fatal("unexpected replay or credential")
 		}
+		wroteHeaders(r)
 		if check != nil {
 			check(r)
 		}
@@ -182,6 +190,8 @@ func TestSafeProviderFailures(t *testing.T) {
 		want   Error
 	}{
 		{401, `{"detail":"sensitive prompt"}`, Error{Status: 401, Code: "upstream_error"}},
+		{202, `{"status":"in_progress"}`, Error{Status: 502, Code: "stream_interrupted"}},
+		{204, "", Error{Status: 502, Code: "stream_interrupted"}},
 		{307, "", Error{Status: 502, Code: "upstream_error"}},
 		{400, `{"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"secret"}}`, Error{Status: 400, Code: "subscription_sharing_unsupported_capability", Param: "tools[0].type"}},
 		{503, `{"error":{"code":"unknown_secret","param":"token=secret"}}`, Error{Status: 503, Code: "upstream_error"}},
@@ -195,6 +205,50 @@ func TestSafeProviderFailures(t *testing.T) {
 		if got != nil || !errors.As(err, &failure) || *failure != tc.want {
 			t.Errorf("got result %s, error %#v, want %#v", got, err, tc.want)
 		}
+	}
+}
+
+func TestInferenceTransportFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sent  bool
+		cause error
+		want  string
+	}{
+		{"connect", false, io.ErrUnexpectedEOF, "upstream_unavailable"},
+		{"connect timeout", false, context.DeadlineExceeded, "upstream_timeout"},
+		{"lost reply", true, io.ErrUnexpectedEOF, "stream_interrupted"},
+		{"reply timeout", true, context.DeadlineExceeded, "stream_interrupted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewTestClient(func(req *http.Request) (*http.Response, error) {
+				defer func() { _ = req.Body.Close() }()
+				if tc.sent {
+					wroteHeaders(req)
+					if _, err := io.Copy(io.Discard, req.Body); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil, tc.cause
+			})
+			data, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+			var failure *Error
+			if data != nil || !errors.As(err, &failure) || failure.Code != tc.want {
+				t.Fatalf("got data %s, error %v, want %s", data, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCatalogReadFailureRemainsRetryable(t *testing.T) {
+	client := NewTestClient(func(req *http.Request) (*http.Response, error) {
+		wroteHeaders(req)
+		return nil, io.ErrUnexpectedEOF
+	})
+	_, err := client.Models(t.Context(), "synthetic")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "upstream_unavailable" {
+		t.Fatalf("catalog GET: %v", err)
 	}
 }
 

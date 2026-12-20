@@ -11,9 +11,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -121,9 +123,13 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 	}
 	method, path, accept := http.MethodGet, "/models", "application/json"
 	var body io.Reader
+	var sent atomic.Bool
 	if payload != nil {
 		method, path, accept = http.MethodPost, "/responses", "text/event-stream"
 		body = bytes.NewReader(payload)
+		// After dispatch a lost reply can hide a completed prediction.
+		// Connection setup failures and catalog GETs remain retryable.
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
 	}
 	req, err := http.NewRequestWithContext(ctx, method, apiURL+path, body)
 	if err != nil {
@@ -136,12 +142,19 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if sent.Load() {
+			return nil, interrupted()
+		}
 		return nil, transportFailure(err)
 	}
 	if resp.StatusCode == http.StatusOK {
 		return resp, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if payload != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		// An accepted POST without its completion stream is ambiguous too.
+		return nil, withResponseHeaders(resp, interrupted())
+	}
 	var detail struct {
 		Error providerError `json:"error"`
 	}

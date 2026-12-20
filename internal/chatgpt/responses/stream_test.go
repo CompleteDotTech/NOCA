@@ -10,18 +10,13 @@ import (
 	"testing/iotest"
 )
 
-func TestStreamTimeoutAfterData(t *testing.T) {
+func TestStreamTimeoutAfterAcceptance(t *testing.T) {
 	const delta = `data: {"type":"response.function_call_arguments.delta","delta":"{"}`
-	for _, tc := range []struct{ input, want string }{
-		{"", "upstream_timeout"},
-		{": keepalive\n\n", "upstream_timeout"},
-		{delta, "stream_interrupted"},
-		{delta + "\n\n", "stream_interrupted"},
-	} {
-		reader := io.MultiReader(strings.NewReader(tc.input), iotest.ErrReader(context.DeadlineExceeded))
+	for _, input := range []string{"", ": keepalive\n\n", delta, delta + "\n\n"} {
+		reader := io.MultiReader(strings.NewReader(input), iotest.ErrReader(context.DeadlineExceeded))
 		got, failure := readStream(reader, nil, maxStreamBytes)
-		if got != nil || failure == nil || failure.Code != tc.want {
-			t.Errorf("timeout after %q: got %s, %#v, want %s", tc.input, got, failure, tc.want)
+		if got != nil || failure == nil || failure.Code != "stream_interrupted" {
+			t.Errorf("timeout after %q: got %s, %#v, want stream_interrupted", input, got, failure)
 		}
 	}
 }
@@ -80,6 +75,7 @@ func TestCompletedResponseRequiresResult(t *testing.T) {
 		{"reasoning and text", reasoning + "," + message, true},
 		{"reasoning only", reasoning, false},
 		{"empty text", empty, false},
+		{"whitespace only", strings.Replace(message, `"OK"`, `"  \n"`, 1), false},
 		{"reasoning and empty text", reasoning + "," + empty, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,6 +90,22 @@ func TestCompletedResponseWithIncompleteDetails(t *testing.T) {
 	checkCompletion(t, strings.Replace(completed, "{", "{"+field+`{"reason":"max_output_tokens"},`, 1), false)
 }
 
+func TestCompletedResponseMetadata(t *testing.T) {
+	const rest = `"id":"resp-1","model":"test","object":"response","status":"completed","output":[` + message + `]}`
+	for _, tc := range []struct {
+		fields string
+		valid  bool
+	}{
+		{"", true},
+		{`"created_at":null,"usage":null,`, true},
+		{`"created_at":1.5,"usage":{"input_tokens":3},`, true},
+		{`"created_at":"unexpected",`, false},
+		{`"usage":"unknown",`, false},
+	} {
+		checkCompletion(t, "{"+tc.fields+rest, tc.valid)
+	}
+}
+
 func TestMixedOutputRequiresCompleteItems(t *testing.T) {
 	// A valid tool call at the end must never mask a malformed earlier item.
 	for _, tc := range []struct {
@@ -103,6 +115,10 @@ func TestMixedOutputRequiresCompleteItems(t *testing.T) {
 	}{
 		{"assistant", message, true},
 		{"empty text before tool", strings.Replace(message, `"OK"`, `""`, 1), true},
+		{"whitespace before tool", strings.Replace(message, `"OK"`, `"  \n"`, 1), true},
+		{"null logprobs", strings.Replace(message, `"annotations":[]`, `"logprobs":null`, 1), true},
+		{"logprobs", strings.Replace(message, `"annotations":[]`, `"logprobs":[{"token":"OK","logprob":-1,"top_logprobs":[]}]`, 1), true},
+		{"invalid logprob", strings.Replace(message, `"annotations":[]`, `"logprobs":[null]`, 1), false},
 		{"refusal", refusal, true},
 		{"optional reasoning status", reasoning, true},
 		{"missing encrypted reasoning ID", strings.Replace(reasoning, `"id":"rs1",`, "", 1), false},
