@@ -97,6 +97,25 @@ func TestSystemOneErrorsAreRedacted(t *testing.T) {
 	}
 }
 
+func TestSystemOneTimeoutReadingResponse(t *testing.T) {
+	t.Setenv("NOCA_JEV_API_KEY", "host-secret")
+	p := NewProxy(Config{Jev: JevConfig{Enabled: true}})
+	p.client.Transport = systemOneRoundTrip(func(*http.Request) (*http.Response, error) {
+		body := systemOneBodyReader(func([]byte) (int, error) {
+			return 0, fmt.Errorf("private: %w", context.DeadlineExceeded)
+		})
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+	})
+	rec := postJSON(p, "/v1/systemone", textSystemOne)
+	if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), "upstream_timeout") || strings.Contains(rec.Body.String(), "private") {
+		t.Fatalf("unexpected timeout response: %d %s", rec.Code, rec.Body.String())
+	}
+	metrics := p.tel.snapshot(time.Now())
+	if len(metrics.Recent) != 1 || metrics.Recent[0].Status != "error" || metrics.ProviderStats["typesafe"].ErrPct != 100 {
+		t.Fatalf("unexpected timeout metrics: %+v", metrics)
+	}
+}
+
 func TestSystemOnePreservesObservationNumbersAndUsage(t *testing.T) {
 	t.Setenv("NOCA_JEV_API_KEY", "host-secret")
 	p := NewProxy(Config{Jev: JevConfig{Enabled: true}})

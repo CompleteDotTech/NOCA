@@ -27,6 +27,19 @@ class FlatActionTests(unittest.TestCase):
         for name in ("openai/openai/gpt-6-astra", "azure/anthropic/claude-opus-5"):
             self.assertFalse(needs_flat_actions(name))
 
+    def test_jev_limits_stay_in_local_schema_only(self):
+        schema = {"type": "object", "properties": {
+            "items": {"type": "array", "minItems": 1, "maxItems": 8,
+                      "items": {"type": "string", "minLength": 1, "maxLength": 300}},
+        }}
+        advisory = ToolDefinition(name="jev_check_evidence", parameters_json_schema=schema)
+        unrelated = ToolDefinition(name="other", parameters_json_schema=schema)
+        presented, unchanged = asyncio.run(FlatActionSchema().prepare_tools(None, [advisory, unrelated]))
+        self.assertIs(unchanged, unrelated)
+        self.assertEqual(advisory.parameters_json_schema["properties"]["items"]["maxItems"], 8)
+        self.assertEqual(presented.parameters_json_schema["properties"]["items"],
+                         {"type": "array", "items": {"type": "string"}})
+
     def test_flat_schema_lists_every_action_and_no_union_in_items(self):
         schema = computer_action_schema()
         items = flatten_actions(schema)["properties"]["actions"]["items"]
