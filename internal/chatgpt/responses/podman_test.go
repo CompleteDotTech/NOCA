@@ -77,19 +77,25 @@ func TestPodmanForkPlanRecovery(t *testing.T) {
 	}
 }
 
-func podmanAgent(t *testing.T, image string, upstream *syntheticUpstream) func(...string) agentResult {
+func proofVolume(t *testing.T) string {
 	t.Helper()
-	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "synthetic-controller-token")
 	volume, err := exec.CommandContext(t.Context(), "podman", "volume", "create").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	name := strings.TrimSpace(string(volume))
 	t.Cleanup(func() {
-		if err := exec.Command("podman", "volume", "rm", name).Run(); err != nil {
-			t.Errorf("clean up test volume %s: %v", name, err)
+		if err := exec.CommandContext(context.Background(), "podman", "volume", "rm", name).Run(); err != nil {
+			t.Errorf("remove test volume %s: %v", name, err)
 		}
 	})
+	return name
+}
+
+func podmanAgent(t *testing.T, image string, upstream *syntheticUpstream) func(...string) agentResult {
+	t.Helper()
+	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "synthetic-controller-token")
+	name := proofVolume(t)
 	var stdout bytes.Buffer
 	// Both the relay and Podman can write diagnostics concurrently.
 	stderr, err := os.CreateTemp(t.TempDir(), "diagnostics")
@@ -145,6 +151,7 @@ type agentResult struct {
 type syntheticUpstream struct {
 	calls      atomic.Int32
 	limitFirst bool
+	action     func(int32, []byte) (string, string)
 }
 
 func (s *syntheticUpstream) send(req *http.Request) (*http.Response, error) {
@@ -162,8 +169,8 @@ func (s *syntheticUpstream) send(req *http.Request) (*http.Response, error) {
 	}
 	defer func() { _ = req.Body.Close() }()
 	body, err := io.ReadAll(req.Body)
-	if err != nil || !bytes.Contains(body, []byte(`"name":"clarify"`)) || !bytes.Contains(body, []byte(`"name":"noca"`)) {
-		return nil, errors.New("expected namespaced planner functions")
+	if err != nil || !bytes.Contains(body, []byte(`"name":"noca"`)) {
+		return nil, errors.New("expected namespaced functions")
 	}
 	n := s.calls.Add(1)
 	if s.limitFirst && n == 1 {
@@ -171,9 +178,24 @@ func (s *syntheticUpstream) send(req *http.Request) (*http.Response, error) {
 		limit.StatusCode = http.StatusTooManyRequests
 		return limit, nil
 	}
+	if s.action != nil {
+		name, args := s.action(n, body)
+		return toolReply(n, body, name, args)
+	}
 	if !s.limitFirst && n == 2 && !bytes.Contains(body, []byte("First window")) {
 		return nil, errors.New("answer was lost")
 	}
-	const event = `data: {"type":"response.completed","response":{"id":"resp-%[1]d","object":"response","created_at":1,"status":"completed","model":"gpt-podman-test","output":[{"type":"function_call","namespace":"noca","call_id":"call-%[1]d","id":"fc-%[1]d","name":"clarify","arguments":"{\"question\":\"Which window %[1]d?\"}","status":"completed"}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`
-	return reply("text/event-stream", fmt.Sprintf(event, n)+"\n\n"), nil
+	return toolReply(n, body, "clarify", fmt.Sprintf(`{"question":"Which window %d?"}`, n))
+}
+func toolReply(n int32, body []byte, name, args string) (*http.Response, error) {
+	if name == "" || !bytes.Contains(body, []byte(`"name":"`+name+`"`)) {
+		return nil, errors.New("missing required tool or controller evidence")
+	}
+	quoted, err := json.Marshal(args)
+	if err != nil {
+		return nil, err
+	}
+	const template = `data: {"type":"response.completed","response":{"id":"resp-%[1]d","object":"response","created_at":1,"status":"completed","model":"gpt-podman-test","output":[{"type":"function_call","namespace":"noca","call_id":"call-%[1]d","id":"fc-%[1]d","name":"%[2]s","arguments":%[3]s,"status":"completed"}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`
+	event := fmt.Sprintf(template, n, name, quoted) + "\n\n"
+	return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(event))}, nil
 }
