@@ -14,8 +14,8 @@ from uuid import uuid4
 
 from pydantic_ai import ModelRetry, RunUsage
 
-from . import jev_waiting
 from .jev_client import MAX_IMAGE_BYTES, MODEL, decide, validate_image
+from .jev_registry import tools_for
 from .visual_tools import select_artifact
 
 if TYPE_CHECKING:
@@ -57,6 +57,10 @@ class JevContext:
         self.observations = hooks.observations
         self.check_cancel = hooks.check_cancel
         self.pause = hooks.pause
+
+    def tools(self) -> list:
+        """Offer only explicitly enabled tools appropriate to this profile."""
+        return tools_for(self)
 
     async def cancellable(self, operation: Coroutine[Any, Any, _T]) -> _T:
         """Run an operation until it completes or the step is interrupted."""
@@ -181,14 +185,3 @@ class JevContext:
             hooks.emit("jev_skipped", reason="invalid_payload")
         self.check_cancel()
         return answers
-
-    def tools(self) -> list:
-        """Offer only explicitly enabled tools appropriate to this profile."""
-        tools = []
-        if self.settings.waiting:
-            visual, download = jev_waiting.tools(self)
-            if self.profile == "computer_use":
-                tools.append(visual)
-            elif self.profile == "browser_use":
-                tools.append(download)
-        return tools

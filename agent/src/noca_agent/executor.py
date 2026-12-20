@@ -57,6 +57,7 @@ from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
 from .jev import JevContext
+from .jev_registry import available as jev_available
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
@@ -136,10 +137,21 @@ def observation_arguments(tool: str, args: dict) -> dict:
 # Calls that cannot change the target or the agent workspace. A failure while
 # running one leaves nothing to reconcile, so the model can simply observe again.
 _READ_ONLY_TOOLS = {"computer", "accessibility", "zoom_screenshot", "inspect_image", "recall_context",
-                   "step_details", "load_capability", "wait", "search_tools", "transfer_status",
-                   "jev_wait_until", "jev_wait_download"}
-# Earlier steps' history and skill instructions are reference material, never this step's evidence.
-NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools"}
+                   "step_details", "load_capability", "wait", "search_tools", "transfer_status"}
+_JEV_ADVICE = {
+    "jev_screen_change": "change",
+    "jev_choose_element": "browser",
+    "jev_detect_alerts": "alerts",
+    "jev_check_evidence": "evidence",
+    "jev_locate_element": "box",
+}
+# Only grant read-only status to built-ins shipped in this installation.
+_READ_ONLY_TOOLS.update(tool for tool, flag in _JEV_ADVICE.items() if jev_available(flag))
+if jev_available("waiting"):
+    _READ_ONLY_TOOLS.update({"jev_wait_until", "jev_wait_download"})
+
+# Saved advice still refers to earlier observations even if its tool is no longer installed.
+NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools", *_JEV_ADVICE}
 _READ_ONLY_COMMANDS = {
     "browser": {"content", "state", "dropdown_options", "download_status", "download_progress",
                 "downloads", "clipboard_read"},
@@ -901,7 +913,7 @@ async def execute_step(
         if any(item in reference for item in evidence):
             raise ModelRetry("History, instructions, advice and waits without observations are not this step's evidence. "
                              "Cite an original observation or gather fresh evidence.")
-        known = {o.id for o in hooks.observations}
+        known = {o.id for o in hooks.observations} - reference
         if any(item not in known for item in evidence):
             raise ModelRetry("Evidence must contain exact observation IDs only, without explanations. "
                              "Put explanations in conclusion. Valid IDs: " + json.dumps(sorted(known)))

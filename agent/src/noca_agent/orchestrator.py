@@ -47,7 +47,6 @@ UNATTENDED_SERVICE_PAUSE_SECONDS = 15
 
 def eligible_evidence(results: dict) -> dict[str, list[str]]:
     """Observation IDs completion checks accept, by settled and verified step."""
-    # Another step's history (step_details) and skill instructions (load_capability) are not evidence.
     return {step_id: [o.id for o in result.observations
                       if o.can_cite() and all(Path(p).is_file() for p in o.artifacts)]
             for step_id, result in results.items()
