@@ -54,7 +54,8 @@ from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
-from .audit import AuditHooks, ChatGPTPlanError, ModelRetryPolicy
+from .audit import AuditHooks, ModelRetryPolicy
+from .chatgpt_errors import ChatGPTPlanError
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions

@@ -19,7 +19,8 @@ from pydantic_ai import Agent, BinaryContent, ToolOutput, UsageLimits
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.models import Model
 
-from .audit import AuditHooks, ChatGPTPlanError, ModelRetryPolicy
+from .audit import AuditHooks, ModelRetryPolicy
+from .chatgpt_errors import ChatGPTPlanError
 from .config import ConfigurationError, Settings
 from .mcp import server_summary
 from .executor import Profile, configured_model, output_truncated

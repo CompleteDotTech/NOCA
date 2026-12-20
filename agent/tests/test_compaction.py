@@ -10,7 +10,7 @@ from pydantic_ai.usage import RequestUsage
 
 from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse, UserPromptPart, ToolCallPart, ToolReturnPart, TextPart, ModelMessagesTypeAdapter, ToolSearchReturnPart, ToolAvailabilityDeltaPart
 from noca_agent.compaction import ExecutorCompaction, IMAGE_PLACEHOLDER, MAX_IMAGE_BYTES, MAX_SUMMARY_FAILURES, SUMMARY_PREFIX, image_bytes, archive_lineage, as_plain_conversation, estimated_tokens, read_archive, referenced_archives
-from noca_agent.audit import ChatGPTPlanError
+from noca_agent.chatgpt_errors import ChatGPTPlanError
 from noca_agent.config import Limits, ModelSettings, ConfigurationError
 import test_executor as executor
 

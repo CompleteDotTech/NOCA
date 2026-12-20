@@ -18,7 +18,8 @@ from pydantic import SecretStr
 from pydantic_ai import RunUsage
 from pydantic_ai.exceptions import UsageLimitExceeded
 
-from .audit import CHATGPT_PLAN_ERRORS, redact
+from .audit import redact
+from .chatgpt_errors import CHATGPT_PLAN_ERRORS
 from .clients import ServiceClients, ServiceError, operation_finished
 from .compaction import referenced_archives
 from .ledger import NOTE as LEDGER_NOTE, dependencies, ledger

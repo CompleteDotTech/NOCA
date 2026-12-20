@@ -10,7 +10,7 @@ import httpx2
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from noca_agent.audit import ChatGPTPlanError
+from noca_agent.chatgpt_errors import ChatGPTPlanError
 from noca_agent.clients import ServiceClients
 from noca_agent.config import load_settings
 from noca_agent.orchestrator import Orchestrator

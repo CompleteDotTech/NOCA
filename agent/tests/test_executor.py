@@ -25,7 +25,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from noca_agent.audit import ChatGPTPlanError
+from noca_agent.chatgpt_errors import ChatGPTPlanError
 from noca_agent.clients import ServiceClients
 from noca_agent.task_command import task_workspace
 from noca_agent.config import load_settings
