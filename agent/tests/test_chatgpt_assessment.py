@@ -56,10 +56,11 @@ class ChatGPTAssessmentTests(unittest.IsolatedAsyncioTestCase):
                 return httpx2.Response(200, json={"id": "r1", "object": "response", "created_at": 1,
                                                   "model": config.model, "status": "completed", "output": [output]})
 
-            with self.subTest(chatgpt_plan=plan), patch("noca_agent.planner.CHATGPT_HISTORY_IMAGE_BYTES", 8):
+            with self.subTest(chatgpt_plan=plan), patch("noca_agent.executor.CHATGPT_HISTORY_IMAGE_BYTES", 8):
                 async with configured_model(config, 30, transport=httpx2.MockTransport(provider)) as model:
-                    result = await assess_task("Verify", settings=Settings(models={"planner": config}),
-                                               request_budget=1, model=model, context={}, images=images)
+                    # An injected model determines the limit even without a configured planner role.
+                    result = await assess_task("Verify", settings=Settings(), request_budget=1,
+                                               model=model, context={}, images=images)
                 self.assertIsNone(result.error)
                 self.assertEqual(len(requests), 1)
                 content = requests[0]

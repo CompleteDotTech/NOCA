@@ -363,6 +363,11 @@ class _ChatGPTPlanModel(OpenAIResponsesModel):
             raise ChatGPTPlanError.from_transport(exc) from None
 
 
+def model_image_limit(model: Model) -> int | None:
+    """Return the raw screenshot budget in bytes for the model handling the request."""
+    return CHATGPT_HISTORY_IMAGE_BYTES if isinstance(model, _ChatGPTPlanModel) else None
+
+
 @asynccontextmanager
 async def configured_model(settings: ModelSettings, timeout: float, *, transport=None):
     """Own and close the provider transport; SDK retries cannot hide budget usage."""
@@ -934,7 +939,7 @@ async def execute_step(
             if summary is None or summary.response.finish_reason not in (None, "stop"):
                 raise CompactionError("context_compaction_failed")
             return summary.output
-        image_limit = CHATGPT_HISTORY_IMAGE_BYTES if isinstance(selected_model, _ChatGPTPlanModel) else None
+        image_limit = model_image_limit(selected_model)
         if threshold is not None or image_limit is not None:
             compactor = ExecutorCompaction(threshold, hooks.artifacts, summarize, hooks.emit,
                                            history_image_limit=image_limit)

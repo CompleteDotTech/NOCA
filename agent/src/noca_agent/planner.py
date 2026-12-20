@@ -22,10 +22,9 @@ from pydantic_ai.models import Model
 
 from .audit import AuditHooks, ModelRetryPolicy
 from .chatgpt_errors import ChatGPTPlanError
-from .compaction import CHATGPT_HISTORY_IMAGE_BYTES
 from .config import ConfigurationError, Settings
 from .mcp import server_summary
-from .executor import Profile, _ChatGPTPlanModel, configured_model, output_truncated
+from .executor import Profile, configured_model, model_image_limit, output_truncated
 from .skill_library import check_assignment
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
@@ -469,8 +468,7 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
                     hooks.rejection = reason
                     raise ModelRetry(f"Plan rejected ({reason}): {PLAN_CORRECTIONS.get(reason, 'revise the plan.')}")
                 return output
-        image_limit = CHATGPT_HISTORY_IMAGE_BYTES if isinstance(selected, _ChatGPTPlanModel) else None
-        prompt = _prompt(query, context, images, image_limit=image_limit)
+        prompt = _prompt(query, context, images, image_limit=model_image_limit(selected))
         result = await agent.run(prompt, usage_limits=UsageLimits(request_limit=limit),
                                  model_settings={"openai_reasoning_effort": effort} if effort else None)
         if isinstance(result.output, Plan) and len(result.output.steps) > settings.limits.max_steps:
