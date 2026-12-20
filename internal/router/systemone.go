@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -23,15 +24,8 @@ const (
 )
 
 func (p *Proxy) handleSystemOne(w http.ResponseWriter, r *http.Request) {
-	p.mu.RLock()
-	cfg, guardrails, credentialError := p.config.Jev, p.config.Guardrails.Enabled, p.credentialError
-	p.mu.RUnlock()
-	if !cfg.Enabled {
-		writeError(w, http.StatusNotFound, "not_found", "SystemOne is disabled")
-		return
-	}
-	if credentialError != nil || guardrails {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "SystemOne is unavailable with the current router configuration")
+	allowImages, available := p.systemOneAvailability(w)
+	if !available {
 		return
 	}
 	key := strings.TrimSpace(os.Getenv("NOCA_JEV_API_KEY"))
@@ -44,11 +38,11 @@ func (p *Proxy) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnsupportedMediaType, "bad_request", "SystemOne requires JSON")
 		return
 	}
-	_, payload, ok := readJSONPayload(w, r)
+	payload, ok := readSystemOnePayload(w, r)
 	if !ok {
 		return
 	}
-	hasImages, valid := validateSystemOne(payload, r.Header, cfg.AllowImages)
+	hasImages, valid := validateSystemOne(payload, r.Header, allowImages)
 	if !valid {
 		writeError(w, http.StatusBadRequest, "bad_request", "unsupported SystemOne request")
 		return
@@ -58,6 +52,76 @@ func (p *Proxy) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid SystemOne request")
 		return
 	}
+	if len(body) > maxRequestBody {
+		writeError(w, http.StatusBadRequest, "bad_request", "SystemOne request exceeds 25MB")
+		return
+	}
+	// The configuration may have changed while the caller uploaded the request body.
+	allowImages, available = p.systemOneAvailability(w)
+	if !available {
+		return
+	}
+	if hasImages && !allowImages {
+		writeError(w, http.StatusBadRequest, "bad_request", "unsupported SystemOne request")
+		return
+	}
+	p.forwardSystemOne(w, r, body, key, hasImages)
+}
+
+func (p *Proxy) systemOneAvailability(w http.ResponseWriter) (allowImages, available bool) {
+	p.mu.RLock()
+	cfg, guardrails, credentialError := p.config.Jev, p.config.Guardrails.Enabled, p.credentialError
+	if pending := p.pendingConfig; pending != nil {
+		// Honor restrictions from a pending reload even while other providers' credentials are unavailable.
+		cfg.Enabled = cfg.Enabled && pending.Jev.Enabled
+		cfg.AllowImages = cfg.AllowImages && pending.Jev.AllowImages
+		guardrails = guardrails || pending.Guardrails.Enabled
+	}
+	p.mu.RUnlock()
+	if !cfg.Enabled {
+		writeError(w, http.StatusNotFound, "not_found", "SystemOne is disabled")
+		return false, false
+	}
+	if credentialError != nil || guardrails {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "SystemOne is unavailable with the current router configuration")
+		return false, false
+	}
+	return cfg.AllowImages, true
+}
+
+func readSystemOnePayload(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	body, ok := readJSONBody(w, r)
+	if !ok {
+		return nil, false
+	}
+	var payload map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err == nil {
+		if _, err := decoder.Token(); err == io.EOF {
+			return payload, true
+		}
+	}
+	writeError(w, http.StatusBadRequest, "bad_request", "request body must be valid JSON")
+	return nil, false
+}
+
+func (p *Proxy) forwardSystemOne(w http.ResponseWriter, r *http.Request, body []byte, key string, hasImages bool) {
+	start := time.Now()
+	sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	w = sr
+	defer func() {
+		p.tel.record(RequestRecord{
+			Time:       start.UTC(),
+			Method:     r.Method,
+			Path:       r.URL.Path,
+			Alias:      systemOneModel,
+			Model:      systemOneModel,
+			Provider:   "typesafe",
+			LatMS:      int(time.Since(start) / time.Millisecond),
+			StatusCode: sr.status,
+		})
+	}()
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, systemOneURL, bytes.NewReader(body))
@@ -74,7 +138,11 @@ func (p *Proxy) handleSystemOne(w http.ResponseWriter, r *http.Request) {
 	client := &http.Client{Transport: p.client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "upstream_error", "SystemOne request failed")
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeError(w, http.StatusGatewayTimeout, "upstream_timeout", "SystemOne request timed out")
+		} else {
+			writeError(w, http.StatusBadGateway, "upstream_error", "SystemOne request failed")
+		}
 		return
 	}
 	defer func() { _ = response.Body.Close() }()

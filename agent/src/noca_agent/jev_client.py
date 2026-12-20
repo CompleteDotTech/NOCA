@@ -3,6 +3,7 @@
 
 """Bounded TypeSafe System One client used by the optional Jev tools."""
 
+import asyncio
 import base64
 from collections.abc import Callable
 from io import BytesIO
@@ -27,8 +28,8 @@ def _open_image(raw: bytes) -> Image.Image:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(raw)) as image:
-                if image.format not in ("PNG", "JPEG") or getattr(image, "n_frames", 1) != 1:
+            with Image.open(BytesIO(raw), formats=("PNG", "JPEG")) as image:
+                if image.get_format_mimetype() == "image/apng" or getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Expected a still PNG or JPEG")
                 if image.width * image.height > _MAX_PIXELS:
                     raise ValueError("Image has too many pixels")
@@ -54,14 +55,17 @@ def _prepare_image(raw: bytes) -> bytes:
         scale = min(max(1.0, lower), upper)
         size = (min(1568, max(280, round(width * scale))),
                 min(1568, max(280, round(height * scale))))
-        resized = image.resize(size, Image.Resampling.LANCZOS) if size != image.size else image
-        # Strip embedded metadata and normalize unusual JPEG modes (e.g. CMYK).
-        with resized.convert("RGBA") as pixels, BytesIO() as output:
+        # Normalize before resizing so packed, palette and high-bit-depth inputs
+        # also use the requested resampling filter.
+        mode = "RGBA" if image.has_transparency_data else "RGB"
+        with image.convert(mode) as pixels, BytesIO() as output:
             pixels.info.clear()
-            pixels.save(output, format="PNG")
+            if size == pixels.size:
+                pixels.save(output, format="PNG")
+            else:
+                with pixels.resize(size, Image.Resampling.LANCZOS) as resized:
+                    resized.save(output, format="PNG")
             data = output.getvalue()
-        if resized is not image:
-            resized.close()
         if len(data) > MAX_IMAGE_BYTES:
             raise ValueError("Prepared image is too large")
         return data
@@ -107,6 +111,42 @@ def _answers(answers: object, questions: dict) -> dict | None:
     return answers
 
 
+def _valid_questions(questions: dict, has_images: bool) -> bool:
+    for name, question in questions.items():
+        if not isinstance(name, str) or not name or not isinstance(question, dict):
+            return False
+        kind = question.get("type")
+        if kind == "noul":
+            continue
+        if kind == "box" and has_images and "criteria" not in question:
+            continue
+        if kind == "choice":
+            criteria = question.get("criteria")
+            if (isinstance(criteria, dict) and 2 <= len(criteria) <= 255
+                    and all(isinstance(option, str) and option for option in criteria)):
+                continue
+        return False
+    return True
+
+
+def _encode_request(body: dict) -> bytes:
+    payload = bytearray()
+    encoder = json.JSONEncoder(allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    for part in encoder.iterencode(body):
+        chunk = part.encode("utf-8")
+        if len(payload) + len(chunk) > _MAX_REQUEST_BYTES:
+            raise ValueError("Request is too large")
+        payload.extend(chunk)
+    return bytes(payload)
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Repeated response field")
+    return result
+
+
 async def decide(http: httpx2.AsyncClient, url: str, state: dict, questions: dict, *,
                  images: dict[str, bytes] | None = None,
                  reserve: Callable[[], None]) -> tuple[dict | None, int, int]:
@@ -114,40 +154,54 @@ async def decide(http: httpx2.AsyncClient, url: str, state: dict, questions: dic
     try:
         if not isinstance(state, dict) or not isinstance(questions, dict) or not questions:
             return None, 0, 0
-        if not images and any(q.get("type") == "box" for q in questions.values()):
+        if images is not None and not isinstance(images, dict):
+            return None, 0, 0
+        if not _valid_questions(questions, bool(images)):
             return None, 0, 0
         body = {"model": MODEL, "state": dict(state), "questions": questions}
+        payload = _encode_request(body)
         if images:
             assets = {}
+            bytes_used = len(payload)
             for key, raw in images.items():
                 if not isinstance(key, str) or not key or key in state:
                     return None, 0, 0
                 reference = str(uuid.uuid4())
+                encoded = base64.b64encode(_prepare_image(raw)).decode("ascii")
+                bytes_used += len(encoded)
+                if bytes_used > _MAX_REQUEST_BYTES:
+                    return None, 0, 0
                 body["state"][key] = reference
-                assets[reference] = {"type": "image", "format": "png", "data_base64":
-                                     base64.b64encode(_prepare_image(raw)).decode("ascii")}
+                assets[reference] = {"type": "image", "format": "png", "data_base64": encoded}
             body["assets"] = assets
-        payload = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        if len(payload) > _MAX_REQUEST_BYTES:
-            return None, 0, 0
-    except (ValueError, TypeError, OverflowError):
+            payload = _encode_request(body)
+    except (ValueError, TypeError, OverflowError, RecursionError):
         return None, 0, 0
 
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
     if images:
         headers["TypeSafe-Danger-Zone-Images"] = "true"
     reserve()
     try:
-        async with http.stream("POST", url, content=payload, headers=headers) as response:
-            if response.status_code != 200:
-                return None, 0, 0
-            data = bytearray()
-            async for chunk in response.aiter_bytes():
-                if len(data) + len(chunk) > _MAX_RESPONSE_BYTES:
+        # The service client applies the same timeout to each HTTP phase. Also
+        # bound the full exchange, including a slowly streamed response.
+        async with asyncio.timeout(http.timeout.read):
+            async with http.stream("POST", url, content=payload, headers=headers) as response:
+                if response.status_code != 200:
                     return None, 0, 0
-                data.extend(chunk)
-        result = json.loads(data)
-    except (httpx2.HTTPError, ValueError, RecursionError):
+                if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                    return None, 0, 0
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > _MAX_RESPONSE_BYTES:
+                        return None, 0, 0
+                    data.extend(chunk)
+        result = json.loads(data, object_pairs_hook=_unique_object)
+    except (httpx2.HTTPError, TimeoutError, ValueError, RecursionError):
         return None, 0, 0
     if not isinstance(result, dict) or result.get("model") != MODEL:
         return None, 0, 0

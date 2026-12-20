@@ -1003,6 +1003,14 @@ class Orchestrator:
 
     async def _execute_batch(self, batch, allocation):
         cancel = asyncio.Event()
+        active_steps = len(batch)
+
+        def may_request_jev():
+            # The local request limit is shared by parallel steps. At the point of
+            # reservation leave a prediction per active step and a final assessment.
+            remaining = self._remaining()
+            return remaining is None or remaining > active_steps + 1
+
         tasks = [asyncio.create_task(execute_step(
             step_id=step.id, instructions=step.description, profile=step.profile, skills=step.skills,
             settings=self.settings, clients=self.clients,
@@ -1010,7 +1018,7 @@ class Orchestrator:
             approval_required=self.approval_required, task_context=json.dumps(self._context("executor", step.id)),
             prior_observations={r.step_id: r.observations for r in self.results.values() if r.step_id != step.id},
             request_budget=allocation, cancel=cancel, model=self.executor_model,
-            on_request=lambda: self._reserve_request(executor=True),
+            on_request=lambda: self._reserve_request(executor=True), may_request_jev=may_request_jev,
             on_substep=lambda step_id=step.id: self._reserve_request(step_id),
             substep_limit=self.substep_limit, audit=self._audit("executor", step.id),
             before_prediction=(lambda step_id=step.id: self.before_prediction(step_id)) if self.before_prediction else None,
@@ -1022,6 +1030,7 @@ class Orchestrator:
         try:
             while pending:
                 done, pending = await asyncio.wait(pending, timeout=0.1, return_when=asyncio.FIRST_COMPLETED)
+                active_steps = len(pending)
                 errors = []
                 for result in await asyncio.gather(*done, return_exceptions=True):
                     if isinstance(result, BaseException):
