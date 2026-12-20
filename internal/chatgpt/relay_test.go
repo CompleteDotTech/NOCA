@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
@@ -94,6 +95,65 @@ func TestRelayConcurrentBudget(t *testing.T) {
 	}
 }
 
+func TestRelayStopsPendingUploadOnPlanLimit(t *testing.T) {
+	var calls atomic.Int32
+	const code = "subscription_sharing_usage_limit_exceeded"
+	r := &relay{path: testPath, key: "test", remaining: 2, timeout: time.Second, diagnostics: io.Discard,
+		complete: func(context.Context, []byte) ([]byte, error) {
+			calls.Add(1)
+			return nil, &responses.Error{Status: 429, Code: code}
+		}}
+	reader, writer := io.Pipe()
+	defer func() { _ = writer.Close() }()
+	req := httptest.NewRequest(http.MethodPost, testPath, reader)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+r.key)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = reader.Close() }()
+		r.ServeHTTP(w, req)
+	}()
+	// Once Write returns, the relay has reserved this request but still needs EOF.
+	if _, err := writer.Write([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if got := relayPost(r); got.Code != 429 {
+		t.Fatalf("parallel request returned %d", got.Code)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if calls.Load() != 1 || w.Code != 429 || !strings.Contains(w.Body.String(), code) {
+		t.Fatalf("forwarded %d calls; upload returned %d %s", calls.Load(), w.Code, w.Body)
+	}
+}
+
+func TestRelayForwardsRetryAfter(t *testing.T) {
+	r := &relay{path: testPath, key: "test", remaining: 1, timeout: time.Second, diagnostics: io.Discard,
+		complete: func(context.Context, []byte) ([]byte, error) {
+			return nil, &responses.Error{Status: 503, Code: "subscription_sharing_usage_unavailable", RetryAfterSeconds: 180}
+		}}
+	w := relayPost(r)
+	if w.Code != 503 || w.Header().Get("Retry-After") != "180" {
+		t.Fatalf("unexpected transient response: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestRelayClassifiesOversizedUpload(t *testing.T) {
+	r := &relay{path: testPath, key: "test", remaining: 1, diagnostics: io.Discard}
+	req := httptest.NewRequest(http.MethodPost, testPath, iotest.ErrReader(&http.MaxBytesError{Limit: responses.MaxRequestBytes}))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+r.key)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != 413 || !strings.Contains(w.Body.String(), "request_too_large") {
+		t.Fatalf("unexpected oversize error: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestRelayErrorsAndRedaction(t *testing.T) {
 	for _, tc := range []struct {
 		failure       error
@@ -103,6 +163,7 @@ func TestRelayErrorsAndRedaction(t *testing.T) {
 		{session.ErrLoginRequired, "chatgpt_login_required", 401, 1},
 		{session.ErrPlanDisabled, "chatgpt_consent_required", 403, 1},
 		{&responses.Error{Status: 429, Code: "subscription_sharing_usage_limit_exceeded", RequestID: "req_dummy"}, "subscription_sharing_usage_limit_exceeded", 429, 1},
+		{&responses.Error{Status: 503, Code: "subscription_sharing_usage_limit_exceeded"}, "subscription_sharing_usage_limit_exceeded", 503, 1},
 		{&responses.Error{Status: 502, Code: "stream_interrupted"}, "stream_interrupted", 502, 1},
 		{&responses.Error{Status: 503, Code: "subscription_sharing_usage_unavailable"}, "subscription_sharing_usage_unavailable", 503, 2},
 		{errors.New("sensitive upstream detail"), "chatgpt_relay_error", 503, 2},

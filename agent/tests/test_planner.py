@@ -506,6 +506,30 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(reservations), attempts)
                 self.assertNotIn("private-secret", str((result, events)))
 
+    async def test_chatgpt_retry_after_respects_retry_window(self):
+        config = self.settings.model_for("planner")
+        config.api, config.chatgpt_plan = "responses", True
+        config.base_url = "http://127.0.0.1:18427/p/profile/v1"
+        self.settings.limits.model_retries = 1
+        self.settings.limits.model_retry_seconds = 120
+        temporary = "subscription_sharing_usage_unavailable"
+        for delay, expected in (("180", None), ("20", 20), ("2.5", 2), ("2147483648", 2)):
+            with self.subTest(delay=delay):
+                def relay(request):
+                    return httpx2.Response(503, headers={"Retry-After": delay},
+                        json={"error": {"type": "chatgpt_plan_error", "code": temporary}})
+                async with configured_model(config, 30, transport=httpx2.MockTransport(relay)) as model:
+                    with patch("noca_agent.audit.asyncio.sleep", new=AsyncMock()) as sleep, \
+                            patch("noca_agent.audit.random.uniform", return_value=1):
+                        result = await create_plan("verify", settings=self.settings, model=model, request_budget=2)
+                self.assertEqual(result.error, temporary)
+                if expected is None:
+                    sleep.assert_not_awaited()
+                    self.assertEqual(result.model_requests, 1)
+                else:
+                    sleep.assert_awaited_once_with(expected)
+                    self.assertEqual(result.model_requests, 2)
+
     async def test_second_correction_can_recover_recorded_malformed_arguments(self):
         malformed = unrepairable_leak()
         calls, reservations = [], []

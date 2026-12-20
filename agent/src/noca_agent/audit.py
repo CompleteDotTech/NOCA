@@ -15,7 +15,7 @@ from uuid import uuid4
 from openai import APIConnectionError
 from pydantic import BaseModel, SecretStr
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.usage import RequestUsage
 
@@ -52,6 +52,7 @@ class ChatGPTPlanError(Exception):
     def __init__(self, code: str, *, retryable: bool = False):
         self.code = code if isinstance(code, str) and code in CHATGPT_PLAN_ERRORS else "chatgpt_relay_error"
         self.retryable = retryable
+        self.headers: dict[str, str] = {}
         super().__init__(self.code)
 
     @classmethod
@@ -67,7 +68,12 @@ class ChatGPTPlanError(Exception):
             "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
             "upstream_timeout", "upstream_unavailable", "upstream_error", "chatgpt_relay_error",
         )
-        return cls(code, retryable=retryable)
+        detail = cls(code, retryable=retryable)
+        # Preserve only the relay's numeric backoff hint, never arbitrary headers.
+        delay = (error.headers or {}).get("retry-after")
+        if retryable and isinstance(delay, str) and re.fullmatch(r"[0-9]{1,10}", delay) and 0 < int(delay) < 2**31:
+            detail.headers["retry-after"] = delay
+        return detail
 
 
 def transient_model_error(error: Exception) -> bool:
@@ -267,10 +273,17 @@ class _RetryModel(WrapperModel):
                 if delay is None:
                     raise
                 self.hooks.emit("model_error", error=type(error).__name__)
+                await self.hooks.pause(delay)
+                try:
+                    self.hooks.reserve_retry()
+                except UsageLimitExceeded:
+                    # A failed reservation must not turn a plan interruption into
+                    # an executor failure that triggers a new planning request.
+                    if isinstance(error, ChatGPTPlanError):
+                        raise error from None
+                    raise
                 self.hooks.emit("model_retry", attempt=retry + 1, error=type(error).__name__,
                                 status=getattr(error, "status_code", None), delay_seconds=round(delay, 2))
-                await self.hooks.pause(delay)
-                self.hooks.reserve_retry()
                 continue
             if (response.finish_reason == "content_filter"
                     and self.hooks.retry_policy.retry_filtered(retry + 1, filtered + 1, time.monotonic() - started)):

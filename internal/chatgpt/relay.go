@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -52,6 +53,26 @@ func (r *relay) reserve() *responses.Error {
 	return nil
 }
 
+func (r *relay) stopCause() *responses.Error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopped
+}
+
+// Match ChatGPTPlanError.from_http. A 5xx alone cannot make a quota
+// rejection or an interrupted stream safe to repeat.
+func retryablePlanError(detail *responses.Error) bool {
+	switch detail.Status {
+	case 408, 500, 502, 503, 504:
+		switch detail.Code {
+		case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
+			"upstream_timeout", "upstream_unavailable", "upstream_error", "chatgpt_relay_error":
+			return true
+		}
+	}
+	return false
+}
+
 func (r *relay) providerError(err error) *responses.Error {
 	var detail *responses.Error
 	switch {
@@ -65,9 +86,7 @@ func (r *relay) providerError(err error) *responses.Error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	// Do not repeat a partial stream or bill for a retry after a hard failure.
-	if (detail.Status < 500 && detail.Status != http.StatusRequestTimeout) ||
-		detail.Code == "stream_invalid" || detail.Code == "stream_interrupted" || detail.Code == "response_incomplete" {
+	if r.stopped == nil && !retryablePlanError(detail) {
 		r.stopped = detail
 	}
 	_, _ = fmt.Fprintln(r.diagnostics, Diagnostic(detail))
@@ -96,6 +115,9 @@ func writeError(w http.ResponseWriter, detail *responses.Error) {
 	w.Header().Set("Content-Type", "application/json")
 	if detail.RequestID != "" {
 		w.Header().Set("X-Request-Id", detail.RequestID)
+	}
+	if detail.RetryAfterSeconds > 0 && retryablePlanError(detail) {
+		w.Header().Set("Retry-After", strconv.Itoa(detail.RetryAfterSeconds))
 	}
 	w.WriteHeader(detail.Status)
 	data := map[string]string{"type": "chatgpt_plan_error", "code": detail.Code, "message": "ChatGPT plan request failed"}
@@ -127,7 +149,17 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, responses.MaxRequestBytes))
 	if err != nil {
-		writeError(w, &responses.Error{Status: http.StatusRequestEntityTooLarge, Code: "invalid_request"})
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, r.providerError(&responses.Error{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large"}))
+		} else {
+			writeError(w, &responses.Error{Status: http.StatusBadRequest, Code: "invalid_request"})
+		}
+		return
+	}
+	// A sibling may have stopped the launch while this request was uploading.
+	if detail := r.stopCause(); detail != nil {
+		writeError(w, detail)
 		return
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), r.timeout)
