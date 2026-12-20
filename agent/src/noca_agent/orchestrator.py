@@ -143,6 +143,7 @@ class Orchestrator:
         # Every step definition activated in any plan generation, by step ID.
         self.step_definitions = {}
         self.target = {}
+        self.chatgpt_error = None
         self.recovery = None
         self.require_reapproval = False
         self.reviewed_interruptions = []
@@ -265,6 +266,7 @@ class Orchestrator:
             self.substep_limit = min(self.substep_limit, checkpoint.get("substep_limit", self.substep_limit))
             self.approve_tools = checkpoint["approve_tools"]
             self.in_flight = list(checkpoint["in_flight"])
+            self.chatgpt_error = checkpoint.get("chatgpt_error")
             self.recovery = checkpoint.get("recovery")
             self.reviewed_interruptions = list(checkpoint.get("reviewed_interruptions", []))
             self.unattended_recoveries = checkpoint.get("unattended_recoveries", 0)
@@ -352,6 +354,18 @@ class Orchestrator:
                      and requests.get(r.human_request.request_id, {}).get("status") in {"answered", "consumed"}
                      and requests[r.human_request.request_id]["response"].get("decision") == "approve"
                      and (not self.target or changed)]
+            if self.chatgpt_error and self.plan and (not self.target or changed):
+                # A replan can reuse old evidence. Renewing one approval cannot
+                # validate another step's observations or task-wide preapproval.
+                siblings = active - {r.step_id for r in renew}
+                if not renew or self.approve_tools or any(
+                    r.step_id in siblings and r.observations and self.target.get(r.profile) != fresh.get(r.profile)
+                    for r in self.results.values()
+                ):
+                    reason = "target_changed" if self.target else "target_snapshot_unavailable"
+                    await self._prepare_recovery(reason, [])
+                    return self._state()
+            self.chatgpt_error = None
             if renew:
                 self.target = fresh
                 # Invalidate old approval atomically before controls can save the
@@ -364,12 +378,6 @@ class Orchestrator:
                     if await self._handle_controls() != "exit":
                         await self._drive(state["query"], state["mode"])
                     await self._release_browser()
-                return self._state()
-            # After a relay pause, an unavailable snapshot cannot bind the old
-            # observations to the current target. Approval renewal above already
-            # requires the operator to review outstanding actions.
-            if checkpoint.get("chatgpt_error") and not self.needs_plan and not self.target:
-                await self._prepare_recovery("target_snapshot_unavailable", [])
                 return self._state()
             if self.target and changed and not self.needs_plan:
                 await self._prepare_recovery("target_changed", [])
@@ -547,8 +555,10 @@ class Orchestrator:
             "assessment_feedback", "assessment_corrections", "evidence_recovery_used", "step_definitions")}
         checkpoint["recovery_version"] = 1
         checkpoint["configuration"] = self._configuration()
-        if status == "paused" and reason in CHATGPT_PLAN_ERRORS:
-            checkpoint["chatgpt_error"] = reason
+        # Record a relay failure with the result, before settlement or target
+        # capture can be interrupted. A racing pause must preserve it as well.
+        if self.chatgpt_error and status in {"planning", "running", "pausing", "paused", "interrupted"}:
+            checkpoint["chatgpt_error"] = self.chatgpt_error
         checkpoint["browser_session_id"] = self.clients.browser_session_id
         started = kwargs.get("started_steps", ())
         settled = {r.step_id for r in kwargs.get("results", ())}
@@ -780,19 +790,18 @@ class Orchestrator:
         return None
 
     async def _loop(self, query, mode):
-        chatgpt_error = None
         while True:
             control = await self._handle_controls()
             if control == "exit":
                 return
             self.needs_plan |= control == "replan"
-            if chatgpt_error:
+            if self.chatgpt_error:
                 # Never issue another prediction in this invocation, even when a
                 # replan or stop races the target snapshot. Pending approvals and
                 # any uncertain effects stay subject to the usual resume checks.
                 await self._settle_before_pause()
                 await self._remember_target()
-                if self._save("paused", chatgpt_error, require_no_controls=True):
+                if self._save("paused", self.chatgpt_error, require_no_controls=True):
                     return
                 continue
             # A clean interruption (no uncertain call) left out of a new plan is
@@ -818,11 +827,10 @@ class Orchestrator:
                                              request_budget=self._remaining(), model=self.planner_model,
                                              context=self._context(), review=self._review_replacement,
                                              on_request=self._reserve_request, audit=self._audit("planner"))
-                self._save("planning", "planning_returned", model_requests=proposal.model_requests)
                 if proposal.error in CHATGPT_PLAN_ERRORS:
-                    chatgpt_error = proposal.error
-                    continue
-                if self._controls():
+                    self.chatgpt_error = proposal.error
+                self._save("planning", "planning_returned", model_requests=proposal.model_requests)
+                if self.chatgpt_error or self._controls():
                     continue
                 if proposal.error:
                     if proposal.error == "planning_interrupted":
@@ -892,8 +900,8 @@ class Orchestrator:
                 if not self._save("running", "steps_started", started_steps=[s.id for s in batch],
                                   require_no_controls=True):
                     continue
-                chatgpt_error = await self._execute_batch(batch, available)
-                if chatgpt_error or self._controls():
+                await self._execute_batch(batch, available)
+                if self.chatgpt_error or self._controls():
                     continue
                 pending_ids = {r["id"] for r in self._state()["requests"] if r["kind"] == "input" and r["status"] in {"pending", "answered"}}
                 humans = [asdict(r.human_request) for r in self.results.values() if r.human_request and r.human_request.request_id in pending_ids]
@@ -927,11 +935,10 @@ class Orchestrator:
                                            request_budget=self._remaining(), context=context,
                                            model=self.planner_model, on_request=self._reserve_request, audit=self._audit("assessment"),
                                            images=self._evidence_images())
-            self._save("running", "completion_assessed", model_requests=assessment.model_requests)
             if assessment.error in CHATGPT_PLAN_ERRORS:
-                chatgpt_error = assessment.error
-                continue
-            if self._controls():
+                self.chatgpt_error = assessment.error
+            self._save("running", "completion_assessed", model_requests=assessment.model_requests)
+            if self.chatgpt_error or self._controls():
                 continue
             if assessment.error:
                 if assessment.error == "planning_interrupted":
@@ -1022,9 +1029,8 @@ class Orchestrator:
                                               for c in result.human_request.approvals})
         return kwargs
 
-    async def _execute_batch(self, batch, allocation) -> str | None:
+    async def _execute_batch(self, batch, allocation):
         cancel = asyncio.Event()
-        chatgpt_error = None
         tasks = [asyncio.create_task(execute_step(
             step_id=step.id, instructions=step.description, profile=step.profile, skills=step.skills,
             settings=self.settings, clients=self.clients,
@@ -1051,8 +1057,8 @@ class Orchestrator:
                         continue
                     collected.append(result)
                     if result.status == "interrupted" and result.error in CHATGPT_PLAN_ERRORS:
-                        chatgpt_error = chatgpt_error or result.error
-                    if chatgpt_error or result.human_request or result.uncertain_call_id:
+                        self.chatgpt_error = self.chatgpt_error or result.error
+                    if self.chatgpt_error or result.human_request or result.uncertain_call_id:
                         cancel.set()
                 if collected:
                     self._save("running", "steps_settled", results=collected)
@@ -1064,7 +1070,6 @@ class Orchestrator:
                     raise errors[0]
                 if self._controls():
                     cancel.set()
-            return chatgpt_error
         except BaseException:
             cancel.set()
             for task in pending:
