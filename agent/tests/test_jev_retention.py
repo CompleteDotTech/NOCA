@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -75,6 +76,7 @@ class BrowserScreenshotRetentionTests(unittest.IsolatedAsyncioTestCase):
                         path, = map(Path, observation.artifacts)
                         self.assertEqual((path.suffix, path.read_bytes()), (suffix, raw))
                         self.assertEqual(observation.artifact_media_type(str(path)), media_type)
+                        self.assertEqual(observation.artifact_sha256, {str(path): hashlib.sha256(raw).hexdigest()})
                         self.assertEqual(observation.result["result"]["tabs"], self.state["tabs"])
                         self.assertEqual(result.output.evidence, [observation.id])
                         screenshot_owner = observation.result["result"] if data_uri else observation.result
