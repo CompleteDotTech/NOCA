@@ -10,6 +10,7 @@ from decimal import Decimal
 from io import BytesIO
 import json
 import math
+import struct
 import uuid
 import warnings
 
@@ -41,7 +42,7 @@ def _open_image(raw: bytes) -> Image.Image:
                     raise ValueError("Image has too many pixels")
                 image.load()
                 return ImageOps.exif_transpose(image)
-    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError,
+    except (UnidentifiedImageError, OSError, SyntaxError, struct.error, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
         raise ValueError("Invalid image") from exc
 

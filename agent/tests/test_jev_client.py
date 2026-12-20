@@ -105,6 +105,19 @@ def test_bad_image_and_collisions_do_not_reserve():
     validate_image(image())
 
 
+def test_truncated_exif_is_rejected_before_reservation():
+    raw = BytesIO()
+    Image.new("RGB", (400, 300)).save(raw, "PNG", exif=b"II*\x00")
+    with pytest.raises(ValueError):
+        validate_image(raw.getvalue())
+
+    def unexpected(*args):
+        pytest.fail("unexpected reservation or request")
+
+    assert run(unexpected, {}, {"q": {"type": "noul"}}, images={"screen": raw.getvalue()},
+               reserve=unexpected) == (None, 0, 0)
+
+
 def test_reserve_exception_propagates():
     def reserve():
         raise RuntimeError("budget")
