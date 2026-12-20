@@ -62,6 +62,21 @@ func verifyCheckRequest(t *testing.T, ctx context.Context, body []byte) checkReq
 }
 
 func TestCheckRoundTrip(t *testing.T) {
+	previous, err := runCheck(t, "blue", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, err := runCheck(t, "blue", previous); current == previous || err == nil {
+		t.Fatal("a citation from a previous check must not pass")
+	}
+	if _, err := runCheck(t, "red", ""); err == nil {
+		t.Fatal("accepted the wrong color with a valid citation")
+	}
+}
+
+func runCheck(t *testing.T, color, citation string) (string, error) {
+	t.Helper()
+	var observation string
 	calls := 0
 	err := Check(t.Context(), "test", func(ctx context.Context, body []byte) ([]byte, error) {
 		calls++
@@ -76,15 +91,23 @@ func TestCheckRoundTrip(t *testing.T) {
 		if calls != 2 || len(request.Input) != 5 || tool.Name != "assess" {
 			t.Fatal("expected assessment with five history items")
 		}
-		verifyCheckHistory(t, request.Input)
-		return checkReply(t, tool.Name, testAssessment), nil
+		observation = verifyCheckHistory(t, request.Input)
+		if strings.Count(string(body), observation) != 1 {
+			t.Fatal("only the tool result should supply the observation ID")
+		}
+		if citation == "" {
+			citation = observation
+		}
+		answer := strings.NewReplacer("obs-1", citation, "blue", color).Replace(testAssessment)
+		return checkReply(t, tool.Name, answer), nil
 	})
-	if err != nil || calls != 2 {
+	if calls != 2 {
 		t.Fatalf("Check: %d calls, error %v", calls, err)
 	}
+	return observation, err
 }
 
-func verifyCheckHistory(t *testing.T, input []json.RawMessage) {
+func verifyCheckHistory(t *testing.T, input []json.RawMessage) string {
 	t.Helper()
 	var reasoning, call, result map[string]any
 	for i, item := range []*map[string]any{&reasoning, &call, &result} {
@@ -112,6 +135,12 @@ func verifyCheckHistory(t *testing.T, input []json.RawMessage) {
 	if r, g, b, a := img.At(0, 0).RGBA(); r != 0 || g != 0 || b != 65535 || a != 65535 {
 		t.Fatal("synthetic image should be opaque blue")
 	}
+	var output map[string]string
+	raw, _ := result["output"].(string)
+	if json.Unmarshal([]byte(raw), &output) != nil || output["step_id"] != "s1" || output["observation_id"] == "" {
+		t.Fatal("missing evidence in the tool result")
+	}
+	return output["observation_id"]
 }
 
 func TestCheckRejectsInvalidResults(t *testing.T) {
@@ -125,7 +154,7 @@ func TestCheckRejectsInvalidResults(t *testing.T) {
 		{"wrong function", [][]byte{checkReply(t, "private-data", testPlan)}},
 		{"wrong namespace", [][]byte{[]byte(strings.Replace(string(good), "noca", "private-data", 1))}},
 		{"invalid plan", [][]byte{checkReply(t, "propose_plan", "private-data")}},
-		{"wrong color", [][]byte{good, checkReply(t, "assess", strings.Replace(testAssessment, "blue", "red", 1))}},
+		{"guessed citation", [][]byte{good, checkReply(t, "assess", testAssessment)}},
 		{"wrong evidence", [][]byte{good, checkReply(t, "assess", strings.Replace(testAssessment, "obs-1", "private-data", 1))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

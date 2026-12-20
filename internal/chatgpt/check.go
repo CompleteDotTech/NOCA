@@ -5,6 +5,7 @@ package chatgpt
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -92,10 +93,17 @@ func Check(ctx context.Context, model string, complete func(context.Context, []b
 	for _, item := range plan.output {
 		input = append(input, item)
 	}
+	// Only the replayed tool result supplies the citation. A model that sees
+	// just the final user message cannot pass by echoing a fixed observation ID.
+	observation := "obs-" + rand.Text()
+	result, err := json.Marshal(map[string]string{"step_id": "s1", "observation_id": observation})
+	if err != nil {
+		return err
+	}
 	input = append(input,
-		map[string]string{"type": "function_call_output", "call_id": plan.id, "output": `{"step_id":"s1","observation_id":"obs-1"}`},
+		map[string]string{"type": "function_call_output", "call_id": plan.id, "output": string(result)},
 		map[string]any{"role": "user", "content": []any{
-			map[string]string{"type": "input_text", "text": "Assess requirement r1 using observation obs-1 from s1. Return the image color as the conclusion and cite that observation."},
+			map[string]string{"type": "input_text", "text": "Assess requirement r1. Return the image color as the conclusion and cite the exact step_id and observation_id from the tool result."},
 			map[string]string{"type": "input_image", "image_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(data.Bytes())},
 		}},
 	)
@@ -103,7 +111,7 @@ func Check(ctx context.Context, model string, complete func(context.Context, []b
 	if err != nil {
 		return err
 	}
-	if !validAssessment(assessment.arguments) {
+	if !validAssessment(assessment.arguments, observation) {
 		return errors.New("model check failed to identify the test color and cite its observation")
 	}
 	return nil
@@ -162,7 +170,7 @@ func validPlan(args string) bool {
 	return step.ID == "s1" && step.Profile == "computer_use" && strings.TrimSpace(step.Description) != ""
 }
 
-func validAssessment(args string) bool {
+func validAssessment(args, observation string) bool {
 	var assessment struct {
 		Conclusion   string
 		Requirements []struct {
@@ -180,5 +188,5 @@ func validAssessment(args string) bool {
 	result := assessment.Requirements[0]
 	return assessment.Conclusion == "blue" && result.ID == "r1" && result.Status == "satisfied" &&
 		strings.TrimSpace(result.Reason) != "" && len(result.Evidence) == 1 &&
-		result.Evidence[0].Step == "s1" && result.Evidence[0].Observation == "obs-1"
+		result.Evidence[0].Step == "s1" && result.Evidence[0].Observation == observation
 }
