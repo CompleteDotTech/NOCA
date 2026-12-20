@@ -3,6 +3,9 @@
 
 """Advisory checks for visible requirements in one retained screenshot."""
 
+from typing import Annotated
+
+from pydantic import Field
 from pydantic_ai import ModelRetry
 
 
@@ -12,14 +15,18 @@ _MAX_REQUIREMENT_LENGTH = 300
 
 def tools(ctx) -> list:
     async def jev_check_evidence(
-        observation_id: str, requirements: list[str], artifact_index: int | None = None
+        observation_id: str,
+        requirements: list[str],
+        artifact_index: Annotated[int, Field(strict=True, ge=0)] | None = None,
     ) -> dict:
         """Check visible requirements against a retained screenshot as advisory evidence.
 
+        Cite the original screenshot observation when reporting step evidence.
+
         Args:
-            observation_id: ID of the observation containing the screenshot.
-            requirements: One to eight concise, independently visible requirements.
-            artifact_index: Screenshot artifact index, or omit for the last screenshot.
+            observation_id: ID of an original screenshot observation from this step.
+            requirements: One to eight independently visible requirements of at most 300 characters each.
+            artifact_index: Zero-based screenshot artifact index, or omit for the last screenshot.
         """
         if not isinstance(observation_id, str) or not observation_id.strip() or len(observation_id) > 200:
             raise ModelRetry("Provide a nonempty observation ID of at most 200 characters.")
@@ -31,6 +38,8 @@ def tools(ctx) -> list:
             raise ModelRetry("Provide one to eight nonempty requirements of at most 300 characters each.")
 
         image = ctx.image(observation_id, artifact_index)
+        if artifact_index is None:
+            artifact_index = ctx.artifact_index(observation_id)
         state = {f"requirement_{i}": requirement for i, requirement in enumerate(requirements)}
         questions = {
             f"item_{i}": {
@@ -50,7 +59,7 @@ def tools(ctx) -> list:
                 probability = answers[f"item_{i}"]["noul"]
                 if probability >= ctx.threshold:
                     status = "supported"
-                elif probability <= 1 - ctx.threshold:
+                elif 1 - probability >= ctx.threshold:
                     status = "missing"
             items.append({"requirement_index": i, "status": status})
         return {"observation_id": observation_id, "artifact_index": artifact_index, "items": items}
