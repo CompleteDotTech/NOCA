@@ -8,10 +8,12 @@ import (
 	"flag"
 	"io"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/NVIDIA/NOCA/internal/chatgpt"
+	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
 )
 
 func TestLocalStatusAndHelp(t *testing.T) {
@@ -63,5 +65,63 @@ func TestAgentExitCode(t *testing.T) {
 	var out bytes.Buffer
 	if err == nil || report(err, &out) != 4 || out.Len() != 0 {
 		t.Errorf("unexpected exit or double diagnostic: %v %q", err, &out)
+	}
+}
+
+func TestAgentSignalExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix signal exit codes")
+	}
+	for sig, want := range map[string]int{"INT": 130, "TERM": 143, "KILL": 137} {
+		err := exec.CommandContext(t.Context(), "sh", "-c", "kill -"+sig+" $$").Run()
+		if code := report(err, io.Discard); code != want {
+			t.Errorf("%s exit code = %d, want %d", sig, code, want)
+		}
+	}
+}
+
+func TestExplicitPorts(t *testing.T) {
+	for _, arg := range []string{"0", "000", "", "65536", "-1", "0x1234"} {
+		var opt options
+		if _, err := opt.parse("agent", []string{"--local-terminal-port", arg}, io.Discard); err == nil {
+			t.Errorf("accepted %q", arg)
+		}
+	}
+	var opt options
+	if _, err := opt.parse("agent", nil, io.Discard); err != nil || opt.terminalPort != 0 {
+		t.Fatal("omitted local terminal override should use the configured target")
+	}
+	if _, err := opt.parse("agent", []string{"--local-terminal-port=01234"}, io.Discard); err != nil || opt.terminalPort != 1234 {
+		t.Fatal("terminal port must be decimal")
+	}
+	if _, err := opt.parse("login", []string{"--callback-port=01843"}, io.Discard); err != nil || opt.port != 1843 {
+		t.Fatal("callback port must be decimal")
+	}
+	if _, err := opt.parse("login", []string{"--callback-port=0"}, io.Discard); err != nil || opt.port != 0 {
+		t.Fatal("callback port zero should select a free port")
+	}
+}
+
+type failAfter int
+
+func (w *failAfter) Write(p []byte) (int, error) {
+	if *w == 0 {
+		return 0, io.ErrClosedPipe
+	}
+	*w--
+	return len(p), nil
+}
+
+func TestOutputFailures(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, arg := range []string{"status", "--help"} {
+		if err := run(t.Context(), []string{arg}, new(failAfter), io.Discard); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("missing %s output error: %v", arg, err)
+		}
+	}
+	out := failAfter(1)
+	if err := printModels("lab", []responses.Model{{Slug: "test"}}, &out); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("missing model row error: %v", err)
 	}
 }
