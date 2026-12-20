@@ -125,6 +125,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleHealth(w)
 	case r.Method == http.MethodGet && r.URL.Path == "/metrics":
 		p.handleMetrics(w)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/systemone":
+		p.handleSystemOne(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/completions":
 		p.handleCompletions(w, r)
 	case r.Method == http.MethodPost &&

@@ -23,8 +23,15 @@ type Config struct {
 	Listen     string              `yaml:"listen"`
 	PublicURL  string              `yaml:"public_url,omitempty"`
 	Guardrails GuardrailsConfig    `yaml:"guardrails,omitempty"`
+	Jev        JevConfig           `yaml:"jev,omitempty"`
 	Routes     map[string]Route    `yaml:"routes"`
 	Providers  map[string]Provider `yaml:"providers"`
+}
+
+// JevConfig controls the optional SystemOne adapter.
+type JevConfig struct {
+	Enabled     bool `yaml:"enabled"`
+	AllowImages bool `yaml:"allow_images"`
 }
 
 // GuardrailsConfig configures the input check applied to chat and Responses requests.

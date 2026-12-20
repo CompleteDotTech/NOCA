@@ -11,6 +11,7 @@ network_policies:
         rules:
           - allow: {method: POST, path: /v1/chat/completions}
           - allow: {method: POST, path: /v1/responses}
+          - allow: {method: POST, path: /v1/systemone}
           - allow: {method: POST, path: /v1/completions}
           - allow: {method: POST, path: /v1/embeddings}
           - allow: {method: GET, path: /health}
