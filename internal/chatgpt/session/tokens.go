@@ -19,9 +19,11 @@ import (
 	"github.com/NVIDIA/NOCA/internal/credentials"
 )
 
+const refreshLeadSeconds = 60
+
 var (
 	errTokenRejected  = errors.New("ChatGPT rejected the token request")
-	errClientRejected = fmt.Errorf("ChatGPT rejected the registered client, %w", ErrLoginRequired)
+	errClientRejected = fmt.Errorf("ChatGPT rejected the registered client (invalid_client). Check the OAuth client configuration, then %w", ErrLoginRequired)
 	errTokenInvalid   = fmt.Errorf("invalid ChatGPT token response, %w", ErrLoginRequired)
 	errTokenUncertain = fmt.Errorf("ChatGPT token exchange interrupted, %w", ErrLoginRequired)
 )
@@ -61,6 +63,10 @@ func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) 
 		return tokenResponse{}, errTokenUncertain
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// A gateway can lose the response after the provider rotated the token.
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+		return tokenResponse{}, errTokenUncertain
+	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 		return tokenResponse{}, ErrUnavailable
 	}
@@ -106,6 +112,10 @@ func earliestRefresh(raw json.RawMessage) (int64, error) {
 	}
 	var t time.Time
 	if json.Unmarshal(raw, &t) == nil {
+		// The profile stores whole seconds. Never open the window early.
+		if t.Nanosecond() != 0 {
+			return t.Unix() + 1, nil
+		}
 		return t.Unix(), nil
 	}
 	n, err := strconv.ParseInt(strings.Trim(string(raw), `"`), 10, 64)
@@ -136,6 +146,11 @@ func (s *Store) credentials(ctx context.Context, p *profileRecord, data tokenRes
 	earliest, err := earliestRefresh(data.Earliest)
 	if err != nil {
 		return err
+	}
+	// Give a short-lived replacement at least half its lifetime before
+	// another caller can refresh it, even when the provider sets no window.
+	if data.ExpiresIn < 2*refreshLeadSeconds {
+		earliest = max(earliest, expiresAt-data.ExpiresIn/2)
 	}
 	p.AccessToken, p.RefreshToken = data.AccessToken, data.RefreshToken
 	p.ExpiresAt, p.RefreshAfter = expiresAt, earliest
@@ -214,7 +229,7 @@ func (s *Store) accessToken(ctx context.Context, profile, id string) (string, er
 			return err
 		}
 		now := s.now().Unix()
-		if p.ExpiresAt <= now+60 && now >= p.RefreshAfter && p.RefreshToken != "" {
+		if p.ExpiresAt <= now+refreshLeadSeconds && now >= p.RefreshAfter && p.RefreshToken != "" {
 			if err := s.refresh(ctx, profile, p); err != nil {
 				return err
 			}
@@ -268,7 +283,11 @@ func (s *Store) refreshFailure(profile string, p *profileRecord, failure error) 
 	switch failure {
 	case ErrLoginRequired:
 		p.tokenSet = tokenSet{}
-	case ErrUnavailable, errTokenRejected, errClientRejected:
+	case errClientRejected:
+		// Require sign-in but retain the refresh token for explicit logout.
+		p.AccessToken = ""
+		p.Refreshing = false
+	case ErrUnavailable, errTokenRejected:
 		// A definite rejection has not consumed the refresh token.
 		p.Refreshing = false
 	default:

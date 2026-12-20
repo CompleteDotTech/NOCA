@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package session
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestGatewayFailureStopsRotation(t *testing.T) {
+	for _, status := range []int{http.StatusBadGateway, http.StatusGatewayTimeout} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			s, _ := tokenFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(status)
+			})
+			if _, err := s.AccessToken(t.Context(), "lab"); !errors.Is(err, errTokenUncertain) {
+				t.Fatalf("expected uncertain rotation, got %v", err)
+			}
+			other := New(s.root)
+			other.issuer = s.issuer
+			if _, err := other.AccessToken(t.Context(), "lab"); !errors.Is(err, ErrLoginRequired) || calls.Load() != 1 {
+				t.Fatalf("expected one exchange and a new sign-in, got %d exchanges and %v", calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUnavailableRotationCanRecover(t *testing.T) {
+	var calls atomic.Int32
+	s, _ := tokenFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(rotatedJSON))
+	})
+	if _, err := s.AccessToken(t.Context(), "lab"); !errors.Is(err, ErrUnavailable) || calls.Load() != 1 {
+		t.Fatalf("expected one temporary rejection, got %v and %d exchanges", err, calls.Load())
+	}
+	if token, err := s.AccessToken(t.Context(), "lab"); err != nil || token != "new-access" || calls.Load() != 2 {
+		t.Fatalf("expected recovery on the next request, got %v and %d exchanges", err, calls.Load())
+	}
+}
+
+func TestRejectedClientRequiresLoginAndAllowsLogout(t *testing.T) {
+	var exchanges, revocations atomic.Int32
+	s, _ := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/accounts/oauth/token":
+			exchanges.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"error":"invalid_client","error_description":"private"}`)
+		case "/.well-known/openid-configuration":
+			_, _ = fmt.Fprintf(w, `{"issuer":"http://%[1]s","revocation_endpoint":"http://%[1]s/revoke"}`, r.Host)
+		case "/revoke":
+			if r.FormValue("token") != "old-refresh" {
+				t.Error("wrong token for logout")
+			}
+			revocations.Add(1)
+		default:
+			t.Error("unexpected endpoint")
+			http.NotFound(w, r)
+		}
+	})
+	_, err := s.AccessToken(t.Context(), "lab")
+	if !errors.Is(err, ErrLoginRequired) || !strings.Contains(err.Error(), "client configuration") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("expected a client configuration diagnostic, got %v", err)
+	}
+	if status, err := s.Status(t.Context(), "lab"); err != nil || status.Connected || status.Enabled {
+		t.Fatalf("expected a disconnected profile, got %v and %v", status, err)
+	}
+	if _, err := s.AccessToken(t.Context(), "lab"); !errors.Is(err, ErrLoginRequired) || exchanges.Load() != 1 {
+		t.Fatalf("expected sign-in without another exchange, got %v and %d exchanges", err, exchanges.Load())
+	}
+	if err := s.Logout(t.Context(), "lab"); err != nil || revocations.Load() != 1 {
+		t.Fatalf("expected one revocation, got %v and %d revocations", err, revocations.Load())
+	}
+}
+
+func TestConcurrentAccessReusesShortRotation(t *testing.T) {
+	var calls atomic.Int32
+	s, p := tokenFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, `{"access_token":"new-access","refresh_token":"replacement","token_type":"Bearer","expires_in":60}`)
+	})
+	assertConcurrentAccess(t, s, p.ID)
+	if calls.Load() != 1 {
+		t.Fatalf("expected one exchange for both callers, got %d", calls.Load())
+	}
+}
+
+func TestFractionalRefreshWindowOverridesLocalLeadTime(t *testing.T) {
+	var calls atomic.Int32
+	now := time.Now().UTC().Truncate(time.Second)
+	window := now.Add(45*time.Second + 500*time.Millisecond)
+	s, _ := tokenFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprintf(w, `{"access_token":"new-access","refresh_token":"replacement","token_type":"Bearer","expires_in":60,"earliest_refresh_at":%q}`, window.Format(time.RFC3339Nano))
+	})
+	s.now = func() time.Time { return now }
+	if _, err := s.AccessToken(t.Context(), "lab"); err != nil {
+		t.Fatal(err)
+	}
+	now = window.Truncate(time.Second)
+	if _, err := s.AccessToken(t.Context(), "lab"); err != nil || calls.Load() != 1 {
+		t.Fatalf("refreshed before the fractional boundary, got %d exchanges and %v", calls.Load(), err)
+	}
+	now = now.Add(time.Second)
+	if _, err := s.AccessToken(t.Context(), "lab"); err != nil || calls.Load() != 2 {
+		t.Fatalf("expected refresh in the first full second, got %d exchanges and %v", calls.Load(), err)
+	}
+}
