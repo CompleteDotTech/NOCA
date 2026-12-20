@@ -435,12 +435,17 @@ async def lifespan(app: FastAPI):
         visual=visual_planning,
         confidence_threshold=config.verification_confidence_threshold,
     )
+    def has_held_input(token_id: str, lease_id: str) -> bool:
+        held = scheduler.physical_session(token_id, lease_id).held_input_inventory()
+        return bool(held.buttons or held.non_modifier_keys or held.modifier_keys_reverse_order)
+
     successor_service = BasicSuccessorService(
         clock=clock,
         semantic_state_store=semantic_state_store,
         visual_state_store=visual_state_store,
         semantic_service=semantic_service,
         visual_capture=visual_capture,
+        has_held_input=has_held_input if visual_provider == "linux-hyprland" else None,
     )
     coordinator = ActionCoordinator(
         reconciler=reconciler,

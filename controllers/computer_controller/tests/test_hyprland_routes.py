@@ -13,7 +13,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from computer_controller.main import app
-from computer_controller.platforms.linux import hyprland, wayland_tools
+from computer_controller.platforms.linux import hyprland, wayland_devices, wayland_tools
 from computer_controller.tests.test_hyprland_native import FakeHyprland
 
 
@@ -38,6 +38,13 @@ class HyprlandRouteFixture(unittest.TestCase):
         self.enterContext(patch.object(hyprland, "run_tool", self.desktop.run))
         self.submit = self.enterContext(patch.object(wayland_tools, "run_tool", return_value=b""))
 
+        self.pointer_device = self.enterContext(
+            patch.object(wayland_devices, "VirtualPointer", autospec=True)
+        ).return_value
+        self.keyboard_device = self.enterContext(
+            patch.object(wayland_devices, "VirtualKeyboard", autospec=True)
+        ).return_value
+
     @cached_property
     def client(self):
         # Select the test's environment before the real service lifespan begins.
@@ -57,7 +64,7 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
             config = self.data(self.client.get("/debug/inputConfig", headers=headers))
         probe.assert_not_called()
         self.assertEqual(config["session_type"], "wayland")
-        self.assertEqual(config["backend_selection_order"], ["wlrctl", "wtype"])
+        self.assertEqual(config["backend_selection_order"], ["wayland-virtual-pointer", "wayland-virtual-keyboard"])
         self.assertEqual(config["virtual_screen"], {"x": -40, "y": 10, "width": 40, "height": 30})
         semantic = self.client.get("/accessibility/capabilities", headers=headers)
         self.assertEqual(semantic.json()["error"]["code"], "unsupported_capability")
@@ -74,6 +81,7 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
         self.assertEqual(capabilities["input_keyboard_backends"], [])
         self.assertEqual(capabilities["input_pointer_backends"], [])
         self.assertEqual(self.desktop.calls, [])
+        self.pointer_device.button.assert_not_called()
         self.submit.assert_not_called()
 
     def test_default_capture_is_bound_to_the_single_configured_display(self):
@@ -81,8 +89,8 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
         capabilities = self.data(self.client.get("/screenshot/capabilities"))
         self.assertEqual(capabilities["supported_capture_roots"], ["display"])
         self.assertEqual(capabilities["capture_backends"], ["hyprland-grim"])
-        self.assertEqual(capabilities["input_pointer_backends"], ["wlrctl"])
-        self.assertEqual(capabilities["input_keyboard_backends"], ["wtype"])
+        self.assertEqual(capabilities["input_pointer_backends"], ["wayland-virtual-pointer"])
+        self.assertEqual(capabilities["input_keyboard_backends"], ["wayland-virtual-keyboard"])
         roots = self.data(self.client.get("/accessibility/roots"))["roots"]
         self.assertEqual([(r["provider"], r["kind"]) for r in roots],
                          [("linux-hyprland", "display")])
@@ -93,6 +101,7 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
         self.assertEqual(state["header"]["root_id"], roots[0]["root_id"])
         self.assertEqual(state["geometry"]["display_id"], "DP-2")
         self.assertEqual(state["geometry"]["capture_origin_desktop_px"], {"x": -40, "y": 10})
+        self.pointer_device.button.assert_not_called()
         self.submit.assert_not_called()
 
     def test_click_uses_owned_state_and_capture_coordinates(self):
@@ -101,14 +110,17 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
         denied = self.client.post("/mouse/click", json=action,
                                   headers={"Authorization": "Bearer observer"})
         self.assertEqual(denied.status_code, 403)
+        self.pointer_device.button.assert_not_called()
         self.submit.assert_not_called()
         result = self.data(self.client.post("/mouse/click", json=action))["results"][0]
         self.assertTrue(result["dispatched"], result)
         self.assertEqual(result["execution"]["desktop_coordinates"], {"x": -30, "y": 20})
-        self.assertEqual(self.submit.call_args.args[0], ("wlrctl", "pointer", "click", "left"))
-        self.submit.reset_mock()
+        self.assertEqual([c.args[:2] for c in self.pointer_device.button.call_args_list],
+                         [("left", True), ("left", False)])
+        self.pointer_device.reset_mock()
         stale = self.client.post("/mouse/click", json=action)
         self.assertEqual(stale.json()["error"]["code"], "state_stale")
+        self.pointer_device.button.assert_not_called()
         self.submit.assert_not_called()
 
     def test_off_output_pointer_position_is_omitted(self):
@@ -143,13 +155,14 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
                 }))["results"][0]
                 self.assertFalse(result["dispatched"])
                 self.assertEqual(result["error"]["code"], code)
+                self.pointer_device.button.assert_not_called()
                 self.submit.assert_not_called()
 
     def test_unsupported_batch_rejected_before_the_first_click(self):
         state = self.data(self.client.get("/screenshot/"))["state"]
         for action in (
-            {"action": "drag", "from": POINT, "to": POINT},
-            {"action": "hold_key", "target": {"focused": True}, "key": "a", "duration_ms": 10},
+            {"action": "type_text", "target": {"focused": True}, "text": "abc", "replace": True},
+            {"action": "scroll_delta", "target": POINT, "delta_x": 10001, "delta_y": 1},
         ):
             with self.subTest(operation=action["action"]):
                 response = self.client.post("/actions", json={
@@ -157,6 +170,7 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
                     "actions": [{"action": "click", "target": POINT}, action],
                 })
                 self.assertEqual(response.json()["error"]["code"], "unsupported_capability")
+                self.pointer_device.button.assert_not_called()
                 self.submit.assert_not_called()
 
     def test_keyboard_requires_the_same_focused_window(self):
@@ -170,6 +184,7 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
             result = self.data(self.client.post("/keyboard/type", json=action))["results"][0]
         self.assertFalse(result["dispatched"])
         self.assertEqual(result["error"]["code"], "visual_focus_precondition_failed")
+        self.pointer_device.button.assert_not_called()
         self.submit.assert_not_called()
         result = self.data(self.client.post("/keyboard/type", json=action))["results"][0]
         self.assertTrue(result["dispatched"], result)
@@ -182,6 +197,7 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
             "state_id": state["header"]["state_id"], "target": POINT,
         })
         self.assertEqual(response.json()["error"]["code"], "unsupported_capability")
+        self.pointer_device.button.assert_not_called()
         self.submit.assert_not_called()
         self.assertEqual(self.client.get("/health/ready").status_code, 503)
 
@@ -193,4 +209,97 @@ class HyprlandRoutesTests(HyprlandRouteFixture):
         response = self.client.get("/screenshot/")
         self.assertEqual(response.json()["error"]["code"], "capture_unavailable")
         self.assertNotIn("data", response.json())
+        self.pointer_device.button.assert_not_called()
+        self.submit.assert_not_called()
+
+
+class HyprlandGestureTests(HyprlandRouteFixture):
+    end = {"point": {"space": "capture_px", "x": 18, "y": 14}}
+
+    def setUp(self):
+        super().setUp()
+        self.pointer_device.move.side_effect = self.move
+
+    def move(self, dx, dy, deadline):
+        self.desktop.cursor["x"] += dx
+        self.desktop.cursor["y"] += dy
+
+    def submit_actions(self, *actions):
+        header = self.data(self.client.get("/screenshot/"))["state"]["header"]
+        return self.data(self.client.post("/actions", json={
+            "state_id": header["state_id"], "actions": list(actions),
+        }))["results"]
+
+    def assert_balanced_button(self):
+        self.assertEqual([c.args[:2] for c in self.pointer_device.button.call_args_list],
+                         [("left", True), ("left", False)])
+        self.pointer_device.close.assert_called_once()
+        self.assertTrue(self.data(self.client.get("/health/ready"))["ready"])
+
+    def test_drag_steps_and_final_position(self):
+        result, = self.submit_actions({
+            "action": "drag", "from": POINT, "to": self.end, "duration_ms": 0, "steps": 4,
+        })
+        self.assertTrue(result["dispatched"], result)
+        self.assertNotIn("error", result)
+        self.assertEqual(self.desktop.cursor, {"x": -22, "y": 24})
+        self.assertEqual([c.args[:2] for c in self.pointer_device.move.call_args_list], [(2, 1)] * 4)
+        self.assert_balanced_button()
+
+    def test_batch_keeps_button_held_until_matching_release(self):
+        results = self.submit_actions(
+            {"action": "mouse_down", "target": POINT},
+            {"action": "move_pointer", "target": self.end},
+            {"action": "mouse_up"},
+        )
+        self.assertEqual(len(results), 3, results)
+        self.assertTrue(all(r["dispatched"] and "error" not in r for r in results), results)
+        self.assertEqual([c[0] for c in self.pointer_device.method_calls],
+                         ["button", "move", "button", "close"])
+        self.assert_balanced_button()
+
+    def test_button_cannot_remain_down_across_requests(self):
+        header = self.data(self.client.get("/screenshot/"))["state"]["header"]
+        response = self.client.post("/actions", json={
+            "state_id": header["state_id"], "actions": [{"action": "mouse_down", "target": POINT}],
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "invalid_request")
+        self.pointer_device.button.assert_not_called()
+
+    def test_scope_loss_mid_drag_stops_motion_and_releases(self):
+        def switch(dx, dy, deadline):
+            self.move(dx, dy, deadline)
+            self.desktop.monitors[0]["activeWorkspace"]["id"] = 99
+
+        self.pointer_device.move.side_effect = switch
+        result, = self.submit_actions({
+            "action": "drag", "from": POINT, "to": self.end, "duration_ms": 0, "steps": 4,
+        })
+        self.assertEqual(result["execution"]["status"], "unknown")
+        self.assertEqual(result["execution"]["native_error_category"], "hyprland_workspace_unavailable")
+        self.assertIsNone(result["execution"]["system_pointer_moved"])
+        self.assertEqual(result["cleanup"]["released_buttons"], ["left"])
+        self.pointer_device.move.assert_called_once()
+        self.desktop.monitors[0]["activeWorkspace"]["id"] = 13
+        self.assert_balanced_button()
+
+    def test_partial_drag_releases_before_any_successor_capture(self):
+        self.pointer_device.move.side_effect = RuntimeError("interrupted")
+        result, = self.submit_actions({
+            "action": "drag", "from": POINT, "to": self.end, "duration_ms": 0, "steps": 4,
+        })
+        self.assertEqual(result["execution"]["status"], "unknown")
+        self.assertEqual(result["cleanup"]["released_buttons"], ["left"])
+        self.assertEqual(len([cmd for cmd in self.desktop.calls if cmd[0] == "grim"]), 1)
+        self.assert_balanced_button()
+
+    def test_hold_requires_focused_window_and_releases_key(self):
+        result, = self.submit_actions({
+            "action": "hold_key", "target": {"focused": True}, "key": "a", "duration_ms": 10,
+        })
+        self.assertTrue(result["dispatched"], result)
+        self.assertNotIn("error", result)
+        self.assertEqual([c.args[0] for c in self.keyboard_device.set_pressed.call_args_list], [True, False])
+        self.keyboard_device.close.assert_called_once()
         self.submit.assert_not_called()

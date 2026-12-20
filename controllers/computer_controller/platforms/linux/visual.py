@@ -985,8 +985,8 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
 
     provider = "linux-hyprland"
     display_prefix = "hyprland:display:"
-    pointer_backend = "wlrctl"
-    keyboard_backend = "wtype"
+    pointer_backend = input_controller.HyprlandInputExecutor.pointer_backend
+    keyboard_backend = input_controller.HyprlandInputExecutor.keyboard_backend
 
     def __init__(self, *, native: HyprlandVisualNative, scheduler: PhysicalSessionResolver | None):
         self._native = native
@@ -1001,10 +1001,9 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
         return self.display_prefix + display_id
 
     def _input_ready(self, native) -> bool:
-        return native.preflight_ready and all(
-            shutil.which(tool, path=self._native.env.get("PATH", os.defpath))
-            for tool in (self.pointer_backend, self.keyboard_backend)
-        )
+        return native.preflight_ready and shutil.which(
+            "wtype", path=self._native.env.get("PATH", os.defpath)
+        ) is not None
 
     def _window_surface_id(self, surface_identity: str) -> int | None:
         return self._native.window_surface_id(surface_identity)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from computer_controller.contracts.adapters import AdapterContext, AdapterPlatform
@@ -68,12 +69,14 @@ class BasicSuccessorService:
         visual_state_store: VisualStateStore,
         semantic_service: SemanticObservationService | None = None,
         visual_capture: VisualCaptureService | None = None,
+        has_held_input: Callable[[str, str], bool] | None = None,
     ) -> None:
         self._clock = clock
         self._semantic_store = semantic_state_store
         self._visual_store = visual_state_store
         self._semantic_service = semantic_service
         self._visual_capture = visual_capture
+        self._has_held_input = has_held_input
 
     def capture(
         self,
@@ -267,6 +270,11 @@ class BasicSuccessorService:
             raise _SuccessorUnavailable(
                 "visual successor capture lacks live input ownership"
             )
+        # An interrupted gesture may still have a button or key depressed.
+        # Return immediately so the coordinator can release it before any
+        # potentially slow compositor queries or capture.
+        if self._has_held_input and self._has_held_input(physical_input_token_id, lease_id):
+            raise _SuccessorUnavailable("held input requires cleanup")
         remaining_ms = (
             plan.context.absolute_deadline_monotonic_ns
             - self._clock.monotonic_ns()
