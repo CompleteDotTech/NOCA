@@ -336,35 +336,47 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string, 
 		return err
 	}
 	defer func() { result = errors.Join(result, os.RemoveAll(dir)) }()
-	data, err := os.ReadFile(filepath.Join(l.ConfigDir, "chatgpt.toml"))
+	cfg, err := l.snapshotConfig(dir, mode)
 	if err != nil {
-		return err
-	}
-	cfg, err := l.effectiveConfig(data, mode)
-	if err != nil {
-		return err
-	}
-	data, err = cfg.agentConfig(data)
-	if err != nil {
-		return err
-	}
-	if (mode == launchConfig || mode == launchConfigCheck) && len(cfg.Models) != 0 {
-		if _, err := fmt.Fprintf(l.Stderr, "ChatGPT speed %s (offline configuration)\n", cfg.tier.Name()); err != nil {
-			return err
-		}
-	}
-	if err = os.WriteFile(filepath.Join(dir, agentConfigName), data, 0600); err != nil {
 		return err
 	}
 	snapshot := podmanSnapshot{mode: mode, dir: dir, serviceCA: cfg.Services.CA, maxRequests: cfg.Limits.Requests}
+	if err := l.snapshotServices(&snapshot); err != nil {
+		return err
+	}
+	return l.withModel(ctx, args, image, cfg, snapshot)
+}
+
+func (l *Launcher) snapshotConfig(dir string, mode launchMode) (config, error) {
+	data, err := os.ReadFile(filepath.Join(l.ConfigDir, "chatgpt.toml"))
+	if err != nil {
+		return config{}, err
+	}
+	cfg, err := l.effectiveConfig(data, mode)
+	if err != nil {
+		return config{}, err
+	}
+	data, err = cfg.agentConfig(data)
+	if err != nil {
+		return config{}, err
+	}
+	if (mode == launchConfig || mode == launchConfigCheck) && len(cfg.Models) != 0 {
+		if _, err := fmt.Fprintf(l.Stderr, "ChatGPT speed %s (offline configuration)\n", cfg.tier.Name()); err != nil {
+			return config{}, err
+		}
+	}
+	return cfg, os.WriteFile(filepath.Join(dir, agentConfigName), data, 0600)
+}
+
+func (l *Launcher) snapshotServices(snapshot *podmanSnapshot) error {
 	if token := os.Getenv("NOCA_AGENT_SERVICES__AUTH_TOKEN"); token != "" {
-		file := filepath.Join(dir, serviceKeyName)
+		file := filepath.Join(snapshot.dir, serviceKeyName)
 		if err := os.WriteFile(file, []byte(token), 0600); err != nil {
 			return err
 		}
 		snapshot.hasServiceKey = true
 	}
-	if cfg.Services.CA != "" {
+	if snapshot.serviceCA != "" {
 		ca := filepath.Join(l.ConfigDir, serviceCAName)
 		if info, err := os.Lstat(ca); err != nil || !info.Mode().IsRegular() {
 			return errors.New("expected service-ca.pem beside chatgpt.toml")
@@ -373,12 +385,12 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string, 
 		if err != nil {
 			return err
 		}
-		file := filepath.Join(dir, serviceCAName)
+		file := filepath.Join(snapshot.dir, serviceCAName)
 		if err := os.WriteFile(file, pem, 0600); err != nil {
 			return err
 		}
 	}
-	return l.withModel(ctx, args, image, cfg, snapshot)
+	return nil
 }
 
 func (l *Launcher) withModel(ctx context.Context, args []string, image string, cfg config, snapshot podmanSnapshot) error {

@@ -152,18 +152,23 @@ func TestCompleteBuffersFinalResponse(t *testing.T) {
 	}
 }
 
+func verifyWireTier(t *testing.T, req *http.Request, wire string) {
+	t.Helper()
+	var payload object
+	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	got, set := payload["service_tier"]
+	if set != (wire != "") || (set && got != wire) {
+		t.Fatalf("service_tier = %v, want %q", got, wire)
+	}
+}
+
 func TestHostSelectsServiceTier(t *testing.T) {
 	for tier, wire := range map[ServiceTier]string{Standard: "", Fast: "priority", Ultrafast: "ultrafast"} {
 		t.Run(tier.Name(), func(t *testing.T) {
 			client := testClient(t, 200, completion(completed), "text/event-stream", func(req *http.Request) {
-				var payload object
-				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-					t.Fatal(err)
-				}
-				got, set := payload["service_tier"]
-				if set != (wire != "") || (set && got != wire) {
-					t.Fatalf("service_tier = %v, want %q", got, wire)
-				}
+				verifyWireTier(t, req, wire)
 			})
 			if _, err := client.Complete(t.Context(), "synthetic", "test", tier, []byte(requestJSON)); err != nil {
 				t.Fatal(err)
