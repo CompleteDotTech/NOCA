@@ -95,6 +95,104 @@ func TestRelayConcurrentBudget(t *testing.T) {
 	}
 }
 
+// Start a real loopback request so the test covers the HTTP server's lifetime.
+func activeRelayCall(t *testing.T, parent context.Context, complete completeFunc) (func(), <-chan int) {
+	t.Helper()
+	started := make(chan struct{})
+	r := &relay{path: testPath, remaining: 1, timeout: time.Minute, diagnostics: io.Discard,
+		complete: func(ctx context.Context, body []byte) ([]byte, error) {
+			close(started)
+			return complete(ctx, body)
+		}}
+	port, stop, err := r.listen(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stop)
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, testPath)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+r.key)
+	req.Header.Set("Content-Type", "application/json")
+	result := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			result <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		result <- resp.StatusCode
+	}()
+	select {
+	case <-started:
+	case code := <-result:
+		t.Fatalf("relay request ended before completion started: %d", code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not receive request")
+	}
+	return stop, result
+}
+
+func TestRelayCloseDrainsActiveCall(t *testing.T) {
+	for _, cancelFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parentCanceled=%t", cancelFirst), func(t *testing.T) {
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			finished := make(chan error, 1)
+			stop, result := activeRelayCall(t, parent, func(ctx context.Context, _ []byte) ([]byte, error) {
+				<-ctx.Done()
+				finished <- ctx.Err()
+				return nil, ctx.Err()
+			})
+			if cancelFirst {
+				cancel()
+			}
+			stop()
+			select {
+			case err := <-finished:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("completion was not canceled: %v", err)
+				}
+			default:
+				t.Fatal("relay returned before completion cleanup")
+			}
+			if code := <-result; code != http.StatusServiceUnavailable {
+				t.Fatalf("canceled request lost its HTTP response: %d", code)
+			}
+		})
+	}
+}
+
+func TestRelayCloseBoundsStalledCall(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	stop, result := activeRelayCall(t, t.Context(), func(context.Context, []byte) ([]byte, error) {
+		<-release
+		return nil, context.Canceled
+	})
+	done := make(chan struct{})
+	go func() {
+		stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(4 * time.Second):
+		t.Fatal("relay waited indefinitely for stalled completion")
+	}
+	select {
+	case code := <-result:
+		if code != 0 {
+			t.Fatalf("expected the stalled connection to be closed, got %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("relay left the stalled connection open")
+	}
+}
+
 func TestRelayStopsPendingUploadOnPlanLimit(t *testing.T) {
 	var calls atomic.Int32
 	const code = "subscription_sharing_usage_limit_exceeded"

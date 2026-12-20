@@ -181,9 +181,10 @@ func (r *relay) listen(ctx context.Context) (int, func(), error) {
 		return 0, nil, err
 	}
 	r.key = rand.Text()
+	requests, cancelRequests := context.WithCancel(ctx)
 	server := &http.Server{
 		Handler:           r,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return requests },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       15 * time.Second,
@@ -191,5 +192,15 @@ func (r *relay) listen(ctx context.Context) (int, func(), error) {
 		ErrorLog:          log.New(io.Discard, "", 0),
 	}
 	go func() { _ = server.Serve(listener) }()
-	return listener.Addr().(*net.TCPAddr).Port, func() { _ = server.Close() }, nil
+	stop := func() {
+		// Let canceled handlers finish profile updates and diagnostics before
+		// the launcher returns. The caller's context may already be canceled.
+		cancelRequests()
+		closing, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if server.Shutdown(closing) != nil {
+			_ = server.Close()
+		}
+	}
+	return listener.Addr().(*net.TCPAddr).Port, stop, nil
 }
