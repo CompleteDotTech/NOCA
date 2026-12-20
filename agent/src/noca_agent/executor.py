@@ -62,6 +62,7 @@ from .compaction import (CompactionError, ExecutorCompaction, archive_lineage, a
                          referenced_archives)
 from .clients import ServiceClients, ServiceError, model_headers, tls_context
 from .config import ModelSettings, Settings
+from .jev_client import validate_image
 from .mcp import MCPConnectionError, mcp_tools, server_summary
 from .mcp_relay_protocol import RelayError
 from .interaction_models import Action
@@ -85,14 +86,24 @@ def _service_origin(url: str | None) -> str | None:
 
 
 def screenshot_bytes(value: str) -> bytes:
+    return _screenshot_content(value).data
+
+
+def _screenshot_content(value: str, *, allow_jpeg: bool = False) -> BinaryContent:
     encoded = value.split(",", 1)[-1] if value.startswith("data:") else value
     try:
         raw = base64.b64decode(encoded, validate=True)
     except ValueError:
         raise ServiceError("invalid_screenshot") from None
-    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ServiceError("invalid_screenshot")
-    return raw
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return BinaryContent(data=raw, media_type="image/png")
+    if allow_jpeg and raw.startswith(b"\xff\xd8\xff"):
+        try:
+            validate_image(raw)
+        except ValueError:
+            raise ServiceError("invalid_screenshot") from None
+        return BinaryContent(data=raw, media_type="image/jpeg")
+    raise ServiceError("invalid_screenshot")
 
 
 _ACTION_ARGUMENTS = TypeAdapter(list[Action])
@@ -580,14 +591,8 @@ class _RunHooks(AuditHooks):
                 cleaned = {}
                 for key, item in value.items():
                     if key == "screenshot" and isinstance(item, str) and item:
-                        raw = screenshot_bytes(item)
-                        self.artifacts.mkdir(parents=True, exist_ok=True)
-                        path = self.artifacts / f"{observation_id}-{len(images)}.png"
-                        path.write_bytes(raw)
-                        images.append(BinaryContent(data=raw, media_type="image/png"))
-                        artifact_paths.append(str(path))
-                        artifact_media_types[str(path)] = "image/png"
-                        cleaned[key] = str(path)
+                        screenshot = _screenshot_content(item, allow_jpeg=call.tool_name == "browser")
+                        cleaned[key] = extract(screenshot)["artifact"]
                     else:
                         cleaned[key] = extract(item)
                 return cleaned
