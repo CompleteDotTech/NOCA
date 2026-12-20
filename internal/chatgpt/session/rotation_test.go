@@ -12,6 +12,41 @@ import (
 	"time"
 )
 
+func TestRefreshStateWithWrappedDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		outcome         refreshOutcome
+		cause           error
+		access, refresh string
+		interrupted     bool
+	}{
+		{"invalid grant", refreshGrantRejected, ErrLoginRequired, "", "", false},
+		{"invalid client", refreshClientRejected, errClientRejected, "", "old-refresh", false},
+		{"temporary failure", refreshUnconsumed, ErrUnavailable, "old-access", "old-refresh", false},
+		{"lost response", refreshUncertain, errTokenUncertain, "old-access", "old-refresh", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New(t.TempDir())
+			savedGrant(t, s, "lab")
+			diagnostic := fmt.Errorf("token exchange: %w", tc.cause)
+			err := s.lockedProfile(t.Context(), "lab", func(p *profileRecord) error {
+				p.Refreshing = true
+				if err := s.save("lab", p); err != nil {
+					return err
+				}
+				return s.refreshFailure("lab", p, &exchangeFailure{tc.outcome, diagnostic})
+			})
+			if !errors.Is(err, diagnostic) {
+				t.Fatalf("lost diagnostic: %v", err)
+			}
+			p, err := s.load("lab")
+			if err != nil || p.AccessToken != tc.access || p.RefreshToken != tc.refresh || p.Refreshing != tc.interrupted {
+				t.Fatalf("unexpected persisted state: %v", err)
+			}
+		})
+	}
+}
+
 func TestGatewayFailureStopsRotation(t *testing.T) {
 	for _, status := range []int{http.StatusBadGateway, http.StatusGatewayTimeout} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

@@ -78,6 +78,9 @@ func TestRefreshFailures(t *testing.T) {
 		{400, `{"error":"invalid_grant","error_description":"private"}`, ErrLoginRequired, true},
 		{400, `{"error":"refresh_token_reused"}`, ErrLoginRequired, true},
 		{400, `{"error":"invalid_client","error_description":"private"}`, ErrLoginRequired, false},
+		{400, `{"error":"temporarily_unavailable"}`, ErrUnavailable, false},
+		{400, `{"error":"invalid_request","error_description":"private"}`, errTokenRejected, false},
+		{400, "private", errTokenRejected, false},
 		{503, "private", ErrUnavailable, false},
 		{200, `{"access_token":"new","refresh_token":"new-r","token_type":"bearer","expires_in":3600,"scope":"openid profile"}`, ErrPlanDisabled, false},
 	} {

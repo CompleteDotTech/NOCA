@@ -38,16 +38,32 @@ type tokenResponse struct {
 	Earliest     json.RawMessage `json:"earliest_refresh_at"`
 }
 
+// A sign-in uses only the diagnostic. A refresh also needs to know what
+// happened to the old grant, even when several errors require a new sign-in.
+type exchangeFailure struct {
+	outcome refreshOutcome
+	err     error
+}
+
+type refreshOutcome uint8
+
+const (
+	refreshUncertain refreshOutcome = iota // Keep the durable interruption marker.
+	refreshUnconsumed
+	refreshGrantRejected
+	refreshClientRejected
+)
+
 func (s *Store) tokenURL() string { return s.issuer + "/api/accounts/oauth/token" }
 
 // Both grants require the OAuth resource parameter, including on refresh.
 // A single form POST avoids automatic retries of a rotating refresh token.
-func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) (tokenResponse, error) {
+func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) (tokenResponse, *exchangeFailure) {
 	form.Set("client_id", clientID)
 	form.Set("resource", resource)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL(), strings.NewReader(form.Encode()))
 	if err != nil {
-		return tokenResponse{}, errTokenRejected
+		return tokenResponse{}, &exchangeFailure{refreshUnconsumed, errTokenRejected}
 	}
 	// Failures before sending headers (for example DNS or TLS errors) leave
 	// the refresh token usable. After sending, the server may have rotated it.
@@ -58,21 +74,21 @@ func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) 
 	resp, err := s.http.Do(req)
 	if err != nil {
 		if !sent.Load() {
-			return tokenResponse{}, ErrUnavailable
+			return tokenResponse{}, &exchangeFailure{refreshUnconsumed, ErrUnavailable}
 		}
-		return tokenResponse{}, errTokenUncertain
+		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	// A gateway can lose the response after the provider rotated the token.
 	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
-		return tokenResponse{}, errTokenUncertain
+		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-		return tokenResponse{}, ErrUnavailable
+		return tokenResponse{}, &exchangeFailure{refreshUnconsumed, ErrUnavailable}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, credentials.MaxBytes+1))
 	if err != nil || len(body) > credentials.MaxBytes {
-		return tokenResponse{}, errTokenUncertain
+		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return tokenResponse{}, tokenFailure(body)
@@ -81,28 +97,28 @@ func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) 
 	if json.Unmarshal(body, &result) != nil || !strings.EqualFold(result.TokenType, "Bearer") ||
 		result.AccessToken == "" || strings.ContainsAny(result.AccessToken, " \r\n\t") ||
 		result.ExpiresIn <= 0 {
-		return tokenResponse{}, errTokenInvalid
+		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenInvalid}
 	}
 	return result, nil
 }
 
-func tokenFailure(body []byte) error {
+func tokenFailure(body []byte) *exchangeFailure {
 	var rejection struct {
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(body, &rejection) != nil {
-		return errTokenRejected
+		return &exchangeFailure{refreshUnconsumed, errTokenRejected}
 	}
 	switch rejection.Error {
 	case "invalid_client":
-		return errClientRejected
+		return &exchangeFailure{refreshClientRejected, errClientRejected}
 	case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
 		"refresh_token_invalidated", "refresh_token_reused":
-		return ErrLoginRequired
+		return &exchangeFailure{refreshGrantRejected, ErrLoginRequired}
 	case "temporarily_unavailable", "server_error":
-		return ErrUnavailable
+		return &exchangeFailure{refreshUnconsumed, ErrUnavailable}
 	default:
-		return errTokenRejected
+		return &exchangeFailure{refreshUnconsumed, errTokenRejected}
 	}
 }
 
@@ -163,14 +179,14 @@ func (s *Store) authorize(ctx context.Context, profile string, before profileRec
 		if p.ID != before.ID || p.Generation != before.Generation || p.ClientID != before.ClientID {
 			return errProfileChanged
 		}
-		data, err := s.exchange(ctx, p.ClientID, url.Values{
+		data, failure := s.exchange(ctx, p.ClientID, url.Values{
 			"grant_type":    {"authorization_code"},
 			"code":          {code},
 			"redirect_uri":  {redirectURI},
 			"code_verifier": {verifier},
 		})
-		if err != nil {
-			return err
+		if failure != nil {
+			return failure.err
 		}
 		if data.IDToken == "" || nonce == "" {
 			return errTokenInvalid
@@ -179,7 +195,7 @@ func (s *Store) authorize(ctx context.Context, profile string, before profileRec
 			return err
 		}
 		p.tokenSet = tokenSet{}
-		if err = s.credentials(ctx, p, data, nonce); err != nil {
+		if err := s.credentials(ctx, p, data, nonce); err != nil {
 			return err
 		}
 		return s.commitGrant(profile, p)
@@ -255,17 +271,17 @@ func (s *Store) refresh(ctx context.Context, profile string, p *profileRecord) e
 	if err := s.save(profile, p); err != nil {
 		return err
 	}
-	data, err := s.exchange(ctx, p.ClientID, url.Values{
+	data, failure := s.exchange(ctx, p.ClientID, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {p.RefreshToken},
 	})
-	if err != nil {
-		return s.refreshFailure(profile, p, err)
+	if failure != nil {
+		return s.refreshFailure(profile, p, failure)
 	}
 	if strings.TrimSpace(data.RefreshToken) == "" {
 		return errTokenInvalid
 	}
-	if err = s.credentials(ctx, p, data, ""); err != nil {
+	if err := s.credentials(ctx, p, data, ""); err != nil {
 		// Even a transient discovery failure occurs after rotation. The
 		// interrupted marker prevents replay, so prompt for sign-in now.
 		if errors.Is(err, ErrLoginRequired) {
@@ -273,28 +289,29 @@ func (s *Store) refresh(ctx context.Context, profile string, p *profileRecord) e
 		}
 		return errTokenUncertain
 	}
-	if err = s.commitGrant(profile, p); err != nil && !errors.Is(err, ErrPlanDisabled) {
+	err := s.commitGrant(profile, p)
+	if err != nil && !errors.Is(err, ErrPlanDisabled) {
 		return fmt.Errorf("%w (%w)", errTokenUncertain, err)
 	}
 	return err
 }
 
-func (s *Store) refreshFailure(profile string, p *profileRecord, failure error) error {
-	switch failure {
-	case ErrLoginRequired:
+func (s *Store) refreshFailure(profile string, p *profileRecord, failure *exchangeFailure) error {
+	switch failure.outcome {
+	case refreshGrantRejected:
 		p.tokenSet = tokenSet{}
-	case errClientRejected:
+	case refreshClientRejected:
 		// Require sign-in but retain the refresh token for explicit logout.
 		p.AccessToken = ""
 		p.Refreshing = false
-	case ErrUnavailable, errTokenRejected:
+	case refreshUnconsumed:
 		// A definite rejection has not consumed the refresh token.
 		p.Refreshing = false
 	default:
-		return failure
+		return failure.err
 	}
 	if err := s.save(profile, p); err != nil {
 		return err
 	}
-	return failure
+	return failure.err
 }
