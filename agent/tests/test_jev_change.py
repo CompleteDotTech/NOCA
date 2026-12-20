@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from PIL import Image
+from pydantic import ValidationError, validate_call
 from pydantic_ai import ModelRetry
 import pytest
 
@@ -21,11 +22,18 @@ def png(color, *, compression=0, size=(2, 2)):
 
 def run(before, after, answers=None, **kwargs):
     images = {"first": before, "second": after}
+    last_indices = {"first": 1, "second": 2}
+
     def image(identifier, index):
         if identifier not in images:
             raise ModelRetry("Missing observation")
         return images[identifier]
-    ctx = SimpleNamespace(image=image, ask=AsyncMock(return_value=answers), threshold=0.9)
+
+    def artifact_index(identifier, index):
+        return last_indices[identifier] if index is None else index
+
+    ctx = SimpleNamespace(image=image, artifact_index=artifact_index,
+                          ask=AsyncMock(return_value=answers), threshold=0.9)
     result = asyncio.run(tools(ctx)[0]("first", "second", **kwargs))
     return result, ctx
 
@@ -35,7 +43,27 @@ def test_identical_decoded_pixels_skip_jev():
     assert result["change"] == "unchanged"
     assert result["condition_observed"] == "no"
     assert result["basis"] == "identical_pixels"
+    assert result["before_artifact_index"] == 1
+    assert result["after_artifact_index"] == 2
     ctx.ask.assert_not_awaited()
+
+
+def test_comparison_respects_jpeg_orientation():
+    with Image.new("L", (8, 8)) as image, BytesIO() as plain, BytesIO() as mirrored:
+        image.paste(255, (0, 0, 4, 8))
+        image.save(plain, format="JPEG")
+        orientation = Image.Exif()
+        orientation[274] = 2  # Flip horizontally.
+        image.save(mirrored, format="JPEG", exif=orientation)
+        result, ctx = run(plain.getvalue(), mirrored.getvalue())
+        assert result["change"] == "uncertain"
+        ctx.ask.assert_awaited_once()
+
+        with Image.open(plain) as decoded, BytesIO() as shown:
+            decoded.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(shown, format="PNG")
+            result, ctx = run(shown.getvalue(), mirrored.getvalue())
+            assert result["change"] == "unchanged"
+            ctx.ask.assert_not_awaited()
 
 
 def test_differing_pixels_batch_questions_and_cite_sources():
@@ -49,6 +77,14 @@ def test_differing_pixels_batch_questions_and_cite_sources():
     assert args[0] == {"condition": "Button enabled"}
     assert set(args[1]) == {"meaningful", "condition"}
     assert kwargs["images"] == {"before_screen": before, "after_screen": after}
+
+
+@pytest.mark.parametrize("probability, change, condition", [(0.1, "cosmetic", "no"), (0.9, "meaningful", "yes")])
+def test_confidence_boundary_is_inclusive(probability, change, condition):
+    answers = {"meaningful": {"noul": probability}, "condition": {"noul": probability}}
+    result, _ = run(png("red"), png("blue"), answers, condition="Text changed")
+    assert result["change"] == change
+    assert result["condition_observed"] == condition
 
 
 def test_cosmetic_and_uncertain_answers():
@@ -79,6 +115,9 @@ def test_input_validation_and_missing_observation():
             asyncio.run(tool("first", "second", **kwargs))
     with pytest.raises(ModelRetry):
         asyncio.run(tool("first", "missing"))
+    validated_tool = validate_call(tool)
+    with pytest.raises(ValidationError):
+        asyncio.run(validated_tool("first", "second", after_artifact_index=True))
     ctx.ask.assert_not_awaited()
 
 

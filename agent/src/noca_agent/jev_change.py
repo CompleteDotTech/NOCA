@@ -2,17 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Advisory comparisons of two retained screenshots."""
-from io import BytesIO
 from typing import Annotated
 
-from PIL import Image
 from pydantic import Field
 from pydantic_ai import ModelRetry
 
+from .jev_client import _open_image
+
 
 def _same_pixels(before: bytes, after: bytes) -> bool:
-    """Compare decoded pixels, including alpha, rather than encoded file bytes."""
-    with Image.open(BytesIO(before)) as first, Image.open(BytesIO(after)) as second:
+    """Compare orientation-corrected pixels, including alpha."""
+    with _open_image(before) as first, _open_image(after) as second:
         if first.size != second.size:
             return False
         return first.convert("RGBA").tobytes() == second.convert("RGBA").tobytes()
@@ -22,7 +22,7 @@ def _decision(answer: dict, threshold: float) -> str:
     probability = answer["noul"]
     if probability >= threshold:
         return "yes"
-    if probability <= 1 - threshold:
+    if 1 - probability >= threshold:
         return "no"
     return "uncertain"
 
@@ -32,8 +32,8 @@ def tools(ctx) -> list:
         before_observation_id: Annotated[str, Field(min_length=1, max_length=256)],
         after_observation_id: Annotated[str, Field(min_length=1, max_length=256)],
         condition: Annotated[str, Field(min_length=1, max_length=500)] | None = None,
-        before_artifact_index: Annotated[int, Field(ge=0)] | None = None,
-        after_artifact_index: Annotated[int, Field(ge=0)] | None = None,
+        before_artifact_index: Annotated[int, Field(ge=0, strict=True)] | None = None,
+        after_artifact_index: Annotated[int, Field(ge=0, strict=True)] | None = None,
     ) -> dict:
         """Compare two original retained screenshots for meaningful visual changes.
 
@@ -57,8 +57,8 @@ def tools(ctx) -> list:
         result = {
             "before_observation_id": before_observation_id,
             "after_observation_id": after_observation_id,
-            "before_artifact_index": before_artifact_index,
-            "after_artifact_index": after_artifact_index,
+            "before_artifact_index": ctx.artifact_index(before_observation_id, before_artifact_index),
+            "after_artifact_index": ctx.artifact_index(after_observation_id, after_artifact_index),
         }
         if _same_pixels(before, after):
             result.update(change="unchanged", basis="identical_pixels")
