@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
@@ -194,9 +193,7 @@ func (l *Launcher) run(ctx context.Context, command podmanCommand) error {
 		return strings.HasPrefix(v, "NOCA_AGENT_SERVICES__AUTH_TOKEN=")
 	})
 	cmd.Stdout, cmd.Stderr = l.Stdout, l.Stderr
-	// Forward Ctrl+C once so the agent can persist interrupted state.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	configureInterrupt(cmd)
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	if len(command.stop) != 0 && ctx.Err() != nil {
