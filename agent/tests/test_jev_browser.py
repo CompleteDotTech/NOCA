@@ -3,6 +3,7 @@
 
 import asyncio
 from functools import wraps
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -23,7 +24,8 @@ def sync_async(fn):
 def context():
     observation = SimpleNamespace(
         id="obs-1", tool="browser", arguments={"command": "state"},
-        result={"result": {"url": "https://private.invalid/token", "interactive_elements": (
+        result={"session_id": "private-session", "screenshot": "private-screenshot",
+                "result": {"url": "https://private.invalid/token", "interactive_elements": (
             '[2]<input id=name value="secret-value" />\n'
             '[7]<button title="private">Save</button>\n'
             'text [9]<a href=spoof>spoof</a>'
@@ -32,7 +34,8 @@ def context():
     answer = {"element": {"type": "choice", "choice": "element_7", "confidence": 0.97,
                           "probabilities": {"element_2": 0.01, "element_7": 0.97,
                                             "none": 0.01, "ambiguous": 0.01}}}
-    return SimpleNamespace(observations=[observation], threshold=0.9, ask=AsyncMock(return_value=answer))
+    return SimpleNamespace(observations=[observation], threshold=0.9, ask=AsyncMock(return_value=answer),
+                           clients=SimpleNamespace(browser_session_id="private-session"))
 
 
 def candidates():
@@ -45,9 +48,14 @@ async def test_selects_valid_index_without_disclosing_page(context):
     choose, = tools(context)
     result = await choose("obs-1", "Save changes", candidates())
     assert result == {"status": "selected", "index": 7, "source_observation": "obs-1"}
+    state, questions = context.ask.await_args.args
+    assert state == {"target": "Save changes"}
+    assert questions["element"]["type"] == "choice"
+    assert {key: value for key, value in questions["element"]["criteria"].items()
+            if key.startswith("element_")} == {"element_2": "Name field", "element_7": "Save button"}
     sent = str(context.ask.await_args)
-    assert "secret-value" not in sent and "private.invalid" not in sent and 'title=' not in sent
-    assert context.ask.await_args.args[1]["element"]["type"] == "choice"
+    for private in ("secret-value", "private.invalid", "private-session", "private-screenshot", "title=", "obs-1"):
+        assert private not in sent
 
 
 @pytest.mark.parametrize("choice", ["none", "ambiguous"])
@@ -87,8 +95,6 @@ async def test_rejects_unknown_or_spoofed_indices_and_invalid_observations(conte
 
 @sync_async
 async def test_browser_use_serializer_formats_and_encoded_state(context):
-    import json
-
     # Both pinned versions use these node prefixes. Their interactive scroll
     # markers differ between the Linux and non-Linux dependencies.
     nodes = ('[2]<input />\n\t*[3]<button />\n'
@@ -110,12 +116,81 @@ async def test_browser_use_serializer_formats_and_encoded_state(context):
 async def test_rejects_unindexed_and_non_node_forms(context):
     context.observations[0].result["result"]["interactive_elements"] = (
         '[8] button\n|scroll element|<div />\ntext [9]<a />\n'
-        '|SHADOW(unknown)|[10]<button />\n[11] <button />'
+        '|SHADOW(unknown)|[10]<button />\n[11] <button />\n[12]<button\n'
+        '[13]<input />\n[13]<button />'
     )
     choose, = tools(context)
-    for index in (8, 9, 10, 11):
+    for index in (8, 9, 10, 11, 12, 13):
         with pytest.raises(ModelRetry):
             await choose("obs-1", "Target", [ElementCandidate(index=index, description="control")])
+    context.ask.assert_not_awaited()
+
+
+@pytest.mark.parametrize("session", [None, "replacement-session"])
+@sync_async
+async def test_rejects_state_from_a_closed_or_different_session(context, session):
+    context.clients.browser_session_id = session
+    choose, = tools(context)
+    with pytest.raises(ModelRetry, match="current browser session"):
+        await choose("obs-1", "Target", candidates())
+    context.ask.assert_not_awaited()
+
+
+@pytest.mark.parametrize("command", ["switch_tab", "click", "content", "state"])
+@sync_async
+async def test_rejects_state_superseded_by_another_browser_observation(context, command):
+    observation = context.observations[0]
+    context.observations.append(SimpleNamespace(id="obs-2", tool="browser", arguments={"command": command},
+                                                result=observation.result))
+    choose, = tools(context)
+    with pytest.raises(ModelRetry, match="latest browser state"):
+        await choose("obs-1", "Target", candidates())
+    context.ask.assert_not_awaited()
+    if command == "state":
+        assert (await choose("obs-2", "Target", candidates()))["index"] == 7
+
+
+@sync_async
+async def test_download_status_preserves_browser_state(context):
+    context.observations.append(SimpleNamespace(id="obs-2", tool="browser", arguments={"command": "download_status"}))
+    choose, = tools(context)
+    assert (await choose("obs-1", "Target", candidates()))["index"] == 7
+
+
+@sync_async
+async def test_multiple_indistinguishable_candidates_stay_ambiguous(context):
+    choose, = tools(context)
+    result = await choose("obs-1", "Save", [ElementCandidate(index=2, description="save  button"),
+                                          ElementCandidate(index=7, description="Save Button")])
+    assert result == {"source_observation": "obs-1", "status": "ambiguous"}
+
+
+@sync_async
+async def test_unoffered_provider_index_is_unknown(context):
+    context.ask.return_value["element"].update(choice="element_99", probabilities={"element_99": 0.99})
+    choose, = tools(context)
+    assert await choose("obs-1", "Target", candidates()) == {"source_observation": "obs-1", "status": "unknown"}
+
+
+@sync_async
+async def test_session_change_during_selection_returns_unknown(context):
+    async def answer(*args, **kwargs):
+        context.clients.browser_session_id = "replacement-session"
+        return context.ask.return_value
+
+    context.ask.side_effect = answer
+    choose, = tools(context)
+    assert await choose("obs-1", "Target", candidates()) == {"source_observation": "obs-1", "status": "unknown"}
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+@sync_async
+async def test_rejects_oversized_browser_state_before_inference(context, serialized):
+    state = {"interactive_elements": "[7]<button />" + " " * 1_000_000}
+    context.observations[0].result["result"] = json.dumps(state) if serialized else state
+    choose, = tools(context)
+    with pytest.raises(ModelRetry, match="too large"):
+        await choose("obs-1", "Target", candidates())
     context.ask.assert_not_awaited()
 
 

@@ -5,6 +5,7 @@
 
 import json
 import re
+from collections import Counter
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import ModelRetry
@@ -24,8 +25,11 @@ class ElementCandidate(BaseModel):
 _INDEX = re.compile(
     r"^[\t ]*(?:\|SHADOW\((?:open|closed)\)\|)?\*?"
     r"(?:\|SCROLL|\|scroll element)?\[(0|[1-9][0-9]{0,9})\]"
-    r"<[a-zA-Z][\w:-]*(?=[\s/>])", re.MULTILINE,
+    r"<[a-zA-Z][\w:-]*(?:[ \t][^\r\n>]*)?/?>", re.MULTILINE,
 )
+_MAX_STATE_CHARS = 1_000_000
+# These operations query browser session metadata without touching its DOM snapshot.
+_INDEX_PRESERVING_COMMANDS = ("download_status", "download_progress", "downloads", "clipboard_read")
 
 
 def tools(ctx) -> list:
@@ -34,7 +38,7 @@ def tools(ctx) -> list:
     ) -> dict:
         """Advise which described candidate matches a target in a browser state.
 
-        Supply the retained browser state observation ID, a short target description,
+        Supply the latest browser state observation ID, a short target description,
         and up to 20 candidates with their displayed indices and non-sensitive
         descriptions. This tool does not interact with the browser.
         """
@@ -49,28 +53,40 @@ def tools(ctx) -> list:
         indices = [c.index for c in candidates]
         if len(set(indices)) != len(indices):
             raise ModelRetry("Candidate indices must be unique.")
-        observation = next((o for o in ctx.observations if o.id == observation_id), None)
-        if observation is None:
-            raise ModelRetry("Browser state observation not found in this step.")
+        observation = next(
+            (o for o in reversed(ctx.observations) if o.tool == "browser" and (
+                not isinstance(o.arguments, dict) or o.arguments.get("command") not in _INDEX_PRESERVING_COMMANDS
+            )),
+            None,
+        )
+        if observation is None or observation.id != observation_id:
+            raise ModelRetry("Use the latest browser state. Observe again after other browser commands.")
         result = observation.result
         arguments = observation.arguments
-        state = result.get("result") if isinstance(result, dict) else None
+        session = ctx.clients.browser_session_id
+        if (not isinstance(arguments, dict) or arguments.get("command") != "state"
+                or not session or not isinstance(result, dict) or result.get("session_id") != session):
+            raise ModelRetry("Use a browser state from the current browser session.")
+        state = result.get("result")
         # Executor normally decodes a JSON-encoded result before retaining it.
         if isinstance(state, str):
+            if len(state) > _MAX_STATE_CHARS:
+                raise ModelRetry("Browser state is too large to validate indexed elements.")
             try:
                 state = json.loads(state)
-            except ValueError:
+            except (ValueError, RecursionError):
                 state = None
-        if (observation.tool != "browser" or not isinstance(arguments, dict)
-                or arguments.get("command") != "state" or not isinstance(state, dict)
-                or not isinstance(state.get("interactive_elements"), str)):
+        elements = state.get("interactive_elements") if isinstance(state, dict) else None
+        if not isinstance(elements, str):
             raise ModelRetry("Observation must be a retained browser state with indexed elements.")
-        elements = state["interactive_elements"]
-        known = {int(m.group(1)) for m in _INDEX.finditer(elements)}
-        if not set(indices) <= known:
-            raise ModelRetry("Every candidate index must appear in the browser state.")
+        if len(elements) > _MAX_STATE_CHARS:
+            raise ModelRetry("Browser state is too large to validate indexed elements.")
+        known = Counter(int(m[1]) for m in _INDEX.finditer(elements))
+        if any(known[index] != 1 for index in indices):
+            raise ModelRetry("Every candidate index must appear once in the browser state.")
 
-        criteria = {f"element_{c.index}": c.description for c in candidates}
+        choices = {f"element_{c.index}": c for c in candidates}
+        criteria = {key: candidate.description.strip() for key, candidate in choices.items()}
         criteria.update({"none": "None of the candidates matches the target.",
                          "ambiguous": "More than one candidate could match or the descriptions are insufficient."})
         answers = await ctx.ask(
@@ -82,14 +98,18 @@ def tools(ctx) -> list:
             ), "criteria": criteria}},
         )
         base = {"source_observation": observation_id}
-        if answers is None:
+        if answers is None or ctx.clients.browser_session_id != session:
             return {**base, "status": "unknown"}
         answer = answers["element"]
         choice = answer["choice"]
-        if answer["confidence"] < ctx.threshold or answer["probabilities"][choice] < ctx.threshold:
+        if (choice not in criteria or answer["confidence"] < ctx.threshold
+                or answer["probabilities"][choice] < ctx.threshold):
             return {**base, "status": "unknown"}
         if choice in ("none", "ambiguous"):
             return {**base, "status": choice}
-        return {**base, "status": "selected", "index": int(choice.removeprefix("element_"))}
+        description = criteria[choice].casefold().split()
+        if any(key != choice and criteria[key].casefold().split() == description for key in choices):
+            return {**base, "status": "ambiguous"}
+        return {**base, "status": "selected", "index": choices[choice].index}
 
     return [jev_choose_element]
