@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic_ai import ModelRetry, RunUsage
 
 from .jev_client import MAX_IMAGE_BYTES, MODEL, decide, validate_image
+from .jev_registry import tools_for
 from .visual_tools import select_artifact
 
 if TYPE_CHECKING:
@@ -57,6 +58,10 @@ class JevContext:
         self.check_cancel = hooks.check_cancel
         self.pause = hooks.pause
 
+    def tools(self) -> list:
+        """Offer only explicitly enabled tools appropriate to this profile."""
+        return tools_for(self)
+
     async def cancellable(self, operation: Coroutine[Any, Any, _T]) -> _T:
         """Run an operation until it completes or the step is interrupted."""
         cancel = self.hooks.cancel
@@ -90,7 +95,8 @@ class JevContext:
     def _artifact(self, observation_id: str, artifact_index: int | None) -> tuple[int, Path, Observation]:
         self.check_cancel()
         observation = next((o for o in self.observations if o.id == observation_id), None)
-        if observation is None or observation.tool not in {"computer", "computer_action", "browser"}:
+        if observation is None or observation.tool not in {
+                "computer", "computer_action", "browser", "jev_wait_until"}:
             raise ModelRetry("Use an original screenshot observation from this step.")
         if not observation.artifacts:
             raise ModelRetry("The cited observation has no screenshot.")
