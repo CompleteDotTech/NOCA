@@ -352,6 +352,20 @@ class ServiceClients:
             )
         if command == "cleanup":
             self.browser_session_id = None
+        if command == "download_status" and self.settings.jev.waiting:
+            # Older click-tracked downloads return the record without its map key.
+            # Restore only a controller-generated ID from this session, never a
+            # filename lookup or a conflicting identifier supplied by the service.
+            record = result.get("result")
+            prefix = f"download_{session}_"
+            if (isinstance(record, dict) and "id" not in record and "download_id" not in record
+                    and record.get("status") in ("started", "in_progress", "completed", "failed")
+                    and type(record.get("started_at")) in (int, float)
+                    and isinstance(download_id, str) and len(download_id) <= 256
+                    and download_id.startswith(prefix) and download_id[len(prefix):].isascii()
+                    and download_id[len(prefix):].isdigit()
+                    and result.get("session_id", session) == session):
+                result["result"] = {**record, "id": download_id}
         return {"session_id": session, **result}
 
     async def terminal(

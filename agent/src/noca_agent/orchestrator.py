@@ -23,7 +23,7 @@ from .clients import ServiceClients, ServiceError, operation_finished
 from .compaction import referenced_archives
 from .ledger import NOTE as LEDGER_NOTE, dependencies, ledger
 from .config import Settings
-from .executor import (NON_EVIDENCE_TOOLS, ExecutionResult, Observation, SubstepLimitExceeded, execute_step, needs_approval,
+from .executor import (ExecutionResult, Observation, SubstepLimitExceeded, execute_step, needs_approval,
                        pending_approvals, screenshot_bytes)
 from .planner import Assessment, Clarification, Plan, PlanStep, assess_task, create_plan
 from .skill_library import catalog, verification_checks
@@ -49,7 +49,7 @@ def eligible_evidence(results: dict) -> dict[str, list[str]]:
     """Observation IDs completion checks accept, by settled and verified step."""
     # Another step's history (step_details) and skill instructions (load_capability) are not evidence.
     return {step_id: [o.id for o in result.observations
-                      if o.tool not in NON_EVIDENCE_TOOLS and all(Path(p).is_file() for p in o.artifacts)]
+                      if o.can_cite() and all(Path(p).is_file() for p in o.artifacts)]
             for step_id, result in results.items()
             if (result is not None and result.status == "completed" and not result.uncertain_call_id
                 and not result.error and not result.operation_ids and not result.human_request

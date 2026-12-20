@@ -241,6 +241,17 @@ class Observation:
     arguments: dict[str, Any] | None = None
     artifact_media_types: dict[str, str] = field(default_factory=dict)
 
+    def can_cite(self) -> bool:
+        """Only fresh captures or identified status records support a wait citation."""
+        if self.tool == "jev_wait_until":
+            return bool(self.artifacts)
+        if self.tool == "jev_wait_download":
+            return (isinstance(self.result, dict)
+                    and self.result.get("status") in ("started", "in_progress", "completed", "failed")
+                    and isinstance(self.result.get("download_id"), str)
+                    and bool(self.result["download_id"].strip()))
+        return self.tool not in NON_EVIDENCE_TOOLS
+
     def artifact_media_type(self, path: str) -> str | None:
         # Older saved observations contain paths only; their suffixes retain the type.
         return self.artifact_media_types.get(path) or mimetypes.guess_type(path)[0]
@@ -864,10 +875,10 @@ async def execute_step(
             raise ModelRetry(
                 "Check or cancel pending terminal operations before completing the step"
             )
-        reference = {o.id for o in hooks.observations if o.tool in NON_EVIDENCE_TOOLS}
+        reference = {o.id for o in hooks.observations if not o.can_cite()}
         if any(item in reference for item in evidence):
-            raise ModelRetry("step_details and load_capability return history or skill instructions, which are not "
-                             "this step's evidence. Gather a fresh observation of the target and cite that.")
+            raise ModelRetry("History, instructions, advice and waits without observations are not this step's evidence. "
+                             "Cite an original observation or gather fresh evidence.")
         known = {o.id for o in hooks.observations}
         if any(item not in known for item in evidence):
             raise ModelRetry("Evidence must contain exact observation IDs only, without explanations. "
