@@ -22,19 +22,22 @@ def answers(values):
 
 def test_selects_in_original_order_and_sends_only_catalog_metadata():
     skills = catalog()
-    ctx = SimpleNamespace(threshold=0.9, ask=AsyncMock(return_value=answers([0.99, 0.01, 0.95, 0, 1])))
+    ctx = SimpleNamespace(threshold=0.9, ask=AsyncMock(return_value=answers([0.9, 0.1, 0.95, 0, 1])))
     result = asyncio.run(select_skills(ctx, "Perform the task", skills))
     assert result == [skills[0], skills[2], skills[4]]
     state, questions = ctx.ask.await_args.args
     assert state == {"task": "Perform the task", "catalog": [
-        {"name": s.name, "description": s.description} for s in skills]}
-    assert len(questions) == len(skills)
+        {"index": i, "name": s.name, "description": s.description} for i, s in enumerate(skills)]}
+    assert list(questions) == [f"skill_{i}" for i in range(len(skills))]
+    for i, question in enumerate(questions.values()):
+        assert f"`index` {i} in `catalog`" in question["instructions"]
     assert "secret body" not in repr(state)
 
 
 @pytest.mark.parametrize("reply", [None, {}, answers([0.99, 0.01, 0.5, 0, 1]),
                                    answers([0, 0, 0, 0, 0]),
-                                   answers([0.99, 0.01, float('nan'), 0, 1])])
+                                   answers([0.99, 0.01, float('nan'), 0, 1]),
+                                   answers([0.99, 0.01, 10**400, 0, 1])])
 def test_uncertainty_fails_open(reply):
     skills = catalog()
     ctx = SimpleNamespace(threshold=0.9, ask=AsyncMock(return_value=reply))
@@ -50,7 +53,16 @@ def test_skips_out_of_bounds(count, task, threshold):
     ctx.ask.assert_not_awaited()
 
 
-def test_selection_is_opt_in_and_leaves_assigned_skills_alone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("enabled,history,request_budget,substeps,http_status,used,filtered", [
+    (False, None, None, None, 200, 1, False),
+    (True, None, 2, None, 200, 2, True),
+    (True, None, 2, None, 503, 2, False),
+    (True, None, 1, None, 200, 1, False),
+    (True, [], None, None, 200, 1, False),
+    (True, None, None, 1, 200, 0, False),
+])
+def test_executor_selection(tmp_path, monkeypatch, enabled, history, request_budget, substeps,
+                            http_status, used, filtered):
     import json
     import httpx2
     from pydantic_ai.messages import ModelResponse, ToolCallPart
@@ -60,24 +72,37 @@ def test_selection_is_opt_in_and_leaves_assigned_skills_alone(tmp_path, monkeypa
     from noca_agent.config import load_settings
     from test_config import VALID
 
-    calls, selected = [], []
+    calls, model_instructions = [], []
+
     def service(request):
         body = json.loads(request.content)
         calls.append(body)
         assert len(body["state"]["catalog"]) == 5
+        assert body["state"]["task"] == "Prepare a document"
         assert "skill-0" not in str(body) and "secret body" not in str(body)
-        return httpx2.Response(200, json={"model": "jev-1.16.0", "answers": answers([.99, 0, 0, 0, 0]),
-                                         "usage": {"input_tokens": 100, "output_tokens": 5}})
+        assert "Task context kept with executor" not in str(body)
+        return httpx2.Response(http_status, json={
+            "model": "jev-1.16.0", "answers": answers([.99, 0, 0, 0, 0]),
+            "usage": {"input_tokens": 100, "output_tokens": 5},
+        })
 
-    monkeypatch.setattr(executor, "skills_for", lambda _: catalog(6))
-    monkeypatch.setattr(executor, "assigned_instructions", lambda _: "Assigned instructions")
-    monkeypatch.setattr(executor, "deferred_capabilities", lambda items: selected.append(items) or [])
+    def profile_skills(profile):
+        assert profile == "terminal_use"
+        return catalog(6)
+
+    def assigned(names):
+        assert names == ["skill-0"]
+        return "\nAssigned instructions"
+
+    monkeypatch.setattr(executor, "skills_for", profile_skills)
+    monkeypatch.setattr(executor, "assigned_instructions", assigned)
 
     def model(messages, info):
+        model_instructions.append(info.instructions)
         return ModelResponse(parts=[ToolCallPart("terminate", {
             "status": "completed", "conclusion": "Done", "evidence": []}, "finish")])
 
-    async def run(enabled):
+    async def run():
         path = tmp_path / "config.toml"
         path.write_text(VALID)
         settings = load_settings(path, environ={"NOCA_AGENT_JEV__SKILLS": str(enabled)})
@@ -85,11 +110,22 @@ def test_selection_is_opt_in_and_leaves_assigned_skills_alone(tmp_path, monkeypa
             return await executor.execute_step(
                 step_id="choose", instructions="Prepare a document", profile="terminal_use",
                 settings=settings, clients=clients, workspace=tmp_path, skills=["skill-0"],
-                approval_required=lambda *_: False, model=FunctionModel(model))
+                approval_required=lambda *_: False, model=FunctionModel(model),
+                task_context="Task context kept with executor", history=history,
+                request_budget=request_budget, substeps=substeps, substep_limit=1,
+            )
 
-    disabled = asyncio.run(run(False))
-    enabled = asyncio.run(run(True))
-    assert disabled.status == enabled.status == "completed"
-    assert disabled.model_requests == 1 and enabled.model_requests == 2
-    assert len(calls) == 1
-    assert selected == [catalog(6)[1:], catalog(6)[1:2]]
+    result = asyncio.run(run())
+    assert result.model_requests == result.usage.requests == used
+    assert len(calls) == (1 if used == 2 else 0)
+    if used:
+        assert result.status == "completed"
+        [instructions] = model_instructions
+        assert "Assigned instructions" in instructions
+        assert "Description 0" not in instructions
+        assert "Description 1" in instructions
+        for skill in catalog(6)[2:]:
+            assert (skill.description in instructions) == (not filtered)
+    else:
+        assert result.error == "substep_budget_exhausted"
+        assert model_instructions == []

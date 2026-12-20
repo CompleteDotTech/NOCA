@@ -952,7 +952,7 @@ async def execute_step(
             candidates = [s for s in skills_for(profile) if s.name not in assigned] if settings.skills.enabled else []
             # Restore the complete catalog on resume. A fresh selection could remove
             # a skill referenced in saved tool calls or require a new paid request.
-            if settings.jev.skills and candidates and not history:
+            if settings.jev.skills and candidates and history is None and hooks.substeps < hooks.substep_limit:
                 candidates = await select_skills(jev, instructions, candidates)
             return Agent(
                 selected_model,
