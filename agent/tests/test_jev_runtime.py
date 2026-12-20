@@ -30,12 +30,21 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.reserved = []
         self.audit = []
         self.cancel = asyncio.Event()
+        self.response_started = asyncio.Event()
+        self.response_gate = asyncio.Event()
+        self.response_gate.set()
+        self.response_finished = asyncio.Event()
         self.reply = {"model": "jev-1.16.0", "answers": {"ok": {"type": "noul", "noul": 0.95}},
                       "usage": {"input_tokens": 1000, "output_tokens": 12}}
 
-        def respond(request):
+        async def respond(request):
             self.requests.append(request)
-            return httpx2.Response(200, json=self.reply)
+            self.response_started.set()
+            try:
+                await self.response_gate.wait()
+                return httpx2.Response(200, json=self.reply)
+            finally:
+                self.response_finished.set()
 
         clients = ServiceClients(self.settings, transport=httpx2.MockTransport(respond))
         self.addAsyncCleanup(clients.aclose)
@@ -69,6 +78,14 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["event"] for e in self.audit], ["jev_request", "jev_response", "jev_skipped"])
         self.assertNotIn("private", json.dumps(self.audit))
 
+    async def test_sibling_reservations_are_checked_again_before_submission(self):
+        # The other step reserves during the handoff to the cancellable task.
+        availability = iter([True, False])
+        self.hooks.may_request_jev = lambda: next(availability)
+        self.assertIsNone(await self.ctx.ask({}, self.questions))
+        self.assertEqual((self.requests, self.reserved, self.hooks.requests), ([], [], 0))
+        self.assertEqual(self.audit[-1]["reason"], "request_budget")
+
     async def test_abstain_on_wrong_model_and_propagate_cancellation(self):
         self.reply["model"] = "other"
         self.assertIsNone(await self.ctx.ask({}, self.questions))
@@ -79,22 +96,77 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.ctx.ask({}, self.questions)
         self.assertEqual(len(self.requests), 1)
 
+    async def test_concurrent_batches_protect_the_last_prediction(self):
+        answers = await asyncio.gather(
+            self.ctx.ask({}, self.questions),
+            self.ctx.ask({}, self.questions),
+        )
+        self.assertCountEqual(answers, [self.reply["answers"], None])
+        self.assertEqual((self.hooks.requests, self.ctx.usage.requests, len(self.requests)), (1, 1, 1))
+        self.assertEqual([e["reason"] for e in self.audit if e["event"] == "jev_skipped"], ["request_budget"])
+
+    async def _assert_cancelled_request(self, interrupt, error):
+        tasks_before = asyncio.all_tasks()
+        self.response_gate.clear()
+        request = asyncio.create_task(self.ctx.ask({}, self.questions))
+        try:
+            await asyncio.wait_for(self.response_started.wait(), timeout=1)
+            interrupt(request)
+            with self.assertRaises(error):
+                await asyncio.wait_for(request, timeout=1)
+            self.assertTrue(self.response_finished.is_set())
+        finally:
+            self.response_gate.set()
+            await asyncio.gather(request, return_exceptions=True)
+
+        self.assertEqual(asyncio.all_tasks(), tasks_before)
+        self.assertEqual((self.hooks.requests, self.ctx.usage.requests, self.reserved), (1, 1, [True]))
+        self.assertEqual((self.ctx.usage.input_tokens, self.ctx.usage.output_tokens), (0, 0))
+        self.assertEqual([e["event"] for e in self.audit], ["jev_request", "jev_response"])
+        self.assertEqual(self.audit[0]["decision_id"], self.audit[1]["decision_id"])
+        self.assertFalse(self.audit[1]["valid"])
+
+    async def test_step_cancellation_stops_in_flight_decision(self):
+        await self._assert_cancelled_request(lambda _: self.cancel.set(), _Interrupted)
+
+    async def test_caller_cancellation_drains_work_and_step_listener(self):
+        await self._assert_cancelled_request(asyncio.Task.cancel, asyncio.CancelledError)
+
+    async def test_caller_can_cancel_in_flight_decision_without_step_event(self):
+        self.hooks.cancel = None
+        await self._assert_cancelled_request(asyncio.Task.cancel, asyncio.CancelledError)
+
+    async def test_failed_read_drains_step_listener(self):
+        tasks_before = asyncio.all_tasks()
+
+        async def read():
+            raise RuntimeError("read failed")
+
+        with self.assertRaisesRegex(RuntimeError, "read failed"):
+            await self.ctx.cancellable(read())
+        self.assertEqual(asyncio.all_tasks(), tasks_before)
+        self.assertEqual(self.hooks.requests, 0)
+
     def test_only_step_owned_original_screenshot_files(self):
         path = self.hooks.artifacts / "obs-1-0.png"
+        latest = self.hooks.artifacts / "obs-1-1.png"
         stream = BytesIO()
         Image.new("RGB", (280, 280), "green").save(stream, "PNG")
         path.write_bytes(stream.getvalue())
-        obs = Observation("obs-1", "computer", "read", {}, [str(path)])
+        obs = Observation("obs-1", "computer", "read", {}, [str(path), str(latest)])
         self.hooks.observations.append(obs)
+        self.assertEqual(self.ctx.artifact_index(obs.id), 1)
+        self.assertEqual(self.ctx.artifact_index(obs.id, 0), 0)
+        latest.write_bytes(stream.getvalue())
         self.assertEqual(self.ctx.image(obs.id), stream.getvalue())
         with self.assertRaises(ModelRetry):
             self.ctx.image("missing")
         with self.assertRaises(ModelRetry):
-            self.ctx.image(obs.id, 1)
+            self.ctx.image(obs.id, 2)
         obs.tool = "local_file"
         with self.assertRaises(ModelRetry):
             self.ctx.image(obs.id)
         obs.tool = "browser"
-        path.unlink()
+        latest.unlink()
         with self.assertRaises(ModelRetry):
             self.ctx.image(obs.id)

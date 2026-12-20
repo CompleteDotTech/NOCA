@@ -424,6 +424,26 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["final"]["conclusion"], "step_budget_exhausted")
         self.assertEqual(self.executed, ["a"])
 
+    async def test_jev_leaves_a_prediction_per_active_step_and_final_assessment(self):
+        from unittest.mock import patch
+        from noca_agent.executor import execute_step
+
+        # A plan, one optional decision, one prediction per step and a final assessment.
+        self.settings.limits.max_model_requests = 5
+        self.plans = [{"steps": [step("a"), step("b", profile="browser_use")]}]
+        allowed = []
+
+        async def with_preflight(**kwargs):
+            allowed.append(kwargs["may_request_jev"]())
+            if allowed[-1]:
+                kwargs["on_request"]()
+            return await execute_step(**kwargs)
+
+        with patch("noca_agent.orchestrator.execute_step", with_preflight):
+            result = await self.run_task("parallel")
+        self.assertEqual(allowed, [True, False])
+        self.assertLessEqual(result["used_requests"], 5)
+
     async def test_parallel_allocation_cannot_exceed_remaining_task_budget(self):
         self.settings.limits.max_model_requests = 5
         self.plans = [{"steps": [step("a"), step("b", profile="browser_use")]}]

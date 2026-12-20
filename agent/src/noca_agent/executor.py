@@ -63,6 +63,7 @@ from .compaction import (CompactionError, ExecutorCompaction, archive_lineage, a
                          referenced_archives)
 from .clients import ServiceClients, ServiceError, model_headers, tls_context
 from .config import ModelSettings, Settings
+from .jev_client import validate_image
 from .mcp import MCPConnectionError, mcp_tools, server_summary
 from .mcp_relay_protocol import RelayError
 from .interaction_models import Action
@@ -86,14 +87,24 @@ def _service_origin(url: str | None) -> str | None:
 
 
 def screenshot_bytes(value: str) -> bytes:
+    return _screenshot_content(value).data
+
+
+def _screenshot_content(value: str, *, allow_jpeg: bool = False) -> BinaryContent:
     encoded = value.split(",", 1)[-1] if value.startswith("data:") else value
     try:
         raw = base64.b64decode(encoded, validate=True)
     except ValueError:
         raise ServiceError("invalid_screenshot") from None
-    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ServiceError("invalid_screenshot")
-    return raw
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return BinaryContent(data=raw, media_type="image/png")
+    if allow_jpeg and raw.startswith(b"\xff\xd8\xff"):
+        try:
+            validate_image(raw)
+        except ValueError:
+            raise ServiceError("invalid_screenshot") from None
+        return BinaryContent(data=raw, media_type="image/jpeg")
+    raise ServiceError("invalid_screenshot")
 
 
 _ACTION_ARGUMENTS = TypeAdapter(list[Action])
@@ -409,10 +420,11 @@ class _RunHooks(AuditHooks):
         cancel: asyncio.Event | None,
         approval_required: Callable[[str, dict[str, Any]], bool],
         on_request=None, on_substep=None, substeps=0, substep_limit=400, audit=None, before_prediction=None,
-        retry: ModelRetryPolicy | None = None, budget_notice=None,
+        retry: ModelRetryPolicy | None = None, budget_notice=None, may_request_jev=None,
     ):
         super().__init__(audit, retry=retry)
         self.budget_notice = budget_notice
+        self.may_request_jev = may_request_jev
         self.on_substep = on_substep
         self.substeps = substeps
         self.turn = substeps
@@ -584,14 +596,8 @@ class _RunHooks(AuditHooks):
                 cleaned = {}
                 for key, item in value.items():
                     if key == "screenshot" and isinstance(item, str) and item:
-                        raw = screenshot_bytes(item)
-                        self.artifacts.mkdir(parents=True, exist_ok=True)
-                        path = self.artifacts / f"{observation_id}-{len(images)}.png"
-                        path.write_bytes(raw)
-                        images.append(BinaryContent(data=raw, media_type="image/png"))
-                        artifact_paths.append(str(path))
-                        artifact_media_types[str(path)] = "image/png"
-                        cleaned[key] = str(path)
+                        screenshot = _screenshot_content(item, allow_jpeg=call.tool_name == "browser")
+                        cleaned[key] = extract(screenshot)["artifact"]
                     else:
                         cleaned[key] = extract(item)
                 return cleaned
@@ -725,6 +731,7 @@ async def execute_step(
     audit=None,
     before_prediction=None,
     budget_notice=None,
+    may_request_jev: Callable[[], bool] | None = None,
 ) -> ExecutionResult:
     """Execute one step. Caller supplies reconciled history and an allocated budget.
 
@@ -779,7 +786,7 @@ async def execute_step(
     retry = ModelRetryPolicy.from_limits(settings.limits)
     hooks = _RunHooks(limit, workspace.resolve() / "artifacts", clients, cancel, approval_required,
                       on_request, on_substep, substeps, substep_limit, audit, before_prediction, retry,
-                      budget_notice)
+                      budget_notice, may_request_jev)
     hooks.observations = list(observations or [])
     hooks.operation_ids = set(operation_ids or [])
     clients.operation_ids.update(hooks.operation_ids)
