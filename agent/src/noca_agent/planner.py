@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import json
 import mimetypes
@@ -21,9 +22,10 @@ from pydantic_ai.models import Model
 
 from .audit import AuditHooks, ModelRetryPolicy
 from .chatgpt_errors import ChatGPTPlanError
+from .compaction import CHATGPT_HISTORY_IMAGE_BYTES
 from .config import ConfigurationError, Settings
 from .mcp import server_summary
-from .executor import Profile, configured_model, output_truncated
+from .executor import Profile, _ChatGPTPlanModel, configured_model, output_truncated
 from .skill_library import check_assignment
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
@@ -405,20 +407,31 @@ only when an answer is needed to resolve ambiguity.""",
     )
 
 
-def _prompt(query, context, images=()):
+def _prompt(query, context, images=(), *, image_limit=None):
     """The JSON request, followed by labelled images with their saved media types."""
     text = json.dumps({"query": query, "context": context})
-    attached = []
-    for label, path, *media_types in images:
+    # The orchestrator supplies cited and final views, latest last. Give recent
+    # evidence first claim on the budget and present it in the original order.
+    attached = deque()
+    for label, path, *media_types in reversed(tuple(images)):
         # Accept the older (label, path) form for callers retaining PNG evidence.
         media_type = media_types[0] if media_types else mimetypes.guess_type(path)[0]
         if media_type is None or not media_type.startswith("image/"):
             continue
         try:
-            data = Path(path).read_bytes()
+            source = Path(path)
+            data = None if image_limit is not None and source.stat().st_size > image_limit else source.read_bytes()
         except OSError:
             continue  # A missing artifact is reported elsewhere; never block assessment.
-        attached += [f"Evidence screenshot {label}:", BinaryContent(data=data, media_type=media_type)]
+        if image_limit is not None:
+            # Check the actual size too, in case the file changed after stat().
+            if data is None or len(data) > image_limit:
+                attached.appendleft(f"Evidence screenshot {label} omitted to fit the request size limit. "
+                                    "Treat its visual contents as unverified.")
+                continue
+            image_limit -= len(data)
+        attached.appendleft(BinaryContent(data=data, media_type=media_type))
+        attached.appendleft(f"Evidence screenshot {label}:")
     return [text, *attached] if attached else text
 
 
@@ -457,7 +470,9 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
                     hooks.rejection = reason
                     raise ModelRetry(f"Plan rejected ({reason}): {PLAN_CORRECTIONS.get(reason, 'revise the plan.')}")
                 return output
-        result = await agent.run(_prompt(query, context, images), usage_limits=UsageLimits(request_limit=limit),
+        image_limit = CHATGPT_HISTORY_IMAGE_BYTES if isinstance(selected, _ChatGPTPlanModel) else None
+        prompt = _prompt(query, context, images, image_limit=image_limit)
+        result = await agent.run(prompt, usage_limits=UsageLimits(request_limit=limit),
                                  model_settings={"openai_reasoning_effort": effort} if effort else None)
         if isinstance(result.output, Plan) and len(result.output.steps) > settings.limits.max_steps:
             return PlanningResult(None, "plan_step_limit_exceeded", hooks.requests)
