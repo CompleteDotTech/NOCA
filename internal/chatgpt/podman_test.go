@@ -10,7 +10,7 @@ import (
 func TestPodmanCommand(t *testing.T) {
 	l := Launcher{Volume: "state", LocalTerminalPort: 18543}
 	snapshot := podmanSnapshot{
-		dir: "/private", hasServiceKey: true, serviceCA: "/config/service-ca.pem",
+		mode: launchModel, dir: "/private", hasServiceKey: true, serviceCA: "/config/service-ca.pem",
 		profileID: "registration", relayHostPort: 35211, maxRequests: 12,
 	}
 	const query = "a single argument with 'quotes' and $HOME"
@@ -61,22 +61,23 @@ func TestLocalTerminalRequiresExplicitPort(t *testing.T) {
 		}
 	}
 	l := Launcher{Volume: "state"}
-	if got := l.network(nil, "run", 35211); !slices.Equal(got, []string{"--network=pasta:-T,18427:35211"}) {
+	if got := l.network(nil, launchModel, 35211); !slices.Equal(got, []string{"--network=pasta:-T,18427:35211"}) {
 		t.Fatal("unexpected forwarding by default")
 	}
 	l.LocalTerminalPort = 18543
 	for _, tc := range []struct {
-		command string
-		relay   int
-		want    string
+		mode  launchMode
+		relay int
+		want  string
 	}{
-		{"config", 0, "--network=none"},
-		{"run", 35211, "--network=pasta:-T,18427:35211,-T,18543:18543"},
-		{"lite-request", 0, "--network=pasta:-T,18543:18543"},
+		{launchConfig, 0, "--network=none"},
+		{launchModel, 35211, "--network=pasta:-T,18427:35211,-T,18543:18543"},
+		{launchController, 0, "--network=pasta:-T,18543:18543"},
+		{launchController, 35211, "--network=pasta:-T,18543:18543"},
 	} {
-		got := l.network(nil, tc.command, tc.relay)
+		got := l.network(nil, tc.mode, tc.relay)
 		if !slices.Equal(got, []string{"--env", "NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:18543", tc.want}) {
-			t.Errorf("%s: %v", tc.command, got)
+			t.Errorf("mode %d: %v", tc.mode, got)
 		}
 	}
 }

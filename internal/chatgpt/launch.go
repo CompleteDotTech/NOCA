@@ -210,6 +210,36 @@ func (l *Launcher) run(ctx context.Context, command podmanCommand) error {
 	return err
 }
 
+type launchMode uint8
+
+const (
+	launchUnsupported launchMode = iota
+	launchOffline
+	launchConfig
+	launchController
+	launchModel
+)
+
+// Classify once so configuration, controller networking and the model relay
+// all follow the same command policy. Help always runs offline.
+func classifyCommand(args []string) launchMode {
+	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
+		return launchOffline
+	}
+	switch args[0] {
+	case "list", "status", "result", "events", "respond", "replan", "lite-start", "lite-tools", "lite-status", "lite-terminate":
+		return launchOffline
+	case "config":
+		return launchConfig
+	case "pause", "stop", "lite-request", "lite-view":
+		return launchController
+	case "run", "resume":
+		return launchModel
+	default:
+		return launchUnsupported
+	}
+}
+
 func (l *Launcher) Agent(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errors.New("specify an agent subcommand after --")
@@ -221,22 +251,19 @@ func (l *Launcher) Agent(ctx context.Context, args []string) error {
 	if err := l.validatePodman(); err != nil {
 		return err
 	}
-	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
-		return l.run(ctx, l.podmanCommand(image, args, nil))
-	}
-	switch args[0] {
-	case "list", "status", "result", "events", "respond", "replan", "lite-start", "lite-tools", "lite-status", "lite-terminate":
-		return l.run(ctx, l.podmanCommand(image, args, nil))
-	case "run", "resume", "config", "pause", "stop", "lite-request", "lite-view":
-	default:
+	mode := classifyCommand(args)
+	switch mode {
+	case launchUnsupported:
 		return errors.New("unsupported agent subcommand. Run noca-chatgpt agent -- --help")
+	case launchOffline:
+		return l.run(ctx, l.podmanCommand(image, args, nil))
 	}
-	return l.configured(ctx, args, image)
+	return l.configured(ctx, args, image, mode)
 }
 
 // A private snapshot binds what was validated to what Podman actually
 // mounts, even when a config file is replaced concurrently.
-func (l *Launcher) configured(ctx context.Context, args []string, image string) (result error) {
+func (l *Launcher) configured(ctx context.Context, args []string, image string, mode launchMode) (result error) {
 	dir, err := os.MkdirTemp("/dev/shm", "noca-chatgpt-")
 	if err != nil {
 		return err
@@ -253,7 +280,7 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string) 
 	if err = os.WriteFile(filepath.Join(dir, agentConfigName), data, 0600); err != nil {
 		return err
 	}
-	snapshot := podmanSnapshot{dir: dir, serviceCA: cfg.Services.CA, maxRequests: cfg.Limits.Requests}
+	snapshot := podmanSnapshot{mode: mode, dir: dir, serviceCA: cfg.Services.CA, maxRequests: cfg.Limits.Requests}
 	if token := os.Getenv("NOCA_AGENT_SERVICES__AUTH_TOKEN"); token != "" {
 		file := filepath.Join(dir, serviceKeyName)
 		if err := os.WriteFile(file, []byte(token), 0600); err != nil {
@@ -281,7 +308,7 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string) 
 func (l *Launcher) withModel(ctx context.Context, args []string, image string, cfg config, snapshot podmanSnapshot) error {
 	snapshot.profileID = "offline"
 	key := "offline"
-	if args[0] == "run" || args[0] == "resume" {
+	if snapshot.mode == launchModel {
 		model := strings.TrimSpace(cfg.Models["default"]["model"].(string))
 		profile, complete, err := l.bind(ctx, model)
 		if err != nil {

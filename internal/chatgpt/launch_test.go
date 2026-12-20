@@ -163,15 +163,14 @@ func TestPodmanArgumentsAndFileLifetime(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, image := range []string{"", "sha256:" + strings.Repeat("a", 64)} {
-		out.Reset()
-		l.ForkImage = image
-		if err := l.Agent(t.Context(), []string{"run", "--query", "one argument"}); err != nil {
-			t.Fatal(err)
-		}
-		verifyArguments(t, out.String(), image)
-		if !strings.Contains(out.String(), "NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=1\n") {
-			t.Error("container missed the host request cap")
+	for _, args := range [][]string{{"run", "--query", "one argument"}, {"resume", "--task-id", "one"}} {
+		for _, image := range []string{"", "sha256:" + strings.Repeat("a", 64)} {
+			out.Reset()
+			l.ForkImage = image
+			if err := l.Agent(t.Context(), args); err != nil {
+				t.Fatal(err)
+			}
+			verifyArguments(t, out.String(), image, args)
 		}
 	}
 }
@@ -220,7 +219,7 @@ esac
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	l := Launcher{Volume: "state", Stdout: cancelOnOutput(cancel), Stderr: io.Discard}
-	command := l.podmanCommand("image", []string{"run"}, &podmanSnapshot{dir: dir})
+	command := l.podmanCommand("image", []string{"run"}, &podmanSnapshot{mode: launchModel, dir: dir})
 	err := l.run(ctx, command)
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 130 || ctx.Err() != context.Canceled {
@@ -231,13 +230,14 @@ esac
 	}
 }
 
-func verifyArguments(t *testing.T, args, image string) {
+func verifyArguments(t *testing.T, args, image string, child []string) {
 	t.Helper()
 	if strings.Contains(args, "fake-") {
 		t.Fatal("credential exposed in argv")
 	}
 	expected := []string{"--pull=never", "--network=pasta:-T,18427:", modelEnv + "BASE_URL=http://127.0.0.1:18427/p/registration/v1",
-		"dst=/run/noca-model-key,readonly", "dst=/run/noca-service-key,readonly", "--query\none argument\n"}
+		"dst=/run/noca-model-key,readonly", "dst=/run/noca-service-key,readonly",
+		"NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=1\n", strings.Join(child, "\n") + "\n"}
 	if image == "" {
 		expected = append(expected, "NOCA_AGENT_LIMITS__MODEL_RETRIES=0")
 	} else {
@@ -255,7 +255,7 @@ func verifyArguments(t *testing.T, args, image string) {
 	}
 }
 
-func TestLiteControllerCommandsNeedNoProfile(t *testing.T) {
+func TestConfigAndControllerCommandsNeedNoProfile(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux tmpfs mounts")
 	}
@@ -269,15 +269,20 @@ func TestLiteControllerCommandsNeedNoProfile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.ConfigDir, "service-ca.pem"), []byte("test-ca"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, command := range []string{"lite-request", "lite-view"} {
+	const controller = "--network=pasta:-T,18543:18543"
+	for _, tc := range []struct{ command, network string }{
+		{"config", "--network=none"},
+		{"pause", controller}, {"stop", controller},
+		{"lite-request", controller}, {"lite-view", controller},
+	} {
 		out.Reset()
-		if err := l.Agent(t.Context(), []string{command}); err != nil {
+		if err := l.Agent(t.Context(), []string{tc.command}); err != nil {
 			t.Fatal(err)
 		}
 		args := out.String()
-		if !strings.Contains(args, "--network=pasta:-T,18543:18543\n") || !strings.Contains(args, "/p/offline/v1") ||
+		if !strings.Contains(args, tc.network+"\n") || !strings.Contains(args, "/p/offline/v1") ||
 			!strings.Contains(args, "dst=/config/service-ca.pem,readonly") || strings.Contains(args, "service-key") {
-			t.Errorf("%s: unexpected controller or model arguments", command)
+			t.Errorf("%s: unexpected controller or model arguments", tc.command)
 		}
 	}
 }
@@ -286,13 +291,24 @@ func TestOfflineCommandsNeedNeitherConfigNorProfile(t *testing.T) {
 	out := fakePodman(t)
 	l := Launcher{Volume: "state", Stdout: out, Stderr: io.Discard}
 	for _, args := range [][]string{
-		{"status", "--task-id", "one"}, {"respond", "--task-id", "one"}, {"run", "--help"},
+		{"list"}, {"status", "--task-id", "one"}, {"result"}, {"events"}, {"respond", "--task-id", "one"}, {"replan"},
 		{"lite-start"}, {"lite-tools"}, {"lite-status"}, {"lite-terminate"},
+		{"--help"}, {"run", "--help"}, {"resume", "-h"}, {"unknown", "--help"},
 	} {
 		out.Reset()
 		if err := l.Agent(t.Context(), args); err != nil || !strings.Contains(out.String(), "--network=none") ||
-			strings.Contains(out.String(), "type=bind") {
+			strings.Contains(out.String(), "type=bind") || !strings.HasSuffix(out.String(), strings.Join(args, "\n")+"\n") {
 			t.Errorf("offline %s: %v", args, err)
+		}
+	}
+}
+
+func TestInvalidCommandsDoNotLaunch(t *testing.T) {
+	out := fakePodman(t)
+	l := Launcher{Volume: "state", Stdout: out, Stderr: io.Discard}
+	for _, args := range [][]string{nil, {"unknown"}, {"unknown", "--helpful"}, {"--other", "run"}} {
+		if err := l.Agent(t.Context(), args); err == nil || out.Len() != 0 {
+			t.Errorf("expected %q to be rejected before launch", args)
 		}
 	}
 	l.ForkImage = "localhost/unpinned:latest"

@@ -26,6 +26,7 @@ var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // podmanSnapshot describes the private files and relay without their credentials.
 type podmanSnapshot struct {
+	mode          launchMode
 	dir           string
 	hasServiceKey bool
 	serviceCA     string
@@ -60,7 +61,7 @@ func (l *Launcher) podmanCommand(image string, args []string, snapshot *podmanSn
 	if snapshot == nil {
 		options = append(options, "--network=none")
 	} else {
-		options = l.configuredOptions(options, args[0], snapshot)
+		options = l.configuredOptions(options, snapshot)
 		cid := "--cidfile=" + filepath.Join(snapshot.dir, "container.id")
 		options = append(options, cid)
 		stop = []string{"stop", "--ignore", "--time=2", cid}
@@ -74,7 +75,7 @@ func (s *podmanSnapshot) mount(name, dest string) string {
 	return "--mount=type=bind,src=" + filepath.Join(s.dir, name) + ",dst=" + dest + ",readonly,relabel=private"
 }
 
-func (l *Launcher) configuredOptions(options []string, command string, s *podmanSnapshot) []string {
+func (l *Launcher) configuredOptions(options []string, s *podmanSnapshot) []string {
 	options = append(options, s.mount(agentConfigName, "/config/agent.toml"),
 		"--env", "NOCA_AGENT_CONFIG=/config/agent.toml")
 	if s.hasServiceKey {
@@ -84,7 +85,7 @@ func (l *Launcher) configuredOptions(options []string, command string, s *podman
 	if s.serviceCA != "" {
 		options = append(options, s.mount(serviceCAName, s.serviceCA))
 	}
-	options = l.network(options, command, s.relayHostPort)
+	options = l.network(options, s.mode, s.relayHostPort)
 	options = append(options, s.mount(modelKeyName, "/run/noca-model-key"),
 		"--env", fmt.Sprintf("%sBASE_URL=http://127.0.0.1:%d/p/%s/v1", modelEnv, relayPort, s.profileID),
 		"--env", modelEnv+"API_KEY_FILE=/run/noca-model-key",
@@ -99,16 +100,16 @@ func (l *Launcher) configuredOptions(options []string, command string, s *podman
 
 // A loopback-only controller needs its own pasta TCP mapping. Keep this
 // explicit so a TOML file alone cannot expose host services to a container.
-func (l *Launcher) network(options []string, command string, port int) []string {
+func (l *Launcher) network(options []string, mode launchMode, port int) []string {
 	var mappings []string
-	if port != 0 {
+	if mode == launchModel && port != 0 {
 		mappings = append(mappings, fmt.Sprintf("-T,%d:%d", relayPort, port))
 	}
 	if p := l.LocalTerminalPort; p != 0 {
 		options = append(options, "--env", fmt.Sprintf("NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:%d", p))
 		mappings = append(mappings, fmt.Sprintf("-T,%d:%d", p, p))
 	}
-	if command == "config" {
+	if mode != launchController && mode != launchModel {
 		return append(options, "--network=none")
 	}
 	if len(mappings) > 0 {
