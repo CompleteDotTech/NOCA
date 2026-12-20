@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from computer_controller.platforms.linux.wayland_devices import VirtualKeyboard, VirtualPointer
+from computer_controller.platforms.linux.wayland_devices import VirtualKeyboard, VirtualPointer, input_available
 
 
 def _event(target, opcode, body):
@@ -74,6 +74,19 @@ class WaylandDeviceTests(unittest.TestCase):
             messages.append((target, word & 0xFFFF, data[8:size]))
             del data[:size]
         return messages, keymaps
+
+    def test_readiness_only_reads_registry(self):
+        self.peer.sendall(SEAT + POINTER + KEYBOARD + _done(3))
+        self.assertTrue(input_available(self.env))
+        self.client.close.assert_called_once()
+        requests, keymaps = self.requests()
+        self.assertEqual([(target, opcode) for target, opcode, _ in requests], [(1, 1), (1, 0)])
+        self.assertFalse(keymaps)
+
+    def test_readiness_requires_both_input_protocols(self):
+        self.peer.sendall(SEAT + POINTER + _done(3))
+        self.assertFalse(input_available(self.env))
+        self.client.close.assert_called_once()
 
     def test_one_pointer_across_button_move_and_two_axis_frame(self):
         self.advertise(POINTER)

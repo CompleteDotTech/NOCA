@@ -1001,9 +1001,11 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
         return self.display_prefix + display_id
 
     def _input_ready(self, native) -> bool:
+        from computer_controller.platforms.linux.wayland_devices import input_available
+
         return native.preflight_ready and shutil.which(
             "wtype", path=self._native.env.get("PATH", os.defpath)
-        ) is not None
+        ) is not None and input_available(self._native.env)
 
     def _window_surface_id(self, surface_identity: str) -> int | None:
         return self._native.window_surface_id(surface_identity)

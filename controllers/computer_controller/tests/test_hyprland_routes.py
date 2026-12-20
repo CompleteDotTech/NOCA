@@ -37,7 +37,7 @@ class HyprlandRouteFixture(unittest.TestCase):
         self.enterContext(patch("shutil.which", side_effect=lambda name, **_: name))
         self.enterContext(patch.object(hyprland, "run_tool", self.desktop.run))
         self.submit = self.enterContext(patch.object(wayland_tools, "run_tool", return_value=b""))
-
+        self.input_available = self.enterContext(patch.object(wayland_devices, "input_available", return_value=True))
         self.pointer_device = self.enterContext(
             patch.object(wayland_devices, "VirtualPointer", autospec=True)
         ).return_value
@@ -58,6 +58,16 @@ class HyprlandRouteFixture(unittest.TestCase):
 
 
 class HyprlandRoutesTests(HyprlandRouteFixture):
+    def test_missing_virtual_input_protocol_preserves_observation_only(self):
+        self.input_available.return_value = False
+        self.assertEqual(self.client.get("/health/ready").status_code, 503)
+        capabilities = self.data(self.client.get("/screenshot/capabilities"))
+        self.assertEqual(capabilities["input_pointer_backends"], [])
+        self.assertEqual(capabilities["input_keyboard_backends"], [])
+        self.assertEqual(self.data(self.client.get("/screenshot/"))["state"]["geometry"]["display_id"], "DP-2")
+        self.pointer_device.button.assert_not_called()
+        self.keyboard_device.set_pressed.assert_not_called()
+
     def test_diagnostics_use_only_the_scoped_wayland_backend(self):
         headers = {"Authorization": "Bearer diagnostics"}
         with patch("computer_controller.services.http_diagnostics.get_input_backend_status") as probe:

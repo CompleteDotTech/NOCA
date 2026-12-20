@@ -43,10 +43,15 @@ def _socket_path(env: Mapping[str, str]) -> str:
     return os.path.join(directory, display)
 
 
-class _Device:
+_SEAT = b"wl_seat"
+_POINTER = b"zwlr_virtual_pointer_manager_v1"
+_KEYBOARD = b"zwp_virtual_keyboard_manager_v1"
+
+
+class _Connection:
     # Client IDs are allocated in order. wl_display=1, registry=2, sync=3,
     # seat=4, manager=5, virtual device=6. Later sync callbacks use 7 onward.
-    _manager: bytes
+    _manager: bytes | None = None
 
     def __init__(self, env: Mapping[str, str], deadline_ns: int):
         path = _socket_path(env)
@@ -59,9 +64,11 @@ class _Device:
                 self._timeout(deadline_ns)
                 self._socket.connect(path)
                 self._sync(_request(1, 1, _words(2)), deadline_ns)  # get_registry
+                if self._manager is None:
+                    return
                 self._callback = 7
                 self._sync(
-                    self._bind(b"wl_seat", 4) + self._bind(self._manager, 5)
+                    self._bind(_SEAT, 4) + self._bind(self._manager, 5)
                     + _request(5, 0, _words(4, 6)), deadline_ns,
                 )
             except BaseException:
@@ -91,20 +98,24 @@ class _Device:
             data.extend(chunk)
         return bytes(data)
 
-    def _bind(self, interface: bytes, object_id: int) -> bytes:
+    def interface_id(self, interface: bytes) -> int:
         matches = [name for name, value in self._globals.items() if value == interface]
         if len(matches) != 1:
             raise RuntimeError("missing or ambiguous Wayland interface")
+        return matches[0]
+
+    def _bind(self, interface: bytes, object_id: int) -> bytes:
         size = len(interface) + 1
         string = interface.ljust((size + 3) & ~3, b"\0")
-        return _request(2, 0, _words(matches[0], size) + string + _words(1, object_id))
+        return _request(2, 0, _words(self.interface_id(interface), size) + string + _words(1, object_id))
 
     def _global(self, body: bytes) -> None:
         name, length = struct.unpack_from("=II", body)
         if not 1 < length <= 256 or len(body) != 12 + ((length + 3) & ~3) or body[7 + length]:
             raise RuntimeError("malformed Wayland interface")
         interface = body[8:7 + length]
-        if interface in (b"wl_seat", self._manager) and body[-4:] != _words(0):
+        wanted = (_SEAT, self._manager) if self._manager else (_SEAT, _KEYBOARD, _POINTER)
+        if interface in wanted and body[-4:] != _words(0):
             self._globals[name] = interface
 
     def _sync(self, requests: bytes, deadline_ns: int, fd: int | None = None) -> None:
@@ -154,8 +165,22 @@ class _Device:
             raise
 
 
-class VirtualPointer(_Device):
-    _manager = b"zwlr_virtual_pointer_manager_v1"
+def input_available(env: Mapping[str, str]) -> bool:
+    """Check the registry without binding devices or sending any input."""
+    try:
+        connection = _Connection(env, time.monotonic_ns() + 500_000_000)
+        try:
+            for interface in (_SEAT, _POINTER, _KEYBOARD):
+                connection.interface_id(interface)
+            return True
+        finally:
+            connection.close()
+    except RuntimeError:
+        return False
+
+
+class VirtualPointer(_Connection):
+    _manager = _POINTER
     _buttons = {"left": 0x110, "right": 0x111, "middle": 0x112}
 
     @staticmethod
@@ -207,8 +232,8 @@ _MODIFIERS = {
 }
 
 
-class VirtualKeyboard(_Device):
-    _manager = b"zwp_virtual_keyboard_manager_v1"
+class VirtualKeyboard(_Connection):
+    _manager = _KEYBOARD
 
     def __init__(self, env: Mapping[str, str], key: str, deadline_ns: int):
         if type(key) is not str or key not in _KEYS:
