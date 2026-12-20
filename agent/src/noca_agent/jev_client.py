@@ -6,9 +6,11 @@
 import asyncio
 import base64
 from collections.abc import Callable
+from decimal import Decimal
 from io import BytesIO
 import json
 import math
+import struct
 import uuid
 import warnings
 
@@ -20,6 +22,11 @@ MAX_IMAGE_BYTES = 16 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
 _MAX_REQUEST_BYTES = 25 * 1024 * 1024  # NOCA router limit
 _MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def confidently_negative(probability: float, threshold: float) -> bool:
+    """Compare the negative probability inclusively at the configured decimal threshold."""
+    return Decimal(str(probability)) <= 1 - Decimal(str(threshold))
 
 
 def _open_image(raw: bytes) -> Image.Image:
@@ -35,7 +42,7 @@ def _open_image(raw: bytes) -> Image.Image:
                     raise ValueError("Image has too many pixels")
                 image.load()
                 return ImageOps.exif_transpose(image)
-    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError,
+    except (UnidentifiedImageError, OSError, SyntaxError, struct.error, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
         raise ValueError("Invalid image") from exc
 
@@ -43,6 +50,24 @@ def _open_image(raw: bytes) -> Image.Image:
 def validate_image(raw: bytes) -> None:
     """Reject malformed, animated, or excessively large PNG and JPEG images."""
     _open_image(raw).close()
+
+
+def image_pixels(image: Image.Image) -> Image.Image:
+    """Normalize decoded PNG or JPEG pixels to RGB or RGBA for Jev."""
+    if image.mode != "I;16":
+        return image.convert("RGBA" if image.has_transparency_data else "RGB")
+
+    # Pillow clips 16-bit grayscale at 255 when converting directly to RGB.
+    with image.point(lambda value: value / 257 + 0.5) as scaled:
+        scaled.info.pop("transparency", None)
+        pixels = scaled.convert("RGB")
+    if image.has_transparency_data:
+        # Match the original sample before rounding it down to eight bits.
+        opacity = [255] * 65536
+        opacity[image.info["transparency"]] = 0
+        with image.convert("I") as samples, samples.point(opacity, mode="L") as alpha:
+            pixels.putalpha(alpha)
+    return pixels
 
 
 def _prepare_image(raw: bytes) -> bytes:
@@ -57,8 +82,7 @@ def _prepare_image(raw: bytes) -> bytes:
                 min(1568, max(280, round(height * scale))))
         # Normalize before resizing so packed, palette and high-bit-depth inputs
         # also use the requested resampling filter.
-        mode = "RGBA" if image.has_transparency_data else "RGB"
-        with image.convert(mode) as pixels, BytesIO() as output:
+        with image_pixels(image) as pixels, BytesIO() as output:
             pixels.info.clear()
             if size == pixels.size:
                 pixels.save(output, format="PNG")
