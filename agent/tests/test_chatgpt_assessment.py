@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from itertools import product
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx2
+from pydantic_ai.models.wrapper import WrapperModel
 
 from noca_agent.config import ModelSettings, Settings
 from noca_agent.executor import configured_model
@@ -42,7 +44,7 @@ class ChatGPTAssessmentTests(unittest.IsolatedAsyncioTestCase):
         path = self.root / "view.bin"
         path.write_bytes(b"view")
         images = [(f"s/o{i}", str(path), "image/jpeg") for i in range(8)]
-        for plan in (True, False):
+        for plan, wrapped in product((True, False), repeat=2):
             config = ModelSettings(model="test", api="responses", chatgpt_plan=plan,
                                    base_url="http://127.0.0.1:18427/p/test/v1")
             requests = []
@@ -56,9 +58,11 @@ class ChatGPTAssessmentTests(unittest.IsolatedAsyncioTestCase):
                 return httpx2.Response(200, json={"id": "r1", "object": "response", "created_at": 1,
                                                   "model": config.model, "status": "completed", "output": [output]})
 
-            with self.subTest(chatgpt_plan=plan), patch("noca_agent.executor.CHATGPT_HISTORY_IMAGE_BYTES", 8):
+            with self.subTest(chatgpt_plan=plan, wrapped=wrapped), patch("noca_agent.executor.CHATGPT_HISTORY_IMAGE_BYTES", 8):
                 async with configured_model(config, 30, transport=httpx2.MockTransport(provider)) as model:
                     # An injected model determines the limit even without a configured planner role.
+                    if wrapped:
+                        model = WrapperModel(WrapperModel(model))
                     result = await assess_task("Verify", settings=Settings(), request_budget=1,
                                                model=model, context={}, images=images)
                 self.assertIsNone(result.error)

@@ -51,6 +51,7 @@ from pydantic_ai.exceptions import (IncompleteToolCall, ModelAPIError, ModelHTTP
                                    UnexpectedModelBehavior)
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
@@ -365,6 +366,8 @@ class _ChatGPTPlanModel(OpenAIResponsesModel):
 
 def model_image_limit(model: Model) -> int | None:
     """Return the raw screenshot budget in bytes for the model handling the request."""
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
     return CHATGPT_HISTORY_IMAGE_BYTES if isinstance(model, _ChatGPTPlanModel) else None
 
 
