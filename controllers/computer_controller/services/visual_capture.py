@@ -127,7 +127,12 @@ class VisualCaptureService:
             raise VisualCaptureUnsupported("capture backend is not advertised")
         self._checkpoint(cancellation, context)
 
-        if isinstance(query.display_id, UnsetType):
+        # Preserve the admitted root's generation for a scoped display even
+        # when the caller explicitly named that same output.
+        if isinstance(query.display_id, UnsetType) or (
+            root.descriptor.kind == RootKind.DISPLAY
+            and capabilities.platform_details.get("scoped_display_id") == query.display_id
+        ):
             adapter_request = AdapterCaptureRequest(
                 context=context,
                 root=root,
@@ -322,6 +327,8 @@ class VisualCaptureService:
             expected_rounding=expected_rounding,
             config=self._config,
         )
+        if not isinstance(query.display_id, UnsetType) and query.display_id != result.geometry.display_id:
+            raise VisualCapturePayloadError("captured display identity is ambiguous")
         if isinstance(query.model_width, UnsetType):
             return result.geometry
 

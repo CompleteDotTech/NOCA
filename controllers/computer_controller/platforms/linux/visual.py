@@ -1,8 +1,10 @@
-"""P1-06 Linux visual-adapter implementation."""
+"""Linux visual adapter for X11 and explicitly scoped Hyprland sessions."""
 
 from __future__ import annotations
 
-from typing import Protocol
+import os
+import shutil
+from typing import TYPE_CHECKING, Protocol
 
 from computer_controller.contracts.adapters import (
     AdapterCapabilities,
@@ -76,6 +78,10 @@ from computer_controller.platforms.linux.x11 import (
 )
 from computer_controller.services import input_controller
 from computer_controller.services.visual_capture import VisualCaptureError
+
+
+if TYPE_CHECKING:
+    from computer_controller.platforms.linux.hyprland import HyprlandVisualNative
 
 
 LINUX_PROVIDER = "linux-x11"
@@ -314,7 +320,11 @@ class XTestInputExecutor:
 
 
 class LinuxVisualAdapter:
-    """Adapt supported Linux X11 facts to the frozen P1-06 protocol."""
+    """Map native Linux observations to the controller's visual protocol."""
+
+    provider = LINUX_PROVIDER
+    display_prefix = "x11:display:"
+    pointer_backend = keyboard_backend = LINUX_INPUT_BACKEND
 
     def __init__(
         self,
@@ -329,6 +339,9 @@ class LinuxVisualAdapter:
 
     def close(self) -> None:
         self._native.close()
+
+    def _input_ready(self, native) -> bool:
+        return native.xtest_ready
 
     def capabilities(self) -> AdapterCapabilities:
         native = self._native.capabilities()
@@ -350,7 +363,7 @@ class LinuxVisualAdapter:
         if native.preflight_ready and native.geometry_ready:
             methods.append(AdapterMethod.PREFLIGHT_VISUAL)
             values["visual_preflight_checks"] = list(VisualPreflightCheck)
-        if native.xtest_ready and self._scheduler is not None:
+        if self._input_ready(native) and self._scheduler is not None:
             methods.extend(
                 (
                     AdapterMethod.DISPATCH_VISUAL_POINTER,
@@ -358,8 +371,8 @@ class LinuxVisualAdapter:
                     AdapterMethod.RELEASE_HELD_INPUT,
                 )
             )
-            values["pointer_backend"] = LINUX_INPUT_BACKEND
-            values["keyboard_backend"] = LINUX_INPUT_BACKEND
+            values["pointer_backend"] = self.pointer_backend
+            values["keyboard_backend"] = self.keyboard_backend
         values["methods"] = methods
         return AdapterCapabilities(**values)
 
@@ -435,10 +448,9 @@ class LinuxVisualAdapter:
             ),
             cursor=CursorMetadata(
                 system_cursor_included=True,
-                cursor_position_desktop_px=IntPoint(
-                    x=capture.cursor_position[0],
-                    y=capture.cursor_position[1],
-                ),
+                **({"cursor_position_desktop_px": IntPoint(
+                    x=capture.cursor_position[0], y=capture.cursor_position[1],
+                )} if capture.cursor_position is not None else {}),
                 composition_confirmed=True,
             ),
             captured_at=capture.captured_at,
@@ -510,6 +522,7 @@ class LinuxVisualAdapter:
         self._require_context(request.context)
         self._require_method(AdapterMethod.DISPATCH_VISUAL_POINTER)
         trace = input_controller.InputExecutionTrace()
+        trace.backend_name = self.pointer_backend
         if not _preconditions_pass(request.preconditions):
             return self._pointer_result(
                 request,
@@ -536,6 +549,7 @@ class LinuxVisualAdapter:
         self._require_context(request.context)
         self._require_method(AdapterMethod.DISPATCH_VISUAL_KEYBOARD)
         trace = input_controller.InputExecutionTrace()
+        trace.backend_name = self.keyboard_backend
         focus_passed = _focus_precheck_passed(request)
         if not _preconditions_pass(request.preconditions) or not focus_passed:
             return self._keyboard_result(
@@ -886,7 +900,7 @@ class LinuxVisualAdapter:
     ) -> dict[str, object]:
         category = error_category or trace.native_error_category
         values: dict[str, object] = {
-            "path_name": f"linux-x11:{trace.backend_name or LINUX_INPUT_BACKEND}:{operation}",
+            "path_name": f"{self.provider}:{trace.backend_name}:{operation}",
             "call_started": trace.call_started,
             "call_returned": trace.call_returned,
             "provider_accepted": trace.provider_accepted,
@@ -921,7 +935,7 @@ class LinuxVisualAdapter:
 
     def _root_descriptor(self, root: NativeRoot) -> NativeRootDescriptor:
         values: dict[str, object] = {
-            "provider": LINUX_PROVIDER,
+            "provider": self.provider,
             "provider_identity": root.provider_identity,
             "native_surface_identity": root.surface_identity,
             "kind": root.kind,
@@ -947,25 +961,85 @@ class LinuxVisualAdapter:
     def _window_surface_id(surface_identity: str) -> int | None:
         return X11VisualNative.window_surface_id(surface_identity)
 
-    @staticmethod
-    def _display_id(surface_identity: str) -> str | None:
-        prefix = "x11:display:"
+    def _display_id(self, surface_identity: str) -> str | None:
+        prefix = self.display_prefix
         if not surface_identity.startswith(prefix):
             return None
         value = surface_identity[len(prefix) :]
         return value or None
 
-    @staticmethod
-    def _require_context(context) -> None:
+    def _require_context(self, context) -> None:
         if (
             context.platform.value != "linux"
-            or context.provider != LINUX_PROVIDER
+            or context.provider != self.provider
         ):
             raise LinuxVisualUnsupported("platform_or_provider")
 
     def _require_method(self, method: AdapterMethod) -> None:
         if method not in self.capabilities().methods:
             raise LinuxVisualUnsupported(method.value)
+
+
+class HyprlandVisualAdapter(LinuxVisualAdapter):
+    """Expose one configured display, including for unqualified screenshots."""
+
+    provider = "linux-hyprland"
+    display_prefix = "hyprland:display:"
+    pointer_backend = "wlrctl"
+    keyboard_backend = "wtype"
+
+    def __init__(self, *, native: HyprlandVisualNative, scheduler: PhysicalSessionResolver | None):
+        self._native = native
+        self._scheduler = scheduler
+        self._input = input_controller.HyprlandInputExecutor(native)
+
+    def _input_ready(self, native) -> bool:
+        return native.preflight_ready and all(
+            shutil.which(tool, path=self._native.env.get("PATH", os.defpath))
+            for tool in (self.pointer_backend, self.keyboard_backend)
+        )
+
+    def _window_surface_id(self, surface_identity: str) -> int | None:
+        return self._native.window_surface_id(surface_identity)
+
+    def capture(self, request: AdapterCaptureRequest) -> AdapterCaptureResult:
+        try:
+            return super().capture(request)
+        except (LinuxNativeError, LinuxVisualUnsupported) as exc:
+            raise VisualCaptureError("Hyprland capture unavailable for this workspace.") from exc
+
+    def preflight_visual(
+        self, request: AdapterVisualPreflightRequest,
+    ) -> AdapterVisualPreflightResult:
+        self._require_context(request.context)
+        target = request.target
+        if target.root.descriptor.kind != RootKind.DISPLAY:
+            raise LinuxVisualUnsupported("hyprland_display_required")
+        try:
+            result = super().preflight_visual(request)
+        except (LinuxNativeError, LinuxVisualUnsupported):
+            # A display disappearing after admission is a stale action target.
+            if isinstance(target, AdapterFocusPreflightTarget):
+                return AdapterVisualPreflightResult(facts=AdapterFocusPreflightFacts(
+                    kind="focus", root_exists=False, observed_at=_timestamp(),
+                ))
+            return AdapterVisualPreflightResult(facts=AdapterPointerPreflightFacts(
+                kind="pointer", root_exists=False, root_visible=False, root_minimized=False,
+                points=[AdapterPointPreflightFacts(
+                    desktop_point=point, inside_root=False, occluded=False,
+                ) for point in target.desktop_points],
+                observed_at=_timestamp(),
+            ))
+        facts = result.facts
+        generation = target.root.provider_generation
+        if isinstance(facts, AdapterFocusPreflightFacts):
+            if (facts.root_exists and facts.focus_root_id == target.root.descriptor.root_id
+                    and not isinstance(target.focused_window, UnsetType)):
+                self._input.bind_preflight(request.context, generation, target.focused_window)
+        elif facts.root_exists and all(p.inside_root for p in facts.points):
+            points = tuple((p.desktop_point.x, p.desktop_point.y) for p in facts.points)
+            self._input.bind_preflight(request.context, generation, points=points)
+        return result
 
 
 def _preconditions_pass(preconditions) -> bool:
@@ -1045,6 +1119,7 @@ def _screen_geometry(value: NativeScreenGeometry) -> ScreenGeometryData:
 
 
 __all__ = [
+    "HyprlandVisualAdapter",
     "LINUX_INPUT_BACKEND",
     "LINUX_PROVIDER",
     "LinuxInputExecutor",

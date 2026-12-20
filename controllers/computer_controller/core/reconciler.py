@@ -174,6 +174,7 @@ class VisualPlanningSnapshot:
     valid_keys: frozenset[str] = frozenset()
     key_aliases: Mapping[str, str] = field(default_factory=dict)
     geometry_tolerance_px: int = 2
+    supports_action: Callable[[Action], bool] | None = None
 
     def __post_init__(self) -> None:
         if not self.provider:
@@ -388,6 +389,9 @@ class StrictReconciler:
                     action,
                     visual,
                 )
+                # Validate the entire batch before dispatching its first action.
+                if visual.supports_action is not None and not visual.supports_action(normalized):
+                    self._reject_unsupported(action.action, visual.provider)
                 physical = True
             preconditions = self._epoch_preconditions(claims) + preconditions
             final = index == len(request.actions) - 1

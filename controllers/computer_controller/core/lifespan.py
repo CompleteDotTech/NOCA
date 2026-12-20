@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import platform
 import secrets
 import tempfile
@@ -20,6 +21,7 @@ from computer_controller.core.artifacts import BaseArtifactStore
 from computer_controller.core.identities import identity_authority
 from computer_controller.core.idempotency import BoundedIdempotencyStore
 from computer_controller.core.physical_input import (
+    hyprland_requested,
     physical_input_authority,
     resolve_desktop_resource_key,
 )
@@ -184,6 +186,7 @@ async def lifespan(app: FastAPI):
     app.state.scheduler = scheduler
     visual_adapter = None
     visual_provider = None
+    supports_action = None
     visual_platform = None
     visual_valid_keys = frozenset()
     visual_key_aliases = {}
@@ -212,26 +215,36 @@ async def lifespan(app: FastAPI):
         semantic_provider = MACOS_AX_PROVIDER
         semantic_handler_factory = mac_ax_semantic_handler_factory
     elif current_platform == "Linux":
-        from computer_controller.platforms.linux.semantic import (
-            LINUX_ATSPI_PROVIDER,
-            linux_atspi_semantic_handler_factory,
-        )
         from computer_controller.platforms.linux.visual import (
-            LINUX_PROVIDER,
+            HyprlandVisualAdapter,
             LinuxVisualAdapter,
         )
-        from computer_controller.platforms.linux.x11 import X11VisualNative
 
-        visual_adapter = LinuxVisualAdapter(
-            native=X11VisualNative(),
-            scheduler=scheduler,
-        )
-        visual_provider = LINUX_PROVIDER
+        if hyprland_requested(os.environ):
+            from computer_controller.platforms.linux.hyprland import HyprlandVisualNative
+            from computer_controller.services.input_controller import HyprlandInputExecutor
+
+            supports_action = HyprlandInputExecutor.is_supported
+            # AT-SPI enumerates the entire desktop outside the chosen output.
+            visual_adapter = HyprlandVisualAdapter(
+                native=HyprlandVisualNative(), scheduler=scheduler,
+            )
+        else:
+            from computer_controller.platforms.linux.semantic import (
+                LINUX_ATSPI_PROVIDER,
+                linux_atspi_semantic_handler_factory,
+            )
+            from computer_controller.platforms.linux.x11 import X11VisualNative
+
+            visual_adapter = LinuxVisualAdapter(
+                native=X11VisualNative(), scheduler=scheduler,
+            )
+            semantic_provider = LINUX_ATSPI_PROVIDER
+            semantic_handler_factory = linux_atspi_semantic_handler_factory
+        visual_provider = visual_adapter.provider
         visual_platform = AdapterPlatform.LINUX
         visual_valid_keys = _LINUX_VISUAL_KEYS
         visual_key_aliases = _COMMON_VISUAL_KEY_ALIASES
-        semantic_provider = LINUX_ATSPI_PROVIDER
-        semantic_handler_factory = linux_atspi_semantic_handler_factory
     elif current_platform == "Windows":
         from computer_controller.platforms.windows.semantic import (
             WINDOWS_UIA_PROVIDER,
@@ -399,6 +412,7 @@ async def lifespan(app: FastAPI):
             valid_keys=visual_valid_keys,
             key_aliases=visual_key_aliases,
             geometry_tolerance_px=config.visual_geometry_tolerance_px,
+            supports_action=supports_action,
         )
 
     def semantic_planning():
@@ -494,7 +508,7 @@ async def lifespan(app: FastAPI):
         physical_authority=physical_input_authority,
         desktop_resource_key=resolve_desktop_resource_key,
         input_backend_status=get_input_backend_status,
-        semantic_required=current_platform in {"Darwin", "Linux", "Windows"},
+        semantic_required=semantic_handler_factory is not None,
         semantic_probe=lambda: (
             diagnostics_service.accessibility_capabilities().ready_worker_count
             > 0
