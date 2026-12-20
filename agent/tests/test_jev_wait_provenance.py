@@ -9,12 +9,19 @@ import httpx2
 
 from noca_agent.clients import ServiceClients
 from noca_agent.config import load_settings
-from noca_agent.executor import Observation
+from noca_agent.executor import Observation, observation_arguments
 from noca_agent.jev_waiting import _download_source
 from noca_agent.orchestrator import eligible_evidence
 
 
 class WaitProvenanceTests(unittest.IsolatedAsyncioTestCase):
+    def test_optional_capture_selectors_retain_only_presence(self):
+        args = {"action": "screenshot", "root_id": None, "display_id": None}
+        self.assertEqual(observation_arguments("computer", args), {"action": "screenshot"})
+        for key in ("root_id", "display_id"):
+            self.assertEqual(observation_arguments("computer", {**args, key: "private"}),
+                             {"action": "screenshot", key: "[redacted]"})
+
     async def test_legacy_click_status_reconstructs_only_a_session_bound_id(self):
         settings = load_settings(environ={"NOCA_AGENT_JEV__WAITING": "true",
                                           "NOCA_AGENT_SERVICES__BROWSER_URL": "http://browser.test"})

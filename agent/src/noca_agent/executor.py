@@ -116,6 +116,12 @@ def observation_arguments(tool: str, args: dict) -> dict:
     selector = {"computer": "action", "accessibility": "command", "browser": "command", "terminal": "command",
                 "local_file": "command", "load_capability": "id"}.get(tool)
     redacted = {key: value if key == selector else "[redacted]" for key, value in args.items()}
+    if tool == "computer":
+        # The SDK supplies both optional keys even when a selector is omitted.
+        # Preserve presence alone so a scoped wait never needs the raw arguments.
+        for key in ("root_id", "display_id"):
+            if args.get(key) is None:
+                redacted.pop(key, None)
     if tool == "computer_action" and "actions" in args:
         try:
             actions = _ACTION_ARGUMENTS.validate_python(args["actions"])
