@@ -3,13 +3,21 @@
 
 import asyncio
 import base64
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from PIL import Image
 from pydantic_ai import ModelRetry
+from pydantic_ai.messages import ToolCallPart
 
 from noca_agent.clients import ServiceError
+from noca_agent.config import load_settings
+from noca_agent.executor import _Interrupted, _RunHooks
+from noca_agent.jev import JevContext
 from noca_agent.jev_waiting import tools
 
 
@@ -76,6 +84,17 @@ async def test_wait_uncertainty_and_capture_failure():
 
 
 @run_async
+async def test_wait_respects_inclusive_confidence_boundaries():
+    ctx = context()
+    ctx.threshold = 0.93
+    ctx.clients.interaction.computer.return_value = capture(b"one")
+    wait, _ = tools(ctx)
+    for probability, status in [(0.07, "not_observed"), (0.070001, "unknown"), (0.93, "condition_observed")]:
+        ctx.ask.return_value = {"present": {"noul": probability}}
+        assert (await wait("obs-screen", "Ready", attempts=1))["status"] == status
+
+
+@run_async
 async def test_wait_is_bounded_and_cancellable():
     ctx = context()
     ctx.clients.interaction.computer.return_value = capture(b"one")
@@ -122,6 +141,75 @@ async def test_wait_uses_controller_scope_instead_of_redacted_arguments():
         source.tool, source.arguments, source.result = "jev_wait_until", {}, result
         assert (await wait("obs-screen", "Ready"))["status"] == "condition_observed"
         ctx.clients.interaction.computer.assert_awaited_with("screenshot", **selector)
+
+
+@run_async
+async def test_wait_reuses_retained_parser_and_wait_observations():
+    settings = load_settings(environ={"NOCA_AGENT_PARSER__ENABLED": "true", "NOCA_AGENT_JEV__WAITING": "true"})
+    with Image.new("RGB", (280, 280), "green") as image, BytesIO() as stream:
+        image.save(stream, "PNG")
+        raw = stream.getvalue()
+    screen = capture(b"", root="root_desktop", display="HDMI-1")
+    screen["data"]["state"]["screenshot"] = base64.b64encode(raw).decode()
+    for parser_error in (False, True):
+        clients = context().clients
+        clients.settings = settings
+        clients.parse_screenshot = AsyncMock(return_value=capture(b"ignored", root="wrong"))
+        clients.interaction.computer.return_value = screen
+        with TemporaryDirectory() as directory:
+            hooks = _RunHooks(None, Path(directory), clients, None, lambda *_: False)
+            ctx = JevContext(hooks, "computer_use", None)
+            ctx.ask = AsyncMock(return_value={"present": {"noul": 0.99}})
+            wait, = ctx.tools()
+            args = {"action": "screenshot", "display_id": "HDMI-1", "root_id": None}
+            call = ToolCallPart("computer", args, "source")
+            retain = hooks.after_tool_execute(None, call=call, tool_def=None, args=args, result=screen)
+            if parser_error:
+                clients.parse_screenshot.side_effect = ServiceError("parser_failed")
+                with pytest.raises(ModelRetry, match="parser_failed"):
+                    await retain
+            else:
+                await retain
+            source, = hooks.observations
+            result = await wait(source.id, "Ready")
+            assert result["status"] == "condition_observed"
+            args = {"observation_id": source.id, "condition": "Ready"}
+            await hooks.after_tool_execute(None, call=ToolCallPart("jev_wait_until", args, "wait"),
+                                           tool_def=None, args=args, result=result)
+            assert (await wait(hooks.observations[-1].id, "Ready"))["status"] == "condition_observed"
+            clients.parse_screenshot.assert_awaited_once()
+            assert clients.interaction.computer.await_count == 2
+            for poll in clients.interaction.computer.await_args_list:
+                assert poll.kwargs == {"display_id": "HDMI-1"}
+            assert ctx.ask.await_args.kwargs["images"] == {"screen": raw}
+
+
+@run_async
+async def test_step_cancellation_interrupts_in_flight_wait_reads():
+    for visual in (True, False):
+        ctx = context()
+        cancel = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def read(*args, **kwargs):
+            cancel.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        ctx.clients.settings = load_settings(environ={})
+        hooks = _RunHooks(None, Path("."), ctx.clients, cancel, lambda *_: False)
+        ctx.check_cancel = hooks.check_cancel
+        ctx.cancellable = JevContext(hooks, "computer_use" if visual else "browser_use", None).cancellable
+        ctx.clients.interaction.computer.side_effect = ctx.clients.browser.side_effect = read
+        wait, download = tools(ctx)
+        pending = wait("obs-screen", "Ready") if visual else download("obs-download", "d1")
+        with pytest.raises(_Interrupted):
+            await asyncio.wait_for(pending, timeout=1)
+        assert stopped.is_set()
+        ctx.ask.assert_not_awaited()
+        ctx.pause.assert_not_awaited()
 
 
 @run_async
@@ -260,10 +348,7 @@ async def test_download_stops_if_session_changes_during_wait_or_read():
 
 
 def test_profile_and_approval_registration():
-    from types import SimpleNamespace
-    from noca_agent.config import load_settings
     from noca_agent.executor import NON_EVIDENCE_TOOLS, needs_approval, read_only_call
-    from noca_agent.jev import JevContext
 
     expected = {'computer_use': 'jev_wait_until', 'browser_use': 'jev_wait_download'}
     for enabled in (False, True):

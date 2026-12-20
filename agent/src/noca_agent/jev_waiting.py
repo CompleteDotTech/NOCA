@@ -14,6 +14,7 @@ from pydantic import Field
 from pydantic_ai import ModelRetry
 
 from .clients import ServiceError
+from .jev_client import confidently_negative
 
 
 def _limits(attempts, interval_seconds):
@@ -106,6 +107,10 @@ def _capture_scope(state):
 def _source_capture(observation):
     result = observation.result
     if observation.tool == "computer":
+        # The executor retains the controller response alongside parser output
+        # or its error. Only the controller response establishes capture scope.
+        if isinstance(result, dict) and ("parser" in result or "parser_error" in result):
+            return result.get("observation")
         return result
     if observation.tool == "jev_wait_until" and isinstance(result, dict):
         return result.get("capture")
@@ -194,7 +199,7 @@ def tools(ctx) -> list:
             probability = answers["present"]["noul"]
             if probability >= ctx.threshold:
                 return {"status": "condition_observed", **source, "polls": polls, "capture": capture}
-            if 1 - probability < ctx.threshold:
+            if not confidently_negative(probability, ctx.threshold):
                 return {"status": "unknown", **source, "polls": polls, "capture": capture}
         return {"status": "not_observed", **source, "polls": polls, "capture": capture}
 

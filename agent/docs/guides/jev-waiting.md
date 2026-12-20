@@ -5,7 +5,9 @@
 
 Enable `waiting = true` under `[jev]` to offer short read-only waits. The tools are advisory and do not perform actions or certify task completion.
 
-`jev_wait_until` accepts a current-step computer screenshot observation ID and a specific visual condition such as "The loading spinner is gone". It captures the same root or display, asks Jev about changed images and skips repeated inference for identical image bytes. If the capture scope is missing or changes, the wait ends with `unavailable`. Capture a new computer screenshot after an action if its successor lacks the scope metadata. Inspect the final screenshot returned as the tool observation before deciding what to do next. The result `unknown` means the condition could not be assessed confidently. `not_observed` means it was not confidently visible in the sampled captures.
+`jev_wait_until` accepts a screenshot observation ID and a specific visual condition such as "The loading spinner is gone". Cite a screenshot from `computer` or a previous visual wait in the same step. The wait uses the controller’s capture scope even if the optional parser failed.
+
+The tool captures the same root or display, asks Jev about changed images and skips repeated inference for identical image bytes. If the capture scope is missing or changes, the wait ends with `unavailable`. Capture a new computer screenshot after an action if its successor lacks the scope metadata. Inspect the final screenshot returned as the tool observation before deciding what to do next. The result `unknown` means the condition could not be assessed confidently. `not_observed` means it was not confidently visible in the sampled captures.
 
 `jev_wait_download` accepts an observed download ID and its browser observation ID. The source must be a download click acknowledgement or a download list, status or progress record from the same browser session. It requires the normal browser approval and uses structured status without a Jev request. A status bound to the requested download includes its `download_id`. A `completed` status is a browser report and a reported path still needs appropriate verification.
 
