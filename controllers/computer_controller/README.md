@@ -102,7 +102,7 @@ idempotency, error handling, and the complete route table.
 - Linux uses X11 by default with a valid `DISPLAY` and `XAUTHORITY`. AT-SPI
   semantic observation additionally needs session D-Bus, the accessibility bus,
   and PyGObject/AT-SPI bindings visible to this Python environment.
-- On Hyprland, [select one output and workspace](docs/hyprland.md) to enable
+- On Hyprland, [select permitted outputs and workspaces](docs/hyprland.md) to enable
   visual capture and input in the current Wayland session.
 - macOS requires an unlocked Aqua session and Screen Recording/Accessibility
   grants for the interpreter or executable actually running the service.

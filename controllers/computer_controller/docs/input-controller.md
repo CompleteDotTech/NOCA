@@ -76,7 +76,7 @@ resource, even when two actions target different windows.
 | --- | --- |
 | Windows | `WindowsSendInputExecutor`, ordered Win32 `INPUT` records |
 | Linux/X11 | XTest pointer and keyboard operations on the current display |
-| Linux/Hyprland | `wlrctl` pointer operations and `wtype` keyboard events on the selected display and workspace |
+| Linux/Hyprland | [Virtual devices](../platforms/linux/wayland_devices.py) for pointer gestures and timed key holds, plus `wtype` for text, key presses and shortcuts |
 | macOS | `MacQuartzInputExecutor`, Quartz events posted to the HID event tap |
 
 The input module also contains generic sequence helpers and a PyAutoGUI backend.
@@ -115,6 +115,13 @@ Windows plans UTF-16 `KEYEVENTF_UNICODE` down/up records. No-delay operations ca
 use one ordered `INPUT` array; timing requirements split at explicit boundaries.
 Accepted-prefix accounting distinguishes a partial submission from a complete
 one. A Unicode text unit is not a persistent public key hold.
+
+Hyprland keeps the same virtual pointer for an entire drag or matching
+`mouse_down` and `mouse_up` actions in a batch. The input authority reserves
+release callbacks before presses. Interrupted gestures skip the follow-up
+capture while cleanup is pending. The release uses the original connection
+even if the display has disappeared. A broken connection is closed and the
+outcome remains uncertain.
 
 The X11 adapter resolves keyboard input through the active X11 keymap and rejects
 unsupported text before the first event. Pointer coordinates are transformed to

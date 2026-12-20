@@ -10,7 +10,7 @@ Deploy each controller on the computer that owns its resources and connect with 
 | Windows | Interactive user desktop, appropriate process integrity and UI Automation access, per-monitor-v2 DPI awareness, and host Chromium |
 | macOS | Logged-in unlocked Aqua session, Screen Recording and Accessibility permission for the actual service executable, and Chrome/Chromium |
 
-Linux defaults to X11. Hyprland requires an explicit monitor and workspace and the host tools `hyprctl`, `grim`, `wlrctl` and `wtype`. Windows secure desktops and higher-integrity applications can restrict access. macOS development Python and the packaged executable have distinct permission identities. Moving or rebuilding a development binary can require granting permissions again.
+Linux defaults to X11. Hyprland requires explicit output and workspace selections, the host tools `hyprctl`, `grim` and `wtype`, and permission to use the compositor's virtual pointer and keyboard protocols. Windows secure desktops and higher-integrity applications can restrict access. macOS development Python and the packaged executable have distinct permission identities. Moving or rebuilding a development binary can require granting permissions again.
 
 On Linux, `run_executables.sh` connects to the existing desktop session bus before
 starting controllers. It preserves a configured `DBUS_SESSION_BUS_ADDRESS` after
