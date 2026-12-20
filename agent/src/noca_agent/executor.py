@@ -58,8 +58,8 @@ from .audit import AuditHooks, ChatGPTPlanError, ModelRetryPolicy
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
-from .compaction import (CompactionError, ExecutorCompaction, archive_lineage, as_plain_conversation, read_archive,
-                         referenced_archives)
+from .compaction import (CHATGPT_HISTORY_IMAGE_BYTES, CompactionError, ExecutorCompaction, archive_lineage,
+                         as_plain_conversation, read_archive, referenced_archives)
 from .clients import ServiceClients, ServiceError, model_headers, tls_context
 from .config import ModelSettings, Settings
 from .mcp import MCPConnectionError, mcp_tools, server_summary
@@ -932,8 +932,10 @@ async def execute_step(
                 raise CompactionError("context_compaction_failed") from None
             finally:
                 usage.incr(summary_usage)
-        if threshold is not None:
-            compactor = ExecutorCompaction(threshold, hooks.artifacts, summarize, hooks.emit)
+        image_limit = CHATGPT_HISTORY_IMAGE_BYTES if isinstance(selected_model, _ChatGPTPlanModel) else None
+        if threshold is not None or image_limit is not None:
+            compactor = ExecutorCompaction(threshold, hooks.artifacts, summarize, hooks.emit,
+                                           history_image_limit=image_limit)
             hooks.compaction = ProcessHistory(compactor.process)
         async def recall_context(archive_id: str, message_index: int = 0, offset: int = 0) -> dict:
             """Read historical context omitted by compaction, never current target state.

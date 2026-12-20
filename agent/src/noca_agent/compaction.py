@@ -21,6 +21,9 @@ SUMMARY_PREFIX = 'Historical summary of the older prefix only'
 # photos are about 1.5 MB each, so ~17 of them exceed it while far below any token
 # threshold. Compact on attached media bytes too, leaving room for base64 and text.
 MAX_IMAGE_BYTES = 20_000_000
+# The host ChatGPT relay caps the encoded request at 25 MiB. Reserve over
+# 3 MiB for instructions, schemas, text and reasoning after base64 expansion.
+CHATGPT_HISTORY_IMAGE_BYTES = 16 << 20
 _ARCHIVE_NAME = re.compile(r'context-[0-9a-f]{32}\.json')
 _ARCHIVE_REFERENCE = re.compile(r'Original trace: (context-[0-9a-f]{32}\.json) \(')
 _ARCHIVE_MANIFEST = re.compile(r'Archive manifest, oldest first: \[([^\]]*)\]')
@@ -253,15 +256,39 @@ def without_old_images(messages, keep_from):
 
 
 class ExecutorCompaction:
-    def __init__(self, threshold, artifacts: Path, summarize, emit, max_image_bytes=MAX_IMAGE_BYTES):
+    def __init__(self, threshold, artifacts: Path, summarize, emit, max_image_bytes=MAX_IMAGE_BYTES,
+                 *, history_image_limit=None):
         self.threshold = threshold
         self.max_image_bytes = max_image_bytes
+        self.history_image_limit = history_image_limit
         self.artifacts = artifacts
         self.summarize = summarize
         self.emit = emit
         self.summary_disabled = False
         self.summary_failures = 0
         self.archive_failed = False
+
+    def bound_history_images(self, messages):
+        """Trim oldest screenshots before either a summary or an executor request.
+
+        Keep the entire latest exchange, even if it alone exceeds the allowance.
+        The relay enforces the exact wire limit without silently dropping evidence.
+        """
+        media = image_bytes(messages)
+        if media <= self.history_image_limit:
+            return messages
+        last_response = next((i for i in range(len(messages) - 1, -1, -1)
+                              if isinstance(messages[i], ModelResponse)), 0)
+        remaining, keep_from = media, 0
+        while remaining > self.history_image_limit and keep_from < last_response:
+            remaining -= image_bytes([messages[keep_from]])
+            keep_from += 1
+        pruned = without_old_images(messages, keep_from)
+        after = image_bytes(pruned)
+        if after >= media:
+            return messages
+        self.emit('context_images_pruned', image_bytes_before=media, image_bytes_after=after)
+        return pruned
 
     def prune_images(self, messages, before, media):
         """Fallback when no summary can be made: drop older screenshots so attached media stays
@@ -284,7 +311,9 @@ class ExecutorCompaction:
             self.emit('context_compaction_skipped', reason=reason)
             return messages
 
-        if self.archive_failed:
+        if self.history_image_limit is not None:
+            messages = self.bound_history_images(messages)
+        if self.threshold is None or self.archive_failed:
             return messages
         before = estimated_tokens(messages)
         media = image_bytes(messages)

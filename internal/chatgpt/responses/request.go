@@ -22,9 +22,13 @@ func badRequest(code, param string) *Error {
 	return &Error{Status: http.StatusBadRequest, Code: code, Param: param}
 }
 
+func requestTooLarge() *Error {
+	return &Error{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large"}
+}
+
 func translate(body []byte, model string) ([]byte, toolSet, error) {
 	if len(body) > MaxRequestBytes {
-		return nil, nil, &Error{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large"}
+		return nil, nil, requestTooLarge()
 	}
 	var request object
 	dec := json.NewDecoder(bytes.NewReader(body))
@@ -48,10 +52,18 @@ func translate(body []byte, model string) ([]byte, toolSet, error) {
 	if !tools.validChoice(request["tool_choice"]) {
 		return nil, nil, badRequest("invalid_tool", "tool_choice")
 	}
+	return encodeRequest(request, tools)
+}
+
+func encodeRequest(request object, tools toolSet) ([]byte, toolSet, error) {
 	request["store"], request["stream"] = false, true
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return nil, nil, badRequest("invalid_request", "")
+	}
+	// Namespace wrapping and JSON escaping can expand an otherwise valid body.
+	if len(payload) > MaxRequestBytes {
+		return nil, nil, requestTooLarge()
 	}
 	return payload, tools, nil
 }
@@ -168,9 +180,14 @@ func (t toolSet) normalizeItem(item object) error {
 func (t toolSet) replay(item object) error {
 	name, _ := item["name"].(string)
 	expected := t[name]
-	// A prior turn can name a tool removed from the current selection.
+	// A disconnected MCP server drops its additional_tools definitions. The
+	// SDK still replays each historical call with its original self-namespace.
+	// Never add a historical tool to the set allowed for new model calls.
 	if expected == "" {
 		expected = namespace
+		if item["namespace"] == name {
+			expected = name
+		}
 	}
 	if !functionName.MatchString(name) || (item["namespace"] != nil && item["namespace"] != expected) {
 		return badRequest("invalid_tool", "input")
