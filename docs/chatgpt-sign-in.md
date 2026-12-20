@@ -2,6 +2,8 @@
 
 **Implementation proposal · Linux · rootless Podman · 20 December 2026**
 
+> This document records the original proposal and pre-implementation probes. For the current commands, tested behavior and remaining live checks, use the [Podman operator guide](chatgpt-podman.md).
+
 Let an operator authorize an eligible ChatGPT plan once on a self-hosted machine, select a model and run a desktop task through NOCA. A host command, `noca-chatgpt`, would own sign-in, renewal and the conversion between NOCA's existing Responses requests and OpenAI's plan API. The operator would still supply a target with NOCA controllers.
 
 Start with the signed v0.0.1 image. First test an eligible model with NOCA's actual tool schemas, required tool choice, screenshots and multi-turn history. This can run before a target exists. Add durable recovery from plan limits and lost authorization in a fork-built agent image after the protocol works. [OpenAI's open-source integration](https://developers.openai.com/siwc/token-sharing-open-source) supports this flow without a Platform API key.

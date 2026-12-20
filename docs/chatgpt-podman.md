@@ -1,0 +1,131 @@
+# Use a ChatGPT plan with the standalone NOCA agent
+
+`noca-chatgpt` runs on the Linux host. It handles browser sign-in, renews one account's grant and translates the agent's model requests for [OpenAI's open-source plan integration](https://developers.openai.com/siwc/token-sharing-open-source). An eligible account supplies the model. You can skip a Platform API key and a separate inference server.
+
+| What you want to do | What you need |
+| --- | --- |
+| Inspect tasks or validate config | Rootless Podman and a local NOCA image |
+| List eligible models or check tool and image support | Host network access to OpenAI and browser consent |
+| Run a desktop task | Both of the above, plus a reachable [target running NOCA controllers](controllers.md), its credentials and trusted certificates |
+| Pause and resume after a plan interruption | The fork-built agent described below |
+
+**Verification status** — The signed amd64 v0.0.1 image has run a synthetic task across three rootless Podman containers. Browser consent, live model compatibility and a complete task against a real target still need operator verification. Sign-in does not change kernel settings or enable terminal sandbox features such as Landlock.
+
+## Install the helper
+
+From this checkout on the host, use Go 1.26.12 or the compatible toolchain selected by `go.mod`. The guide assumes `~/.local/bin` is on your path.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+go build -trimpath -o "$HOME/.local/bin/noca-chatgpt" ./cmd/noca-chatgpt
+noca-chatgpt --help
+```
+
+Use rootless Podman with `pasta` TCP forwarding, user namespace mapping and a writable `/dev/shm` on tmpfs. The tested version is Podman 5.4.2. The helper uses `--pull=never`. Verify the [signed release](signed-agent.md) before installing it in your user's Podman store. The helper pins the digest and does not run Cosign itself. Skip this step if you already verified and installed the same image.
+
+```sh
+image=ghcr.io/nvidia/noca@sha256:3f37f76646f58482aa8fe30f314cf8a1c969560223164b2560bea908d1f80bdb
+COSIGN_REPOSITORY=ghcr.io/nvidia/noca/signatures cosign verify --key security/cosign.pub \
+  --new-bundle-format=false --insecure-ignore-tlog "$image" && podman pull "$image"
+```
+
+The example uses the amd64 manifest and the project's [Cosign settings](signed-agent.md#cosign-setup). This signing format verifies the signature without a transparency log check. For other architectures, see the release index in [the launcher](../internal/chatgpt/launch.go). Inspect the agent without signing in using `noca-chatgpt agent -- list`.
+
+## Connect your account
+
+On a host with a browser, run `noca-chatgpt login --profile lab`. For a remote host, run this from the workstation where you browse, replacing `operator@agent-host`.
+
+```sh
+ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:18425:127.0.0.1:18425 operator@agent-host \
+  '~/.local/bin/noca-chatgpt login --profile lab --callback-port 18425'
+```
+
+Open the printed, single-use loopback link within five minutes. Keep the tunnel open through authorization and check the terminal for the result. Avoid sharing the link or the redirected browser URL. Use a different profile label for each account or workspace. Reuse the same label to renew consent.
+
+Back on the host, check the local record and fetch the current [model catalog](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+
+```sh
+noca-chatgpt status --profile lab
+noca-chatgpt models --profile lab
+```
+
+Copy a slug from the first column into your configuration. To test the model before connecting a desktop, set `MODEL_SLUG` to that slug and run the optional check. **This consumes plan usage** for up to two requests. It tests required function calls, tool history and a synthetic blue image without accessing a desktop.
+
+```sh
+noca-chatgpt check --live --profile lab --model "$MODEL_SLUG"
+```
+
+## Configure one model and your target
+
+Save the following as `~/.config/noca-agent/chatgpt.toml`. If `XDG_CONFIG_HOME` is set, use its `noca-agent` directory instead. This file is separate from `agent.toml`. Replace the slug and controller hostname.
+
+```toml
+[models.default]
+api = "responses"
+model = "<slug from models>"
+
+[services]
+base_host = "desktop.example"
+
+[limits]
+max_model_requests = 12
+request_timeout_seconds = 120
+model_retries = 0
+```
+
+- With a private CA, put `service-ca.pem` beside the TOML file and add `ca_file = "/config/service-ca.pem"` under `[services]`. The helper mounts a read-only copy. The target must be reachable from the container. Its default HTTPS ports are 8000, 8001 and 8002.
+- For an authenticated target, supply `NOCA_AGENT_SERVICES__AUTH_TOKEN` in the host environment of each command that needs it. The helper passes a private temporary file to Podman. Keep controller secrets out of the TOML and command line.
+- All roles use the same model. The helper provides its relay URL and key file. Omit role overrides, provider credentials, sampling parameters and output token limits. See [agent settings](../agent/docs/configuration.md) for the remaining controls.
+- Without explicit limits the launcher sets a 64-request budget and the agent defaults to a 60-second request timeout. The relay also bounds requests per launch. It counts retries and uses a shorter upstream deadline. A request count does not cap the number of tokens used.
+
+## Run and inspect a task
+
+The first command validates the effective configuration offline. `run` and `resume` verify model availability and can spend plan usage. Agent JSON goes to stdout. The helper writes the selected profile and diagnostics to stderr.
+
+```sh
+noca-chatgpt agent --profile lab -- config --check
+noca-chatgpt agent --profile lab -- run --task-id desktop-1 --mode sequential \
+  --query "Read the title of the active window."
+noca-chatgpt agent --profile lab -- status --task-id desktop-1
+```
+
+Inspect `data.status` even after a successful CLI exit. For `awaiting_input`, review the pending item in `data.requests`. Use its `id` as `REQUEST_ID`. For a clarification, supply a suitable answer and resume.
+
+```sh
+noca-chatgpt agent --profile lab -- respond --task-id desktop-1 \
+  --request-id "$REQUEST_ID" --answer "Use the foreground browser window."
+noca-chatgpt agent --profile lab -- resume --task-id desktop-1
+```
+
+For approvals, inspect the proposed actions and use the agent's `--decision` option. Keep the same model, profile, image, controller configuration and volume across resumes. The default state volume is `noca-agent-state`. To isolate a pilot, pass `--volume noca-pilot` before `--` on every agent command.
+
+## Handle an interruption
+
+The signed release runs with model retries disabled. A plan limit or authorization failure can leave a task in `failed`. Inspect events and prior effects before starting a new task. The relay never switches to another profile or an API key.
+
+For resumable plan errors, build the agent from this fork before starting a task. This is a local development image. Pin its image ID and pass `--fork-image` on each invocation.
+
+```sh
+podman build -t localhost/noca-chatgpt:local -f agent/Dockerfile agent
+image_id=$(podman image inspect --format '{{.Id}}' localhost/noca-chatgpt:local)
+noca-chatgpt agent --profile lab --fork-image "$image_id" --volume noca-pilot -- config --check
+```
+
+With this option, the agent pauses on plan errors and incomplete streams. It saves a bounded reason in `data.checkpoint.chatgpt_error`. Only transient errors are eligible for the configured retries. Check [ChatGPT usage and app limits](https://chatgpt.com/settings/usage) or sign in again under the original profile, then resume. The agent preserves approvals and recorded effects. If it cannot verify the target or an action's outcome, review the recovery request before continuing.
+
+## Data and sign-out
+
+The helper adds no analytics or background service. OpenAI receives sign-in and model requests. Inference can include instructions, tool descriptions, task history, tool results and screenshots. The relay sends `store=false` and buffers streamed output in memory. NOCA still keeps [history and audit artifacts](../agent/docs/guides/budgets-and-audit.md#audit-traces) on the state volume. Protect that volume and your command history.
+
+The [session store](../internal/chatgpt/session) keeps the host ID and owner-only profile files under `noca-agent/chatgpt` in the host config directory. Only an invocation-specific relay key enters the container as a model credential. The loopback relay accepts one profile and model, closes on exit and removes its temporary files.
+
+Run `noca-chatgpt logout --profile lab` to request remote revocation and clear the saved tokens. If revocation cannot be confirmed, disconnect the app in ChatGPT settings. The host and registration IDs remain for later sign-in. Logout leaves tasks intact.
+
+## Verify without an account
+
+```sh
+go test -race ./cmd/noca-chatgpt ./internal/chatgpt/...
+NOCA_TEST_PODMAN=1 go test -count=1 -run '^TestPodmanSignedAgent$' ./internal/chatgpt/responses
+```
+
+The second command requires the local signed image. It creates and removes a test volume and runs `run`, `respond` and `resume` through the real relay with a simulated OpenAI transport. See the [design notes](chatgpt-sign-in.md) for the original probes and protocol details.

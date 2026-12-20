@@ -10,7 +10,8 @@ These guides describe the code in this repository. The host CLI, sandbox agent, 
 | [Controller overview](controllers.md) | Target APIs and links to detailed implementation guides |
 | [Development controllers](dev-controllers.md) | Build signed Actions artifacts and install/test them with the CLI |
 | [Credential storage](credential-storage.md) | Linux protected storage, references, recovery records, and token retirement |
-| [Sign in with ChatGPT proposal](chatgpt-sign-in.md) | Standalone Podman agent, ChatGPT plan access, compatibility tests and implementation scope |
+| [Sign in with ChatGPT](chatgpt-podman.md) | Run the standalone agent on rootless Podman, check plan access and resume tasks |
+| [ChatGPT design notes](chatgpt-sign-in.md) | Original implementation proposal and release compatibility probes |
 | [SSH transport](ssh-transport.md) | Target host keys, connection authentication, desktop access, and TLS |
 | [Signed agent images](signed-agent.md) | Image selection, signature verification, and trust |
 | [MCP support](mcp-support.md) | Registry, OAuth, host relay, authorization, discovery, and sync |
