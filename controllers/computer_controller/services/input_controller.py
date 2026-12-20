@@ -13,8 +13,10 @@ import time
 from enum import Enum
 from typing import Callable, NamedTuple, Protocol
 
+from computer_controller.contracts import actions
 from computer_controller.contracts.adapters import (
     ADAPTER_DISPATCH_EVENTS_MAX,
+    AdapterContext,
     AdapterKeyboardRequest,
     AdapterPointerRequest,
     KeyboardOperation,
@@ -2432,6 +2434,225 @@ class MacQuartzInputExecutor:
                 session.record_button_up(event.ledger_identity)
             elif event.ledger_kind == "key":
                 session.record_key_up(event.ledger_identity)
+
+
+class HyprlandInputExecutor:
+    """Submit one balanced virtual-device command per native dispatch.
+
+    Each helper creates and destroys its own Wayland device. No button or
+    key can be held across invocations. Only the scheduler owns the session.
+    """
+
+    _modifiers = {
+        "control": "ctrl", "ctrl": "ctrl", "shift": "shift", "alt": "alt",
+        "super": "logo", "meta": "logo", "command": "logo", "win": "logo",
+    }
+    _keys = {
+        **{c: c for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+        **{f"f{i}": f"F{i}" for i in range(1, 13)},
+        "backspace": "BackSpace", "delete": "Delete", "down": "Down",
+        "end": "End", "enter": "Return", "escape": "Escape", "home": "Home",
+        "insert": "Insert", "left": "Left", "pagedown": "Page_Down",
+        "pageup": "Page_Up", "right": "Right", "space": "space",
+        "tab": "Tab", "up": "Up", "capslock": "Caps_Lock", "numlock": "Num_Lock",
+    }
+
+    def __init__(self, native) -> None:
+        self._native = native
+        self._lock = threading.Lock()
+        self._preflight = None
+
+    @staticmethod
+    def _validate_text(text: str) -> None:
+        if not text or any(ord(c) < 32 and c not in "\n\t" for c in text):
+            raise ValueError("unsupported Hyprland text")
+        text.encode("utf-8", "strict")
+
+    @staticmethod
+    def _validate_scroll(dx: int, dy: int) -> None:
+        if abs(dx) + abs(dy) > 10_000:
+            raise ValueError("scroll exceeds Hyprland input limit")
+
+    @classmethod
+    def is_supported(cls, action: actions.Action) -> bool:
+        """Check the entire normalized action before a batch starts."""
+        try:
+            if isinstance(action, actions.ScrollDeltaAction):
+                cls._validate_scroll(action.delta_x, action.delta_y)
+            elif isinstance(action, actions.TypeTextAction):
+                if action.replace:
+                    return False
+                cls._validate_text(action.text)
+            elif isinstance(action, actions.KeyPressAction):
+                cls._key_command([action.key])
+            elif isinstance(action, actions.HotkeyAction):
+                cls._key_command(action.keys)
+            else:
+                return isinstance(action, (
+                    actions.ClickAction, actions.MovePointerAction, actions.ScrollAction,
+                ))
+        except ValueError:
+            return False
+        return True
+
+    def bind_preflight(
+        self, context: AdapterContext, generation: int, focus: str | None = None,
+        *, points: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        with self._lock:
+            self._preflight = (context, generation, focus, tuple(points))
+
+    def _consume(self, session: PhysicalInputSession, context: AdapterContext, *, point=None):
+        # Context includes the lease, physical token and transaction action.
+        with self._lock:
+            binding, self._preflight = self._preflight, None
+        if (binding is None or binding[0] != context
+                or context.physical_input_token_id != session.token.token_id):
+            raise RuntimeError("missing matching Hyprland preflight")
+        _, generation, focus, points = binding
+        if point is None:
+            if not focus or points:
+                raise RuntimeError("missing focused window")
+        elif points != (point,) or focus is not None:
+            raise RuntimeError("unexpected pointer target")
+        return generation, focus
+
+    def _submit(self, session, trace, deadline, kind, argv, *, stdin=None):
+        from computer_controller.platforms.linux.wayland_tools import run_tool
+
+        session.checkpoint()
+        with session.native_dispatch():
+            trace.begin(argv[0])
+            try:
+                run_tool(argv, deadline, stdin=stdin, env=self._native.env)
+            except Exception:
+                # A failed helper can already have submitted input. Never
+                # retry it or put tool output or key arguments in the trace.
+                trace.record(kind=kind, state=_SubmissionState.UNKNOWN)
+                trace.fail(_SubmissionState.UNKNOWN)
+                raise _InputSubmissionError(_SubmissionState.UNKNOWN) from None
+            trace.record(kind=kind, state=_SubmissionState.SUBMITTED)
+        session.checkpoint()
+
+    def dispatch_pointer(
+        self, session: PhysicalInputSession, request: AdapterPointerRequest,
+        trace: InputExecutionTrace,
+    ) -> None:
+        trace.backend_name = "wlrctl"
+        operation = request.operation
+        repeats, interval = 1, 0
+        if operation == PointerOperation.CLICK:
+            repeats = request.click_count
+            if not isinstance(request.interval_ms, UnsetType):
+                interval = request.interval_ms
+            action = ("click", request.button.value)
+        elif operation == PointerOperation.SCROLL:
+            dx = 0 if isinstance(request.scroll_delta_x, UnsetType) else request.scroll_delta_x
+            dy = 0 if isinstance(request.scroll_delta_y, UnsetType) else request.scroll_delta_y
+            self._validate_scroll(dx, dy)
+            # Wayland vertical axis is positive down. wlrctl takes Y first.
+            action = ("scroll", str(-dy), str(dx))
+        elif operation != PointerOperation.MOVE:
+            raise ValueError("unsupported Hyprland pointer operation")
+
+        deadline = request.context.absolute_deadline_monotonic_ns
+        point = request.end_desktop_px.x, request.end_desktop_px.y
+        generation, _ = self._consume(session, request.context, point=point)
+        session.checkpoint()
+        if operation == PointerOperation.MOVE and request.duration_ms:
+            _sleep_with_checkpoints(session, request.duration_ms / 1000)
+        self._native.check_target(deadline, point=point, expected_provider_generation=generation)
+        before = self._native.cursor_position(
+            deadline, expected_provider_generation=generation, for_motion=True,
+        )
+        if before != point or operation == PointerOperation.MOVE:
+            dx, dy = point[0] - before[0], point[1] - before[1]
+            # The virtual pointer protocol uses signed 24.8 fixed point.
+            if max(abs(dx), abs(dy)) >= 1 << 23:
+                raise ValueError("pointer displacement out of range")
+            self._submit(session, trace, deadline, "pointer_move",
+                         ("wlrctl", "pointer", "move", str(dx), str(dy)))
+        for index in range(repeats):
+            if index and interval:
+                _sleep_with_checkpoints(session, interval / 1000)
+            self._native.check_target(deadline, point=point, expected_provider_generation=generation)
+            trace.final_cursor_position = None
+            actual = self._native.cursor_position(deadline, expected_provider_generation=generation)
+            trace.system_pointer_moved = actual != before
+            if actual != point:
+                trace.native_error_category = "cursor_position_changed"
+                raise RuntimeError("cursor did not remain on target")
+            trace.final_cursor_position = actual
+            if operation != PointerOperation.MOVE:
+                self._submit(session, trace, deadline, "pointer_" + action[0],
+                             ("wlrctl", "pointer", *action))
+        trace.complete()
+
+    @classmethod
+    def _key_command(cls, keys):
+        try:
+            modifiers = [cls._modifiers[k.lower()] for k in keys[:-1]]
+            key = cls._keys[keys[-1].lower()]
+        except KeyError:
+            raise ValueError("unsupported Hyprland key combination") from None
+        if len(set(modifiers)) != len(modifiers):
+            raise ValueError("duplicate Hyprland modifier")
+        # Hyprland can drop the first named key while installing a new
+        # virtual keyboard's keymap. Let wtype settle before sending it.
+        args = ["wtype", "-s", "25"]
+        for modifier in modifiers:
+            args.extend(("-M", modifier))
+        args.extend(("-k", key))
+        for modifier in reversed(modifiers):
+            args.extend(("-m", modifier))
+        return tuple(args)
+
+    @staticmethod
+    def _text_batches(text: str, interval_ms: int):
+        # Keep cancellation and focus checks between small batches. Sending
+        # Enter or Tab can change focus even within a single request.
+        start = 0
+        for end, character in enumerate(text, 1):
+            if interval_ms or character in "\n\t" or end - start == 32:
+                yield text[start:end].encode("utf-8")
+                start = end
+        if start < len(text):
+            yield text[start:].encode("utf-8")
+
+    def dispatch_keyboard(
+        self, session: PhysicalInputSession, request: AdapterKeyboardRequest,
+        trace: InputExecutionTrace,
+    ) -> None:
+        trace.backend_name = "wtype"
+        deadline = request.context.absolute_deadline_monotonic_ns
+        generation, focus = self._consume(session, request.context)
+        interval = 0
+        if request.operation == KeyboardOperation.TYPE_TEXT:
+            text = request.text
+            self._validate_text(text)
+            interval = request.interval_ms
+            inputs = self._text_batches(text, interval)
+            command = ("wtype", "-")
+        elif request.operation == KeyboardOperation.KEY_PRESS:
+            interval = request.interval_ms
+            inputs = (None,) * request.presses
+            command = self._key_command([request.key])
+        elif request.operation == KeyboardOperation.HOTKEY:
+            inputs = (None,)
+            command = self._key_command(request.keys)
+        else:
+            raise ValueError("unsupported Hyprland keyboard operation")
+        for index, data in enumerate(inputs):
+            if index and interval:
+                _sleep_with_checkpoints(session, interval / 1000)
+            session.checkpoint()
+            self._native.check_target(deadline, focus=focus, expected_provider_generation=generation)
+            self._submit(session, trace, deadline, request.operation.value, command, stdin=data)
+        trace.complete()
+
+    @staticmethod
+    def release(session: PhysicalInputSession, absolute_deadline_monotonic_ns: int) -> CleanupResult:
+        return session.release(absolute_deadline_monotonic_ns)
 
 
 _BACKEND_FACTORIES: dict[str, Callable[[], _InputBackend]] = {
