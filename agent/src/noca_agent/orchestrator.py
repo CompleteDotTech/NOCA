@@ -24,8 +24,8 @@ from .clients import ServiceClients, ServiceError, operation_finished
 from .compaction import referenced_archives
 from .ledger import NOTE as LEDGER_NOTE, dependencies, ledger
 from .config import Settings
-from .executor import (NON_EVIDENCE_TOOLS, ExecutionResult, Observation, SubstepLimitExceeded, execute_step, needs_approval,
-                       pending_approvals, screenshot_bytes)
+from .executor import (NON_EVIDENCE_TOOLS, ExecutionResult, Observation, SubstepLimitExceeded, execute_step,
+                       model_image_limit, needs_approval, pending_approvals, screenshot_bytes)
 from .planner import Assessment, Clarification, Plan, PlanStep, assess_task, create_plan
 from .skill_library import catalog, verification_checks
 from .store import Store, StoreError
@@ -717,8 +717,7 @@ class Orchestrator:
         return None
 
     def _evidence_images(self, limit=8):
-        """Screenshots for the assessor to examine: each current-plan step's cited
-        evidence and its final view, latest last, bounded to keep requests small."""
+        """Select each current step's cited screenshots and final view for assessment."""
         def saved_images(observation):
             return [(path, media_type) for path in observation.artifacts
                     if (media_type := observation.artifact_media_type(path))
@@ -737,6 +736,19 @@ class Orchestrator:
                     seen.add(label)
                     path, media_type = images[-1]
                     picks.append((label, path, media_type))
+        if len(picks) > 1:
+            bounded = (model_image_limit(self.planner_model) is not None if self.planner_model is not None
+                       else self.settings.model_for("planner").chatgpt_plan)
+            if bounded:
+                # Dependencies and reused steps can put older views last in a
+                # plan. Sort by saved capture time before either limit applies.
+                def capture_time(image):
+                    try:
+                        return Path(image[1]).stat().st_mtime_ns
+                    except OSError:
+                        return 0  # The prompt skips missing artifacts.
+
+                picks.sort(key=capture_time)
         return picks[-limit:]
 
     def _recorded_definition(self, step_id):

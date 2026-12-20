@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -1135,6 +1136,28 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt[1], "Evidence screenshot a/o1:")
         self.assertEqual(prompt[2].data, b"png")
         self.assertEqual(_prompt("q", {"k": 1}), prompt[0])
+
+    async def test_chatgpt_assessor_prioritizes_newest_capture_before_count_and_byte_limits(self):
+        from types import SimpleNamespace
+        from noca_agent.planner import Plan, _prompt
+
+        runner = Orchestrator(self.settings, self.store, self.clients, approval_required=lambda *args: False)
+        # A valid forward dependency puts the latest step first in the plan.
+        runner.plan = Plan.model_validate({"steps": [step("verify", ["setup"]), step("setup")]})
+        runner.results = {}
+        for name, when in (("verify", 200), ("setup", 100)):
+            path = self.root / (name + ".png")
+            path.write_bytes(name.encode())
+            os.utime(path, (when, when))
+            runner.results[name] = SimpleNamespace(output=None, observations=[
+                Observation("view", "computer", name, {}, [str(path)])])
+
+        self.assertEqual(runner._evidence_images(limit=1)[0][0], "setup/view")
+        self.settings.models["default"].chatgpt_plan = True
+        self.assertEqual(runner._evidence_images(limit=1)[0][0], "verify/view")
+        prompt = _prompt("Check", {}, runner._evidence_images(), image_limit=6)
+        self.assertIn("setup/view omitted", prompt[1])
+        self.assertEqual(prompt[-1].data, b"verify")
 
     async def test_assessor_receives_jpeg_and_gif_with_their_original_media_types(self):
         from types import SimpleNamespace
