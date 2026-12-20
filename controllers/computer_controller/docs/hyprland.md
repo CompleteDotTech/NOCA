@@ -48,6 +48,11 @@ Use authenticated requests from the [computer API](../../docs/computer.md).
 Check `GET /health/ready` and `GET /screenshot/capabilities`. The latter should
 list `hyprland-grim`, `wlrctl`, `wtype` and a single capture kind, `display`.
 
+When using the NOCA agent, ask it to start with `computer(action="screenshot")`.
+That observation already targets the selected display root. If the agent needs
+an explicit root ID, `accessibility(command="roots")` lists the display. There
+are no individual window roots in this mode.
+
 - Start with `GET /screenshot/`. An explicit `display_id` must match the
   configured output. Use the returned `state.header.state_id` and
   `capture_px` coordinates for a visual action. The image has one pixel per
@@ -74,6 +79,12 @@ workspace or switches away from the selected workspace, restore the intended
 layout and take a fresh screenshot. The controller never switches workspaces
 to repair a failed request. If the compositor denies a helper, check the
 session's permissions before trying again.
+
+If capture works but typing fails, inspect `hyprctl -j activewindow` locally.
+Keyboard input requires a mapped, unpinned client with a valid `stableId`,
+positive `pid`, and both `visible` and `acceptsInput` set to true. The selected
+monitor must have focus. A ready controller can still refuse keyboard input
+when the compositor omits these fields or a different client gains focus.
 
 ## Verification
 
