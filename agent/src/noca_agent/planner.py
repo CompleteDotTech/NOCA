@@ -190,13 +190,12 @@ class _PlanningRequests(AuditHooks):
     def __init__(self, limit: int | None, on_request=None, audit=None, retry=None):
         super().__init__(audit, retry=retry)
         self.limit = limit
-        self.requests = 0
         self.on_request = on_request
         self.rejection = None
 
     def reserve_retry(self):
         # Count attempted requests too, including provider failures and retries.
-        if self.limit is not None and self.requests >= self.limit:
+        if not self.has_request_budget():
             raise UsageLimitExceeded("Planning allocation exhausted")
         if self.on_request is not None:
             self.on_request()

@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from datetime import datetime, UTC, timedelta
+from unittest.mock import AsyncMock, patch
 from pydantic_ai.usage import RequestUsage
 
 from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse, UserPromptPart, ToolCallPart, ToolReturnPart, TextPart, ModelMessagesTypeAdapter, ToolSearchReturnPart, ToolAvailabilityDeltaPart
@@ -839,6 +841,43 @@ class ExecutorCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.error), ("interrupted", "request_too_large"))
         self.assertEqual(len(attempts), 1)
         self.assertIn('Summarize the supplied older execution prefix', attempts[0])
+        self.assertFalse(list(self.root.rglob('context-*.json')))
+
+    async def test_cancel_during_summary_stops_before_prediction_and_discards_archive(self):
+        self.compacting()
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                cancel = asyncio.Event()
+                calls, events = [], []
+
+                async def model(messages, info):
+                    if 'Summarize the supplied older execution prefix' in (info.instructions or ''):
+                        calls.append('summary')
+                        cancel.set()  # A sibling hit a plan limit during this request.
+                        if fail:
+                            raise RuntimeError('summary unavailable')
+                        return ModelResponse(parts=[TextPart('Earlier state verified.')])
+                    calls.append('executor')
+                    return self.finish(messages)
+
+                result = await self.run_step(model, history=history(), cancel=cancel, audit=events.append)
+                self.assertEqual(calls, ['summary'])
+                self.assertEqual((result.status, result.error), ('interrupted', 'execution_interrupted'))
+                self.assertEqual(result.model_requests, 2)  # The parent reservation remains charged.
+                self.assertFalse(any(e['event'] == 'context_compacted' for e in events))
+                self.assertFalse(list(self.root.rglob('context-*.json')))
+
+    async def test_chatgpt_summary_shares_executor_budget_before_backoff(self):
+        self.compacting()
+
+        def model(messages, info):
+            raise ChatGPTPlanError('upstream_unavailable', retryable=True)
+
+        with patch('noca_agent.executor._RunHooks.pause', new=AsyncMock()) as pause:
+            result = await self.run_step(model, history=history(), request_budget=2)
+        pause.assert_not_awaited()
+        self.assertEqual((result.status, result.error), ('interrupted', 'upstream_unavailable'))
+        self.assertEqual(result.model_requests, 2)
         self.assertFalse(list(self.root.rglob('context-*.json')))
 
     async def test_summary_failure_is_explicit_and_preserves_original_history(self):

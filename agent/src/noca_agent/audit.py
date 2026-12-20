@@ -125,14 +125,23 @@ def redact(value, secrets=()):
 
 
 class AuditHooks(Hooks):
-    def __init__(self, audit=None, on_request=None, retry: ModelRetryPolicy | None = None, pause=None):
+    def __init__(self, audit=None, on_request=None, retry: ModelRetryPolicy | None = None, pause=None,
+                 *, budget: "AuditHooks | None" = None):
         super().__init__()
         self.audit = audit
         self.audit_request = on_request
         self.retry_policy = retry
         self._pause = pause
+        self._budget = budget
+        self.limit: int | None = None
+        self.requests = 0
         self.turn = 0
         self.request_id = None
+
+    def has_request_budget(self):
+        """Vision and summary calls share their executor's allocation."""
+        budget = self._budget if self._budget is not None else self
+        return budget.limit is None or budget.requests < budget.limit
 
     async def pause(self, seconds):
         """Wait before a retry; callers can supply cancellation-aware waiting."""
@@ -228,6 +237,10 @@ class _RetryModel(WrapperModel):
                 retry += 1
                 delay = self.hooks.retry_policy.delay(error, retry, time.monotonic() - started)
                 if delay is None:
+                    raise
+                # Skip a futile wait. Other executors can still use the shared
+                # task budget during backoff, so reserve only after the wait.
+                if isinstance(error, ChatGPTPlanError) and not self.hooks.has_request_budget():
                     raise
                 self.hooks.emit("model_error", error=type(error).__name__)
                 await self.hooks.pause(delay)
