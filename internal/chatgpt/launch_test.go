@@ -126,6 +126,17 @@ func TestBindingRotatesTokensButPinsRegistrationAndModel(t *testing.T) {
 	}
 }
 
+func TestBindingRequiresUsageAnnouncement(t *testing.T) {
+	a := &account{"original", "first"}
+	reader, writer := io.Pipe()
+	_ = reader.Close()
+	defer func() { _ = writer.Close() }()
+	l := Launcher{Profile: "lab", Profiles: a, Provider: a, Stderr: writer}
+	if _, complete, err := l.bind(t.Context(), "selected"); !errors.Is(err, io.ErrClosedPipe) || complete != nil {
+		t.Fatalf("bound a model after a failed usage announcement: %v", err)
+	}
+}
+
 func fakePodman(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	dir := t.TempDir()
@@ -191,7 +202,8 @@ func (cancel cancelOnOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestPodmanCancellation(t *testing.T) {
+func runtimeForCleanupTest(t *testing.T, failure string) string {
+	t.Helper()
 	// Simulate an interrupted client exiting before its container. Only the
 	// matching cidfile may be used for the final stop.
 	const script = `#!/bin/sh
@@ -199,12 +211,14 @@ set -eu
 test -z "${NOCA_AGENT_SERVICES__AUTH_TOKEN-}"
 case "$1" in
 run)
+    if test "$FAIL_AT" = before; then exit 125; fi
     trap 'exit 130' INT
     for arg do
         case "$arg" in
         --cidfile=*) printf 'owned' > "${arg#--cidfile=}" ;;
         esac
     done
+    if test "$FAIL_AT" = after; then exit 125; fi
     printf 'ready'
     while :; do sleep 0.05; done
     ;;
@@ -212,8 +226,8 @@ stop)
     test "$#" = 4
     test "$2" = --ignore
     test "$3" = --time=2
+    printf '%s' "$4" >> "$STOP_LOG"
     test "$(cat "${4#--cidfile=}")" = owned
-    printf '%s' "$4" > "$STOP_LOG"
     ;;
 esac
 `
@@ -221,10 +235,15 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	log := filepath.Join(dir, "stop")
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	t.Setenv("STOP_LOG", log)
+	t.Setenv("STOP_LOG", filepath.Join(dir, "stop"))
+	t.Setenv("FAIL_AT", failure)
 	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "fake-service-token")
+	return dir
+}
+
+func TestPodmanCancellation(t *testing.T) {
+	dir := runtimeForCleanupTest(t, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	l := Launcher{Volume: "state", Stdout: cancelOnOutput(cancel), Stderr: io.Discard}
@@ -234,8 +253,27 @@ esac
 	if !errors.As(err, &exit) || exit.ExitCode() != 130 || ctx.Err() != context.Canceled {
 		t.Fatalf("expected a graceful interrupt, got %v (%v)", err, ctx.Err())
 	}
-	if got, err := os.ReadFile(log); err != nil || string(got) != "--cidfile="+filepath.Join(dir, "container.id") {
+	if got, err := os.ReadFile(filepath.Join(dir, "stop")); err != nil || string(got) != "--cidfile="+command.cidFile {
 		t.Fatalf("wrong stop target %q: %v", got, err)
+	}
+}
+
+func TestRuntimeClientFailure(t *testing.T) {
+	l := Launcher{Volume: "state", Stdout: io.Discard, Stderr: io.Discard}
+	for _, failure := range []string{"before", "after"} {
+		dir := runtimeForCleanupTest(t, failure)
+		cmd := l.podmanCommand("image", []string{"run"}, &podmanSnapshot{mode: launchModel, dir: dir})
+		var exit *exec.ExitError
+		if err := l.run(t.Context(), cmd); !errors.As(err, &exit) || exit.ExitCode() != 125 {
+			t.Fatalf("lost runtime error: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(dir, "stop"))
+		if failure == "before" && !errors.Is(err, os.ErrNotExist) {
+			t.Error("attempted a stop without a container ID")
+		}
+		if failure == "after" && (err != nil || string(got) != "--cidfile="+cmd.cidFile) {
+			t.Errorf("expected one stop for owned container: %q, %v", got, err)
+		}
 	}
 }
 

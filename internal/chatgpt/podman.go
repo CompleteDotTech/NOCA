@@ -37,6 +37,7 @@ type podmanSnapshot struct {
 
 type podmanCommand struct {
 	run, stop []string
+	cidFile   string
 }
 
 func (l *Launcher) validatePodman() error {
@@ -57,17 +58,19 @@ func (l *Launcher) podmanCommand(image string, args []string, snapshot *podmanSn
 		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", "--cap-drop=all", "--security-opt=no-new-privileges",
 		"--mount", "type=volume,src=" + l.Volume + ",dst=/var/lib/noca",
 	}
-	var stop []string
+	var command podmanCommand
 	if snapshot == nil {
 		options = append(options, "--network=none")
 	} else {
 		options = l.configuredOptions(options, snapshot)
-		cid := "--cidfile=" + filepath.Join(snapshot.dir, "container.id")
+		command.cidFile = filepath.Join(snapshot.dir, "container.id")
+		cid := "--cidfile=" + command.cidFile
 		options = append(options, cid)
-		stop = []string{"stop", "--ignore", "--time=2", cid}
+		command.stop = []string{"stop", "--ignore", "--time=2", cid}
 	}
 	options = append(options, image)
-	return podmanCommand{run: append(options, args...), stop: stop}
+	command.run = append(options, args...)
+	return command
 }
 
 func (s *podmanSnapshot) mount(name, dest string) string {

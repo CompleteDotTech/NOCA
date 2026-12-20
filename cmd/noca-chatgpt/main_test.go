@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -129,5 +130,29 @@ func TestOutputFailures(t *testing.T) {
 	out := failAfter(1)
 	if err := printModels("lab", []responses.Model{{Slug: "test"}}, &out); !errors.Is(err, io.ErrClosedPipe) {
 		t.Errorf("missing model row error: %v", err)
+	}
+}
+
+func TestClosedOutputPipeReportsFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix SIGPIPE")
+	}
+	if os.Getenv("NOCA_TEST_CLOSED_OUTPUT") == "1" {
+		os.Args = []string{"noca-chatgpt", "--help"}
+		main()
+		return
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reader.Close()
+	defer func() { _ = writer.Close() }()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestClosedOutputPipeReportsFailure$")
+	cmd.Env = append(cmd.Environ(), "NOCA_TEST_CLOSED_OUTPUT=1")
+	cmd.Stdout, cmd.Stderr = writer, writer
+	var exit *exec.ExitError
+	if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("expected ordinary error handling instead of signal termination: %v", err)
 	}
 }

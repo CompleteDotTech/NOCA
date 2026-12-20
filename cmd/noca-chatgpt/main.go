@@ -38,11 +38,16 @@ Use "agent -- config --check" for offline validation of chatgpt.toml.
 `
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	// A closed output pipe must allow the launcher to stop its container and
+	// remove temporary files, even if writing the final diagnostic fails too.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
+	code := 0
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		code = report(err, os.Stderr)
+	}
 	cancel()
-	if err != nil {
-		os.Exit(report(err, os.Stderr))
+	if code != 0 {
+		os.Exit(code)
 	}
 }
 

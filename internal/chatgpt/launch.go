@@ -156,7 +156,9 @@ func (l *Launcher) bind(ctx context.Context, model string) (string, completeFunc
 	if !slices.ContainsFunc(models, func(m responses.Model) bool { return m.Slug == model }) {
 		return "", nil, errors.New("model unavailable on the selected ChatGPT profile. Run noca-chatgpt models for this profile")
 	}
-	_, _ = fmt.Fprintf(l.Stderr, "Using ChatGPT plan for profile %s. Manage usage at %s\n", l.Profile, UsageURL)
+	if _, err := fmt.Fprintf(l.Stderr, "Using ChatGPT plan for profile %s. Manage usage at %s\n", l.Profile, UsageURL); err != nil {
+		return "", nil, err
+	}
 	return state.ID, func(ctx context.Context, body []byte) ([]byte, error) {
 		current, err := access(ctx)
 		if err != nil {
@@ -201,16 +203,20 @@ func (l *Launcher) run(ctx context.Context, command podmanCommand) error {
 	configureInterrupt(cmd)
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
-	if len(command.stop) != 0 && ctx.Err() != nil {
-		// WaitDelay can kill the Podman client without stopping its container.
-		// --ignore also covers a CID file already removed by --rm.
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		stop := exec.CommandContext(cleanup, "podman", command.stop...)
-		stop.Env = cmd.Env
-		if stop.Run() != nil {
-			_, _ = fmt.Fprintln(l.Stderr, "Could not confirm that Podman stopped the interrupted container.")
-		}
+	if command.cidFile == "" || (err == nil && ctx.Err() == nil) {
+		return err
+	}
+	// The client can die before its container, even without cancellation.
+	// Only target the ID recorded in this invocation's private directory.
+	if _, statErr := os.Stat(command.cidFile); errors.Is(statErr, os.ErrNotExist) {
+		return err
+	}
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stop := exec.CommandContext(cleanup, "podman", command.stop...)
+	stop.Env = cmd.Env
+	if stop.Run() != nil {
+		_, _ = fmt.Fprintln(l.Stderr, "Could not confirm that Podman stopped the interrupted container.")
 	}
 	return err
 }
