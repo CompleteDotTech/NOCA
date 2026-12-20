@@ -22,6 +22,10 @@ class ToolError(RuntimeError):
     """The command failed or did not complete. Its effects may be unknown."""
 
 
+def session_environment(source: Mapping[str, str]) -> dict[str, str]:
+    return {name: source[name] for name in _SESSION_ENV if name in source}
+
+
 def _remaining(deadline_ns: int) -> float:
     remaining = (deadline_ns - time.monotonic_ns()) / 1_000_000_000
     if remaining <= 0:
@@ -39,7 +43,7 @@ def run_tool(
 ) -> bytes:
     """Read capped binary output, or pipe text to an input-only command."""
     source = os.environ if env is None else env
-    child = {name: source[name] for name in _SESSION_ENV if name in source}
+    child = session_environment(source)
     child["LC_ALL"] = "C.UTF-8"
     _remaining(deadline_ns)
     try:

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from computer_controller.platforms.linux.wayland_tools import ToolError, run_tool
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux Wayland subprocess pipes")
 class WaylandToolTests(unittest.TestCase):
     def invoke(self, script, **kwargs):
         return run_tool((sys.executable, "-c", script), time.monotonic_ns() + 2_000_000_000, **kwargs)

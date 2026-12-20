@@ -90,7 +90,7 @@ class NativeCapture:
     bounds: NativeRect
     scale: float
     display_id: str | None
-    cursor_position: tuple[int, int]
+    cursor_position: tuple[int, int] | None
     captured_at: str
     focused_window: NativeRoot | None = None
 
