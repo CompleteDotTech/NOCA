@@ -485,9 +485,8 @@ func (p *Proxy) handleParserPayload(w http.ResponseWriter, r *http.Request, payl
 }
 
 func readJSONPayload(w http.ResponseWriter, r *http.Request) ([]byte, map[string]any, bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body (max 25MB)")
+	body, ok := readJSONBody(w, r)
+	if !ok {
 		return nil, nil, false
 	}
 	var payload map[string]any
@@ -496,6 +495,15 @@ func readJSONPayload(w http.ResponseWriter, r *http.Request) ([]byte, map[string
 		return nil, nil, false
 	}
 	return body, payload, true
+}
+
+func readJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body (max 25MB)")
+		return nil, false
+	}
+	return body, true
 }
 
 func modelAliasFromRequest(r *http.Request, payload map[string]any) string {
