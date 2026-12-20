@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -70,6 +71,18 @@ type options struct {
 	live                              bool
 }
 
+// These flags change the destination of credentials or the agent build.
+// An unset shell variable must not silently select the default.
+func nonempty(dest *string) func(string) error {
+	return func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("value must not be empty")
+		}
+		*dest = value
+		return nil
+	}
+}
+
 func (o *options) parse(command string, args []string, stderr io.Writer) ([]string, error) {
 	flags := flag.NewFlagSet("noca-chatgpt "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -77,12 +90,12 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 	switch command {
 	case "login":
 		flags.IntVar(&o.port, "callback-port", 0, "loopback port for the browser (0 selects a free port)")
-		flags.StringVar(&o.sshHost, "ssh", "", "authorize the profile on a trusted SSH host using this workstation's browser")
+		flags.Func("ssh", "authorize the profile on a trusted SSH `host` using this workstation's browser", nonempty(&o.sshHost))
 	case "check":
 		flags.BoolVar(&o.live, "live", false, "use ChatGPT plan usage for two synthetic requests")
 		flags.StringVar(&o.model, "model", "", "slug listed by noca-chatgpt models")
 	case "agent":
-		flags.StringVar(&o.forkImage, "fork-image", "", "pinned fork image with resumable plan errors")
+		flags.Func("fork-image", "pinned fork image `digest` with resumable plan errors", nonempty(&o.forkImage))
 		flags.StringVar(&o.volume, "volume", "noca-agent-state", "Podman volume for persistent task data")
 		flags.IntVar(&o.terminalPort, "local-terminal-port", 0, "use an HTTPS terminal controller on this host's loopback port")
 	case "status", "models", "logout", "login-peer":

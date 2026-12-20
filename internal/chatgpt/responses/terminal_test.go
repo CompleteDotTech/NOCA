@@ -55,7 +55,8 @@ max_model_requests=4
 	}
 	upstream := &syntheticUpstream{action: terminalAction(marker)}
 	var out bytes.Buffer
-	l := chatgpt.Launcher{ConfigDir: dir, Volume: proofVolume(t), Profile: "test", ForkImage: os.Getenv("NOCA_TEST_FORK_IMAGE"),
+	image := testForkImage(t)
+	l := chatgpt.Launcher{ConfigDir: dir, Volume: proofVolume(t), Profile: "test", ForkImage: image,
 		LocalTerminalPort: port, Profiles: syntheticProfile{}, Provider: responses.NewTestClient(upstream.send), Stdout: &out, Stderr: os.Stderr}
 	if err := l.Agent(ctx, []string{"run", "--mode", "sequential", "--task-id", "terminal-proof", "--query", "Read proof.txt using the terminal read_file tool and report its contents."}); err != nil {
 		t.Fatal(err)

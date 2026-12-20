@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"io"
 	"os/exec"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 )
 
 func TestLocalStatusAndHelp(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	var out bytes.Buffer
 	if err := run(t.Context(), []string{"status", "--profile", "lab"}, &out, &out); err != nil {
@@ -29,6 +31,7 @@ func TestLocalStatusAndHelp(t *testing.T) {
 }
 
 func TestRejectUnintendedUsage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, args := range [][]string{
 		{"check", "--model", "example"}, {"check", "--live"}, {"login", "--callback-port", "-1"},
@@ -37,6 +40,20 @@ func TestRejectUnintendedUsage(t *testing.T) {
 		var out bytes.Buffer
 		if err := run(t.Context(), args, &out, &out); err == nil || report(err, &out) == 0 {
 			t.Errorf("accepted %q", args)
+		}
+	}
+}
+
+func TestExplicitDestinationsCannotBeEmpty(t *testing.T) {
+	for command, name := range map[string]string{"login": "--ssh", "agent": "--fork-image"} {
+		var opt options
+		if _, err := opt.parse(command, nil, io.Discard); err != nil {
+			t.Fatalf("%s must remain optional: %v", name, err)
+		}
+		for _, args := range [][]string{{name, ""}, {name + "="}, {name, " \t"}} {
+			if _, err := opt.parse(command, args, io.Discard); err == nil {
+				t.Errorf("accepted %s %q", command, args)
+			}
 		}
 	}
 }

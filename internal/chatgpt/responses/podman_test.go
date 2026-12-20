@@ -53,8 +53,17 @@ func TestPodmanSignedAgent(t *testing.T) {
 	}
 }
 
+func testForkImage(t *testing.T) string {
+	t.Helper()
+	image, present := os.LookupEnv("NOCA_TEST_FORK_IMAGE")
+	if present && strings.TrimSpace(image) == "" {
+		t.Fatal("NOCA_TEST_FORK_IMAGE was set but empty")
+	}
+	return image
+}
+
 func TestPodmanForkPlanRecovery(t *testing.T) {
-	image := os.Getenv("NOCA_TEST_FORK_IMAGE")
+	image := testForkImage(t)
 	if image == "" {
 		t.Skip("set NOCA_TEST_FORK_IMAGE to the local fork image ID on a rootless Podman host")
 	}
