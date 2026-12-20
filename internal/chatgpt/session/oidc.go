@@ -43,6 +43,9 @@ func (s *Store) revocationURL(ctx context.Context) (string, error) {
 
 func (s *Store) verifyIdentity(ctx context.Context, rawToken, clientID, nonce string) (string, error) {
 	provider, endpoints, err := s.discovery(ctx)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if err != nil || !s.issuerURL(endpoints.Keys) {
 		return "", ErrUnavailable
 	}
@@ -50,6 +53,15 @@ func (s *Store) verifyIdentity(ctx context.Context, rawToken, clientID, nonce st
 		ClientID: clientID, SupportedSigningAlgs: []string{oidc.RS256}, Now: s.now,
 	})
 	token, err := verifier.Verify(ctx, rawToken)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	// The verifier also reports key fetch failures here. Its opaque errors
+	// can include the provider response and do not establish an invalid grant.
+	var expired *oidc.TokenExpiredError
+	if err != nil && !errors.As(err, &expired) {
+		return "", errors.New("could not verify ChatGPT ID token")
+	}
 	if err != nil || strings.TrimSpace(token.Subject) == "" {
 		return "", errors.New("invalid ChatGPT ID token")
 	}
