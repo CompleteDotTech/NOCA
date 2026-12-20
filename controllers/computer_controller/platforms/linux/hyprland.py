@@ -14,6 +14,7 @@ import shutil
 import threading
 import time
 from dataclasses import dataclass
+from fractions import Fraction
 from io import BytesIO
 from types import MappingProxyType
 from typing import Mapping
@@ -37,6 +38,12 @@ from .native import (
     _session_type,
     _timestamp,
 )
+
+# This internal selector cannot match a configured physical connector.
+COMBINED_DISPLAY = "@desktop"
+DESKTOP_SURFACE = "hyprland:desktop"
+_MAX_PIXELS = 67_108_864
+_MAX_BYTES = 64 << 20
 
 
 class HyprlandUnavailable(LinuxNativeError):
@@ -105,6 +112,47 @@ class _Output:
     focused: bool
 
 
+def _union(outputs: tuple[_Output, ...]) -> NativeRect:
+    rects = [o.display.bounds for o in outputs]
+    left = min(r.x for r in rects)
+    top = min(r.y for r in rects)
+    right = max(r.x + r.width for r in rects)
+    bottom = max(r.y + r.height for r in rects)
+    return NativeRect(left, top, right - left, bottom - top)
+
+
+def _covered(outputs: tuple[_Output, ...], point: tuple[int, int]) -> bool:
+    return any(o.display.bounds.contains(*point) for o in outputs)
+
+
+def _path_covered(outputs: tuple[_Output, ...], start: tuple[int, int], end: tuple[int, int]) -> bool:
+    # A straight drag between pixel centers can cross a gap even when both
+    # endpoints belong to authorized displays. Coverage is constant between
+    # rectangle edges. Check each crossing and the open intervals exactly,
+    # independently of the number of native motion events.
+    rects = [o.display.bounds for o in outputs]
+    if any(r.contains(*start) and r.contains(*end) for r in rects):
+        return True
+    if not _covered(outputs, start) or not _covered(outputs, end):
+        return False
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    x, y = Fraction(2 * start[0] + 1, 2), Fraction(2 * start[1] + 1, 2)
+    crossings = {Fraction(1)}
+    for r in rects:
+        if dx:
+            crossings.update(((r.x - x) / dx, (r.x + r.width - x) / dx))
+        if dy:
+            crossings.update(((r.y - y) / dy, (r.y + r.height - y) / dy))
+    previous = Fraction(0)
+    for t in sorted(c for c in crossings if 0 < c <= 1):
+        for sample in ((previous + t) / 2, t):
+            point = math.floor(x + sample * dx), math.floor(y + sample * dy)
+            if not _covered(outputs, point):
+                return False
+        previous = t
+    return True
+
+
 def _bounds(m: dict) -> NativeRect:
     # Mode dimensions precede the output transform. The origin, cursor and
     # window positions are already in compositor layout coordinates.
@@ -118,7 +166,7 @@ def _bounds(m: dict) -> NativeRect:
     if transform % 2:
         w, h = h, w
     w, h = math.floor(w / scale + 0.5), math.floor(h / scale + 0.5)
-    if min(w, h) <= 0 or w * h > 67_108_864:
+    if min(w, h) <= 0 or w * h > _MAX_PIXELS:
         raise HyprlandUnavailable("invalid_output_geometry")
     return NativeRect(_integer(m["x"]), _integer(m["y"]), w, h)
 
@@ -180,12 +228,14 @@ class HyprlandVisualNative:
     def default_display_id(self) -> str | None:
         return next(iter(self._targets), None)
 
-    def _select(self, outputs: dict[str, _Output], display_id: str | None) -> _Output:
+    def _select(self, outputs: dict[str, _Output], display_id: str | None) -> tuple[_Output, ...]:
+        if display_id == COMBINED_DISPLAY and len(outputs) >= 2:
+            return tuple(outputs.values())
         # Never fall back to another monitor when the default leaves scope.
         name = self.default_display_id if display_id is None else display_id
         if name is None or name not in outputs:
             raise HyprlandUnavailable("display_not_found")
-        return outputs[name]
+        return (outputs[name],)
 
     def _checkpoint(self, deadline: int) -> None:
         if self._closed:
@@ -308,14 +358,10 @@ class HyprlandVisualNative:
     ) -> NativeScreenGeometry:
         with self._lock:
             outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
-            displays = tuple(output.display for output in outputs.values())
-            left = min(d.bounds.x for d in displays)
-            top = min(d.bounds.y for d in displays)
-            width = max(d.bounds.x + d.bounds.width for d in displays) - left
-            height = max(d.bounds.y + d.bounds.height for d in displays) - top
+            bounds = _union(tuple(outputs.values()))
             return NativeScreenGeometry(
-                NativeRect(left, top, width, height), displays,
-                OutputTransform(left, top, width, height),
+                bounds, tuple(output.display for output in outputs.values()),
+                OutputTransform(bounds.x, bounds.y, bounds.width, bounds.height),
             )
 
     def enumerate_roots_with_generation(
@@ -332,6 +378,14 @@ class HyprlandVisualNative:
                 pid=None, process_generation=None, bounds=output.display.bounds,
                 active=True, focused=False, visible=True, minimized=False, transient=False,
             ) for name, output in outputs.items())
+            if len(outputs) >= 2:
+                roots += (NativeRoot(
+                    provider_identity=f"hyprland-desktop:{self._generation}",
+                    surface_identity=DESKTOP_SURFACE,
+                    surface_id=None, kind=RootKind.DESKTOP, title=None, app_name=None,
+                    pid=None, process_generation=None, bounds=_union(tuple(outputs.values())),
+                    active=True, focused=False, visible=True, minimized=False, transient=False,
+                ),)
             return self._generation, roots
 
     def _cursor(self, deadline: int) -> tuple[int, int]:
@@ -355,9 +409,11 @@ class HyprlandVisualNative:
         match = re.fullmatch(r"hyprland:window:([0-9a-f]{32})", surface_identity)
         return int(match[1], 16) if match else None
 
-    def _focus(self, output: _Output, deadline: int) -> NativeRoot | None:
-        if not output.focused:
+    def _focus(self, outputs: tuple[_Output, ...], deadline: int) -> NativeRoot | None:
+        focused = [o for o in outputs if o.focused]
+        if len(focused) != 1:
             return None
+        output = focused[0]
         window = self._query("activewindow", deadline)
         if (
             not window or window.get("mapped") is not True or window.get("hidden") is not False
@@ -393,8 +449,7 @@ class HyprlandVisualNative:
             if points or expected_pid is not None or expected_process_generation is not None:
                 raise HyprlandUnavailable("window_scope_unsupported")
             outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
-            focused = [o for o in outputs.values() if o.focused]
-            root = self._focus(focused[0], absolute_deadline_monotonic_ns) if len(focused) == 1 else None
+            root = self._focus(tuple(outputs.values()), absolute_deadline_monotonic_ns)
             if root is None or root.surface_id != surface_id:
                 return NativeWindowPreflight(None, None, None, ())
             return NativeWindowPreflight(root, surface_id, surface_id, ())
@@ -404,14 +459,56 @@ class HyprlandVisualNative:
         focus: str | None = None, expected_provider_generation: int | None = None,
     ) -> None:
         with self._lock:
-            output = self._select(self._observe(deadline_ns, expected_provider_generation), display_id)
-            if point is not None and focus is None and output.display.bounds.contains(*point):
+            outputs = self._select(self._observe(deadline_ns, expected_provider_generation), display_id)
+            if point is not None and focus is None and _covered(outputs, point):
                 return
             if focus is not None and point is None:
-                current = self._focus(output, deadline_ns)
+                current = self._focus(outputs, deadline_ns)
                 if current is not None and focus_identity(current) == focus:
                     return
             raise HyprlandUnavailable("hyprland_target_changed")
+
+    def check_path(
+        self, deadline_ns: int, *, display_id: str, start: tuple[int, int], end: tuple[int, int],
+        expected_provider_generation: int, waypoints: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        with self._lock:
+            outputs = self._select(self._observe(deadline_ns, expected_provider_generation), display_id)
+            if not _path_covered(outputs, start, end):
+                raise HyprlandUnavailable("hyprland_path_outside_target")
+            # Rounding the actual motion steps can push a near-edge path into
+            # a gap even when the requested straight segment was valid.
+            if waypoints:
+                for a, b in zip((start, *waypoints), (*waypoints, end)):
+                    self._checkpoint(deadline_ns)
+                    if not _path_covered(outputs, a, b):
+                        raise HyprlandUnavailable("hyprland_path_outside_target")
+            self._checkpoint(deadline_ns)
+
+    def _grab(self, output: _Output, deadline: int) -> bytes:
+        # Always name one authorized output. A global grab would also include
+        # pixels from unconfigured monitors inside the bounding rectangle.
+        self._checkpoint(deadline)
+        try:
+            return self._run(
+                ("grim", "-c", "-s", "1", "-o", output.display.display_id, "-"),
+                deadline, env=self._env, limit=_MAX_BYTES,
+            )
+        except ToolError:
+            raise HyprlandUnavailable("grim_unavailable") from None
+
+    @staticmethod
+    def _encode(image: Image.Image, media_type: str) -> bytes:
+        buffer = BytesIO()
+        if media_type == "image/png":
+            image.save(buffer, format="PNG")
+        else:
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            image.save(buffer, format="JPEG", quality=90)
+        if buffer.tell() > _MAX_BYTES:
+            raise HyprlandUnavailable("capture_too_large")
+        return buffer.getvalue()
 
     def capture(
         self, *, absolute_deadline_monotonic_ns: int, media_type: str,
@@ -419,7 +516,7 @@ class HyprlandVisualNative:
         expected_provider_generation: int | None = None, expected_pid: int | None = None,
         expected_process_generation: int | None = None,
     ) -> NativeCapture:
-        if (display_id is not None and display_id not in self._targets) or any(
+        if (display_id not in (None, COMBINED_DISPLAY) and display_id not in self._targets) or any(
             v is not None for v in (surface_id, expected_pid, expected_process_generation)
         ):
             raise HyprlandUnavailable("display_not_found")
@@ -427,37 +524,46 @@ class HyprlandVisualNative:
             raise HyprlandUnavailable("capture_media_type_unsupported")
         deadline = absolute_deadline_monotonic_ns
         with self._lock:
-            output = self._select(self._observe(deadline, expected_provider_generation), display_id)
-            name = output.display.display_id
+            outputs = self._select(self._observe(deadline, expected_provider_generation), display_id)
+            bounds = _union(outputs)
+            if max(bounds.width, bounds.height) > 1_000_000 or bounds.width * bounds.height > _MAX_PIXELS:
+                raise HyprlandUnavailable("capture_too_large")
+            combined = display_id == COMBINED_DISPLAY
             generation = self._generation
-            focused = self._focus(output, deadline)
+            focused = self._focus(outputs, deadline)
+            # Per-output frames are sequential. Discard the whole result if
+            # a workspace, focus or cursor moves between them.
+            original_cursor = self._cursor(deadline) if combined else None
+            self._checkpoint(deadline)
+            canvas = Image.new("RGB", (bounds.width, bounds.height), "black") if combined else None
             try:
-                data = self._run(
-                    ("grim", "-c", "-s", "1", "-o", name, "-"),
-                    deadline, env=self._env, limit=64 << 20,
-                )
-            except ToolError:
-                raise HyprlandUnavailable("grim_unavailable") from None
-            cursor = self._cursor(deadline)
-            after = self._select(self._observe(deadline, generation), name)
-            if after != output or self._focus(after, deadline) != focused:
-                raise HyprlandUnavailable("capture_target_changed")
-            bounds = output.display.bounds
-            try:
-                with Image.open(BytesIO(data), formats=["PNG"]) as image:
-                    if image.size != (bounds.width, bounds.height):
-                        raise HyprlandUnavailable("capture_geometry_mismatch")
-                    image.load()
-                    if media_type == "image/jpeg":
-                        output_file = BytesIO()
-                        image.convert("RGB").save(output_file, format="JPEG", quality=90)
-                        data = output_file.getvalue()
+                for output in outputs:
+                    data = self._grab(output, deadline)
+                    area = output.display.bounds
+                    with Image.open(BytesIO(data), formats=["PNG"]) as image:
+                        if image.size != (area.width, area.height):
+                            raise HyprlandUnavailable("capture_geometry_mismatch")
+                        image.load()
+                        if canvas is not None:
+                            canvas.paste(image, (area.x - bounds.x, area.y - bounds.y))
+                        elif media_type == "image/jpeg":
+                            data = self._encode(image, media_type)
+                    cursor = self._cursor(deadline)
+                    after = self._select(self._observe(deadline, generation), display_id)
+                    if (
+                        after != outputs or self._focus(after, deadline) != focused
+                        or (combined and cursor != original_cursor)
+                    ):
+                        raise HyprlandUnavailable("capture_target_changed")
+                if canvas is not None:
+                    data = self._encode(canvas, media_type)
             except (OSError, ValueError, Image.DecompressionBombError):
                 raise HyprlandUnavailable("invalid_grim_image") from None
             self._checkpoint(deadline)
             return NativeCapture(
-                image_bytes=data, media_type=media_type, bounds=bounds, scale=output.display.scale,
-                display_id=name, cursor_position=cursor if bounds.contains(*cursor) else None,
-                captured_at=_timestamp(),
-                focused_window=focused,
+                image_bytes=data, media_type=media_type, bounds=bounds,
+                scale=1.0 if combined else outputs[0].display.scale,
+                display_id=None if combined else outputs[0].display.display_id,
+                cursor_position=cursor if _covered(outputs, cursor) else None,
+                captured_at=_timestamp(), focused_window=focused,
             )

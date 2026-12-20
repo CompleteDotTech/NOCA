@@ -170,14 +170,16 @@ class Phase1DiagnosticsService:
             if isinstance(capabilities.keyboard_backend, UnsetType)
             else [capabilities.keyboard_backend]
         )
+        roots = [RootKind.DESKTOP, RootKind.DISPLAY, RootKind.WINDOW]
+        if self._visual_provider == "linux-hyprland":
+            roots = [RootKind.DISPLAY]
+            if len(capabilities.platform_details.get("scoped_display_ids", ())) >= 2:
+                roots.insert(0, RootKind.DESKTOP)
         return VisualCapabilitiesData(
             capture_backends=capture,
             input_pointer_backends=pointer,
             input_keyboard_backends=keyboard,
-            supported_capture_roots=(
-                [RootKind.DISPLAY] if self._visual_provider == "linux-hyprland"
-                else [RootKind.DESKTOP, RootKind.DISPLAY, RootKind.WINDOW]
-            ),
+            supported_capture_roots=roots,
             system_cursor_included_by_default=True,
             visual_state_ttl_ms=self._config.visual_state_ttl_ms,
             max_visual_states=self._config.visual_states_global,

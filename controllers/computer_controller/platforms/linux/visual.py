@@ -395,12 +395,8 @@ class LinuxVisualAdapter:
                 expected_pid, expected_process_generation = (
                     self._expected_process_identity(root)
                 )
-            elif root.descriptor.kind == RootKind.DISPLAY:
-                display_id = self._display_id(root.native_surface_identity)
-                if display_id is None:
-                    raise LinuxVisualUnsupported("capture_visual:display_identity")
-            elif root.descriptor.kind != RootKind.DESKTOP:
-                raise LinuxVisualUnsupported("capture_visual:root_kind")
+            else:
+                display_id = self._capture_display_id(root)
         elif not isinstance(request.display_id, UnsetType):
             display_id = request.display_id
         try:
@@ -961,6 +957,16 @@ class LinuxVisualAdapter:
     def _window_surface_id(surface_identity: str) -> int | None:
         return X11VisualNative.window_surface_id(surface_identity)
 
+    def _capture_display_id(self, root: RootRecord) -> str | None:
+        if root.descriptor.kind == RootKind.DESKTOP:
+            return None
+        if root.descriptor.kind != RootKind.DISPLAY:
+            raise LinuxVisualUnsupported("capture_visual:root_kind")
+        display_id = self._display_id(root.native_surface_identity)
+        if display_id is None:
+            raise LinuxVisualUnsupported("capture_visual:display_identity")
+        return display_id
+
     def _display_id(self, surface_identity: str) -> str | None:
         prefix = self.display_prefix
         if not surface_identity.startswith(prefix):
@@ -981,7 +987,7 @@ class LinuxVisualAdapter:
 
 
 class HyprlandVisualAdapter(LinuxVisualAdapter):
-    """Keep each screenshot, action and lease on the same authorized output."""
+    """Keep each screenshot, action and lease within its selected outputs."""
 
     provider = "linux-hyprland"
     display_prefix = "hyprland:display:"
@@ -999,6 +1005,20 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
         if not display_id:
             raise VisualCaptureError("No default Hyprland output configured.")
         return self.display_prefix + display_id
+
+    def _capture_display_id(self, root: RootRecord) -> str:
+        from computer_controller.platforms.linux.hyprland import COMBINED_DISPLAY
+
+        if root.descriptor.provider != self.provider:
+            raise LinuxVisualUnsupported("hyprland_display_required")
+        # Root discovery binds the native desktop identity to the scheduler's
+        # Wayland session. Only the explicitly selected desktop root is combined.
+        if root.descriptor.kind == RootKind.DESKTOP:
+            return COMBINED_DISPLAY
+        display_id = super()._capture_display_id(root)
+        if display_id is None or display_id == COMBINED_DISPLAY:
+            raise LinuxVisualUnsupported("hyprland_display_required")
+        return display_id
 
     def _input_ready(self, native) -> bool:
         from computer_controller.platforms.linux.wayland_devices import input_available
@@ -1021,11 +1041,18 @@ class HyprlandVisualAdapter(LinuxVisualAdapter):
     ) -> AdapterVisualPreflightResult:
         self._require_context(request.context)
         target = request.target
-        display_id = self._display_id(target.root.native_surface_identity)
-        if target.root.descriptor.kind != RootKind.DISPLAY or display_id is None:
-            raise LinuxVisualUnsupported("hyprland_display_required")
+        display_id = self._capture_display_id(target.root)
         try:
             result = super().preflight_visual(request)
+            if (target.root.descriptor.kind == RootKind.DESKTOP
+                    and isinstance(target, AdapterPointerPreflightTarget)):
+                # The desktop rectangle can include holes and excluded outputs.
+                first, last = target.desktop_points[0], target.desktop_points[-1]
+                self._native.check_path(
+                    request.context.absolute_deadline_monotonic_ns,
+                    display_id=display_id, start=(first.x, first.y), end=(last.x, last.y),
+                    expected_provider_generation=target.root.provider_generation,
+                )
         except (LinuxNativeError, LinuxVisualUnsupported):
             # A display disappearing after admission is a stale action target.
             if isinstance(target, AdapterFocusPreflightTarget):

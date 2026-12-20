@@ -9,7 +9,7 @@ from unittest.mock import patch
 from computer_controller.tests import test_hyprland_routes as routes
 
 
-class HyprlandMultiDisplayTests(routes.HyprlandRouteFixture):
+class HyprlandMultiDisplayFixture(routes.HyprlandRouteFixture):
     def setUp(self):
         super().setUp()
         self.desktop.set_targets({"DP-2": [13, 14], "DP-1": [7]})
@@ -26,6 +26,8 @@ class HyprlandMultiDisplayTests(routes.HyprlandRouteFixture):
     def roots(self):
         return self.data(self.client.get("/accessibility/roots"))["roots"]
 
+
+class HyprlandMultiDisplayTests(HyprlandMultiDisplayFixture):
     def test_default_and_explicit_captures_retain_the_correct_root(self):
         # Neither provider enumeration order nor lexicographic order defines the default.
         self.desktop.monitors.reverse()
@@ -34,8 +36,8 @@ class HyprlandMultiDisplayTests(routes.HyprlandRouteFixture):
         self.assertEqual(screen["virtual_screen_bounds_desktop_px"],
                          {"x": -40, "y": 0, "width": 100, "height": 45})
         roots = self.roots()
-        self.assertEqual([r["kind"] for r in roots], ["display", "display"])
-        by_x = {r["bounds"]["x"]: r["root_id"] for r in roots}
+        self.assertCountEqual([r["kind"] for r in roots], ["display", "display", "desktop"])
+        by_x = {r["bounds"]["x"]: r["root_id"] for r in roots if r["kind"] == "display"}
         left, right = self.capture(), self.capture(display_id="DP-1")
         self.assertNotEqual(left["header"]["resource_key"], right["header"]["resource_key"])
         for state, display, x in ((left, "DP-2", -40), (right, "DP-1", 0)):
@@ -51,6 +53,8 @@ class HyprlandMultiDisplayTests(routes.HyprlandRouteFixture):
         previous = self.capture()["header"]
         self.left["activeWorkspace"]["id"] = 15
         self.assertTrue(self.data(self.client.get("/health/ready"))["ready"])
+        capabilities = self.data(self.client.get("/screenshot/capabilities"))
+        self.assertEqual(capabilities["supported_capture_roots"], ["display"])
         self.assertEqual([r["bounds"]["x"] for r in self.roots()], [0])
         screen = self.data(self.client.get("/screenshot/screen"))
         self.assertEqual([d["display_id"] for d in screen["displays"]], ["DP-1"])
@@ -61,7 +65,7 @@ class HyprlandMultiDisplayTests(routes.HyprlandRouteFixture):
         self.assertEqual(self.capture(display_id="DP-1")["geometry"]["display_id"], "DP-1")
 
     def test_discovery_never_returns_cached_displays_after_scope_loss(self):
-        self.assertEqual(len(self.roots()), 2)
+        self.assertEqual(len(self.roots()), 3)
         self.left["activeWorkspace"]["id"] = 7
         self.right["activeWorkspace"]["id"] = 13
         self.assertEqual(self.client.get("/health/ready").status_code, 503)

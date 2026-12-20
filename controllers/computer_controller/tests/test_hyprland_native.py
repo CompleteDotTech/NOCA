@@ -12,14 +12,19 @@ from unittest.mock import patch
 from PIL import Image
 
 from computer_controller.contracts.scalars import RootKind
-from computer_controller.platforms.linux.hyprland import HyprlandUnavailable, HyprlandVisualNative
+from computer_controller.platforms.linux.hyprland import (
+    COMBINED_DISPLAY,
+    DESKTOP_SURFACE,
+    HyprlandUnavailable,
+    HyprlandVisualNative,
+)
 from computer_controller.platforms.linux.native import NativeRect, focus_identity
 from computer_controller.platforms.linux.wayland_tools import ToolError
 
 
-def _image(width, height):
+def _image(width, height, color="blue"):
     output = BytesIO()
-    Image.new("RGB", (width, height), "blue").save(output, format="PNG")
+    Image.new("RGB", (width, height), color).save(output, format="PNG")
     return output.getvalue()
 
 
@@ -106,7 +111,7 @@ class HyprlandNativeTests(unittest.TestCase):
             '{"DP-2":[13],"DP-1":[]}', '{"DP-2":[13.0]}', '{"DP-2":[13,13]}',
             '{"DP-2":[13,true]}', '{"DP-2":["13"]}', '{"DP-2":[0]}',
             '{"DP-2":[13,-1]}', '{"DP-2":[2147483648]}', '{"DP-2":[{}]}',
-            '{"DP-2":13}', '{"DP-2":[13],"-":[1]}', '{"bad name":[13]}',
+            '{"DP-2":13}', '{"DP-2":[13],"-":[1]}', '{"bad name":[13]}', '{"@desktop":[13]}',
             json.dumps({"x" * 257: [1]}), json.dumps({"DP-2": list(range(1, 258))}),
             json.dumps({"D" + ":" * 255: [1]}),
             json.dumps({f"DP-{i}": [13] for i in range(65)}),
@@ -132,7 +137,9 @@ class HyprlandNativeTests(unittest.TestCase):
                          [("DP-2", True), ("DP-1", False)])
         generation, roots = self.roots()
         self.assertEqual([root.surface_identity for root in roots],
-                         ["hyprland:display:DP-2", "hyprland:display:DP-1"])
+                         ["hyprland:display:DP-2", "hyprland:display:DP-1", DESKTOP_SURFACE])
+        self.assertEqual(roots[-1].kind, RootKind.DESKTOP)
+        self.assertEqual(roots[-1].bounds, screen.virtual_bounds)
         self.assertEqual(self.capture().display_id, "DP-2")
         second = self.capture(display_id="DP-1")
         self.assertEqual(second.bounds, NativeRect(0, 0, 60, 45))
@@ -142,6 +149,116 @@ class HyprlandNativeTests(unittest.TestCase):
                          ["DP-2", "DP-1"])
         self.desktop.monitors.reverse()
         self.assertEqual(generation, self.native.provider_generation())
+        self.assertEqual(self.roots()[1][-1].provider_identity, roots[-1].provider_identity)
+
+    def test_desktop_uses_only_authorized_frames_with_black_gaps(self):
+        self.configure_both()
+        right = self.desktop.monitors[1]
+        self.desktop.monitors.append(dict(right, name="DP-3", id=5, width=20,
+                                          activeWorkspace={"id": 21}))
+        right["x"] = 20
+        self.desktop.images["DP-1"] = _image(60, 45, "red")
+        self.desktop.cursor = {"x": 4, "y": 2}
+        capture = self.capture(display_id=COMBINED_DISPLAY)
+        self.assertIsNone(capture.display_id)
+        self.assertIsNone(capture.cursor_position)
+        self.assertEqual(capture.scale, 1.0)
+        self.assertEqual(capture.bounds, NativeRect(-40, 0, 120, 45))
+        with Image.open(BytesIO(capture.image_bytes)) as image:
+            self.assertEqual(image.size, (120, 45))
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))
+            self.assertEqual(image.getpixel((0, 10)), (0, 0, 255))
+            self.assertEqual(image.getpixel((59, 12)), (0, 0, 0))
+            self.assertEqual(image.getpixel((60, 12)), (255, 0, 0))
+        self.assertEqual([call[-2] for call in self.desktop.calls if call[0] == "grim"],
+                         ["DP-2", "DP-1"])
+        self.desktop.cursor = {"x": 30, "y": 12}
+        jpeg = self.capture(display_id=COMBINED_DISPLAY, media_type="image/jpeg")
+        self.assertEqual(jpeg.cursor_position, (30, 12))
+        with Image.open(BytesIO(jpeg.image_bytes)) as image:
+            self.assertEqual((image.format, image.size), ("JPEG", (120, 45)))
+
+    def test_desktop_needs_multiple_visible_outputs_and_bounded_canvas(self):
+        with self.assertRaises(HyprlandUnavailable):
+            self.capture(display_id=COMBINED_DISPLAY)
+        self.configure_both()
+        with patch.dict(self.monitor, activeWorkspace={"id": 18}):
+            self.assertEqual([r.kind for r in self.roots()[1]], [RootKind.DISPLAY])
+            with self.assertRaises(HyprlandUnavailable):
+                self.capture(display_id=COMBINED_DISPLAY)
+        self.desktop.monitors[1].update(x=100_000, y=100_000)
+        with patch.object(Image, "new", side_effect=AssertionError("unbounded allocation")):
+            with self.assertRaises(HyprlandUnavailable) as raised:
+                self.capture(display_id=COMBINED_DISPLAY)
+        self.assertEqual(raised.exception.reason, "capture_too_large")
+        self.assertFalse(any(call[0] == "grim" for call in self.desktop.calls))
+
+    def test_desktop_discards_partial_assembly_if_a_frame_changes(self):
+        def on_capture():
+            if self.desktop.calls[-1][-2] == "DP-1":
+                mutate()
+
+        for mutate in (
+            lambda: self.desktop.cursor.update(x=-20),
+            lambda: self.desktop.active.update(stableId="aa"),
+            lambda: self.desktop.monitors[0].update(activeWorkspace={"id": 14}),
+            lambda: self.desktop.monitors[0].update(x=-52),
+            lambda: self.desktop.images.update({"DP-1": _image(5, 5)}),
+        ):
+            self.desktop = FakeHyprland()
+            self.configure_both()
+            self.desktop.on_capture = on_capture
+            with self.assertRaises(HyprlandUnavailable):
+                self.capture(display_id=COMBINED_DISPLAY)
+
+    def test_desktop_focus_and_points_respect_real_display_regions(self):
+        self.configure_both()
+        window = self.capture(display_id=COMBINED_DISPLAY).focused_window
+        target = focus_identity(window)
+        self.native.check_target(self.deadline, display_id=COMBINED_DISPLAY, focus=target)
+        self.monitor["focused"] = False
+        self.desktop.monitors[1]["focused"] = True
+        self.desktop.active.update(monitor=4, workspace={"id": 7})
+        with self.assertRaises(HyprlandUnavailable):
+            self.native.check_target(self.deadline, display_id=COMBINED_DISPLAY, focus=target)
+        other = self.capture(display_id=COMBINED_DISPLAY).focused_window
+        self.native.check_target(self.deadline, display_id=COMBINED_DISPLAY, focus=focus_identity(other))
+        for point in ((-40, 10), (-1, 39), (0, 0), (59, 44)):
+            self.native.check_target(self.deadline, display_id=COMBINED_DISPLAY, point=point)
+        for point in ((-41, 10), (-1, 40), (-1, 9), (60, 44)):
+            with self.assertRaises(HyprlandUnavailable):
+                self.native.check_target(self.deadline, display_id=COMBINED_DISPLAY, point=point)
+
+    def test_drag_checks_continuous_segment_and_rounded_motion(self):
+        self.configure_both()
+        options = dict(display_id=COMBINED_DISPLAY,
+                       expected_provider_generation=self.native.provider_generation())
+        for start, end in (((-40, 12), (59, 20)), ((0, 10), (-1, 10)), ((10, 0), (10, 0))):
+            self.native.check_path(self.deadline, start=start, end=end, **options)
+            self.native.check_path(self.deadline, start=end, end=start, **options)
+        for start, end in (((-40, 12), (0, 0)), ((0, 0), (-40, 12)), ((-1, 9), (-1, 9))):
+            with self.assertRaises(HyprlandUnavailable):
+                self.native.check_path(self.deadline, start=start, end=end, **options)
+        # The ideal line crosses the corner at precisely (0, 10), but a
+        # rounded intermediate position can still land outside both outputs.
+        self.native.check_path(self.deadline, start=(-2, 10), end=(1, 9), **options)
+        with self.assertRaises(HyprlandUnavailable):
+            self.native.check_path(self.deadline, start=(-2, 10), end=(1, 9),
+                                   waypoints=((-1, 9),), **options)
+        with self.assertRaises(HyprlandUnavailable):
+            self.native.check_path(
+                self.deadline, start=(-1, 10), end=(0, 10), display_id="DP-2",
+                expected_provider_generation=options["expected_provider_generation"],
+            )
+        self.desktop.monitors[1]["x"] = 1
+        with self.assertRaises(HyprlandUnavailable):
+            self.native.check_path(self.deadline, start=(-4, 10), end=(-1, 10), **options)
+        # A single missing column must block a one-step drag between two
+        # individually permitted endpoints, even after refreshing the state.
+        with self.assertRaises(HyprlandUnavailable):
+            self.native.check_path(self.deadline, start=(-40, 25), end=(59, 25),
+                                   display_id=COMBINED_DISPLAY,
+                                   expected_provider_generation=self.native.provider_generation())
 
     def test_ambiguous_compositor_outputs_do_not_capture(self):
         self.configure_both()
@@ -176,6 +293,7 @@ class HyprlandNativeTests(unittest.TestCase):
         self.assertGreater(current, initial)
         self.assertNotEqual(before[0].provider_identity, after[0].provider_identity)
         self.assertEqual(before[1].provider_identity, after[1].provider_identity)
+        self.assertNotEqual(before[-1].provider_identity, after[-1].provider_identity)
         with self.assertRaises(HyprlandUnavailable):
             self.capture(display_id="DP-2", expected_provider_generation=initial)
         with patch.dict(self.monitor, activeWorkspace={"id": 15}):
