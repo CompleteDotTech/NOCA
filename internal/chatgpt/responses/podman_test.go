@@ -40,6 +40,45 @@ func TestPodmanSignedAgent(t *testing.T) {
 	if os.Getenv("NOCA_TEST_PODMAN") != "1" {
 		t.Skip("set NOCA_TEST_PODMAN=1 on a rootless Podman host with the release image")
 	}
+	var upstream syntheticUpstream
+	invoke := podmanAgent(t, "", &upstream)
+	task := invoke("run", "--task-id", "podman-test", "--mode", "sequential", "--query", "Which test window?")
+	if task.Data.Status != "awaiting_input" || len(task.Data.Requests) != 1 {
+		t.Fatalf("expected a question, got %+v", task.Data)
+	}
+	invoke("respond", "--task-id", "podman-test", "--request-id", task.Data.Requests[0].ID, "--answer", "First window")
+	again := invoke("resume", "--task-id", "podman-test")
+	if again.Data.Status != "awaiting_input" || len(again.Data.Requests) != 2 || upstream.calls.Load() != 2 {
+		t.Fatalf("expected a second question from the resumed task, got %+v", again.Data)
+	}
+}
+
+func TestPodmanForkPlanRecovery(t *testing.T) {
+	image := os.Getenv("NOCA_TEST_FORK_IMAGE")
+	if image == "" {
+		t.Skip("set NOCA_TEST_FORK_IMAGE to the local fork image ID on a rootless Podman host")
+	}
+	upstream := syntheticUpstream{limitFirst: true}
+	invoke := podmanAgent(t, image, &upstream)
+	paused := invoke("run", "--task-id", "quota-test", "--mode", "sequential", "--query", "Which test window?")
+	if paused.Data.Status != "paused" || upstream.calls.Load() != 1 {
+		t.Fatalf("expected one rejected request and a pause, got %+v", paused.Data)
+	}
+	// Inspect the checkpoint from a fresh, offline container before resuming.
+	saved := invoke("status", "--task-id", "quota-test")
+	if saved.Data.Status != "paused" || saved.Data.UsedRequests != 1 ||
+		saved.Data.Checkpoint.ChatGPTError != "subscription_sharing_usage_limit_exceeded" {
+		t.Fatalf("missing persisted plan interruption: %+v", saved.Data)
+	}
+	resumed := invoke("resume", "--task-id", "quota-test")
+	if resumed.Data.Status != "awaiting_input" || len(resumed.Data.Requests) != 1 ||
+		resumed.Data.Checkpoint.ChatGPTError != "" || resumed.Data.UsedRequests != 2 || upstream.calls.Load() != 2 {
+		t.Fatalf("expected a fresh relay to recover and ask a question, got %+v", resumed.Data)
+	}
+}
+
+func podmanAgent(t *testing.T, image string, upstream *syntheticUpstream) func(...string) agentResult {
+	t.Helper()
 	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "synthetic-controller-token")
 	volume, err := exec.CommandContext(t.Context(), "podman", "volume", "create").Output()
 	if err != nil {
@@ -51,13 +90,15 @@ func TestPodmanSignedAgent(t *testing.T) {
 			t.Errorf("clean up test volume %s: %v", name, err)
 		}
 	})
-	var calls atomic.Int32
-	provider := responses.NewTestClient(func(req *http.Request) (*http.Response, error) {
-		return syntheticUpstream(req, &calls)
-	})
-	var stdout, stderr bytes.Buffer
-	l := chatgpt.Launcher{ConfigDir: t.TempDir(), Volume: name, Profile: "test",
-		Profiles: syntheticProfile{}, Provider: provider, Stdout: &stdout, Stderr: &stderr}
+	var stdout bytes.Buffer
+	// Both the relay and Podman can write diagnostics concurrently.
+	stderr, err := os.CreateTemp(t.TempDir(), "diagnostics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stderr.Close() })
+	l := chatgpt.Launcher{ConfigDir: t.TempDir(), Volume: name, Profile: "test", ForkImage: image,
+		Profiles: syntheticProfile{}, Provider: responses.NewTestClient(upstream.send), Stdout: &stdout, Stderr: stderr}
 	const config = `[models.default]
 model = "gpt-podman-test"
 api = "responses"
@@ -70,40 +111,43 @@ max_model_requests = 4
 	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	invoke := func(args ...string) agentResult {
+	return func(args ...string) agentResult {
 		t.Helper()
 		stdout.Reset()
-		stderr.Reset()
 		err := l.Agent(t.Context(), args)
-		if strings.Contains(stdout.String()+stderr.String(), "synthetic-") {
-			t.Fatal("credential in agent output")
+		diagnostics, readErr := os.ReadFile(stderr.Name())
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(stdout.String()+string(diagnostics), "synthetic-") {
+			t.Fatal("credential or provider detail in agent output")
 		}
 		var result agentResult
 		if err != nil || json.Unmarshal(stdout.Bytes(), &result) != nil || !result.OK {
-			t.Fatalf("%s failed: %v\n%s\n%s", args[0], err, &stdout, &stderr)
+			t.Fatalf("%s failed: %v\n%s\n%s", args[0], err, &stdout, diagnostics)
 		}
 		return result
-	}
-	task := invoke("run", "--task-id", "podman-test", "--mode", "sequential", "--query", "Which test window?")
-	if task.Data.Status != "awaiting_input" || len(task.Data.Requests) != 1 {
-		t.Fatalf("expected a question, got %s\n%s", &stdout, &stderr)
-	}
-	invoke("respond", "--task-id", "podman-test", "--request-id", task.Data.Requests[0].ID, "--answer", "First window")
-	again := invoke("resume", "--task-id", "podman-test")
-	if again.Data.Status != "awaiting_input" || len(again.Data.Requests) != 2 || calls.Load() != 2 {
-		t.Fatalf("expected a second question from the resumed task, got %s\n%s", &stdout, &stderr)
 	}
 }
 
 type agentResult struct {
 	OK   bool
 	Data struct {
-		Status   string
-		Requests []struct{ ID string }
+		Status       string
+		Requests     []struct{ ID string }
+		UsedRequests int `json:"used_requests"`
+		Checkpoint   struct {
+			ChatGPTError string `json:"chatgpt_error"`
+		}
 	}
 }
 
-func syntheticUpstream(req *http.Request, calls *atomic.Int32) (*http.Response, error) {
+type syntheticUpstream struct {
+	calls      atomic.Int32
+	limitFirst bool
+}
+
+func (s *syntheticUpstream) send(req *http.Request) (*http.Response, error) {
 	if req.Header.Get("Authorization") != "Bearer synthetic-host-token" || req.URL.Host != "api.openai.com" {
 		return nil, errors.New("unexpected destination or credential")
 	}
@@ -121,8 +165,13 @@ func syntheticUpstream(req *http.Request, calls *atomic.Int32) (*http.Response, 
 	if err != nil || !bytes.Contains(body, []byte(`"name":"clarify"`)) || !bytes.Contains(body, []byte(`"name":"noca"`)) {
 		return nil, errors.New("expected namespaced planner functions")
 	}
-	n := calls.Add(1)
-	if n == 2 && !bytes.Contains(body, []byte("First window")) {
+	n := s.calls.Add(1)
+	if s.limitFirst && n == 1 {
+		limit := reply("application/json", `{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"synthetic-private-detail"}}`)
+		limit.StatusCode = http.StatusTooManyRequests
+		return limit, nil
+	}
+	if !s.limitFirst && n == 2 && !bytes.Contains(body, []byte("First window")) {
 		return nil, errors.New("answer was lost")
 	}
 	const event = `data: {"type":"response.completed","response":{"id":"resp-%[1]d","object":"response","created_at":1,"status":"completed","model":"gpt-podman-test","output":[{"type":"function_call","namespace":"noca","call_id":"call-%[1]d","id":"fc-%[1]d","name":"clarify","arguments":"{\"question\":\"Which window %[1]d?\"}","status":"completed"}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}`
