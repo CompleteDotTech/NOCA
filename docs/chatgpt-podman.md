@@ -112,15 +112,32 @@ For approvals, inspect the proposed actions and use the agent's `--decision` opt
 
 The signed release runs with model retries disabled. A plan limit or authorization failure can leave a task in `failed`. Inspect events and prior effects before starting a new task. The relay never switches to another profile or an API key.
 
-For resumable plan errors, build the agent from this fork before starting a task. This is a local development image. Pin its image ID and pass `--fork-image` on each invocation.
+For resumable plan errors, build the agent from this fork before starting a task. On amd64, the [local pilot build](../cmd/noca-chatgpt/Containerfile) installs just the fork wheel on the verified v0.0.1 image. It checks that the lockfile matches the release and installs offline. The resulting image is local and unsigned. Its inherited release notices describe the base image. Keep it for local testing only.
+
+Run this from a clean checkout with Python 3.12 and `uv`. Building the wheel may download build tools. The Podman step uses no network. Pin the resulting image ID and pass `--fork-image` on each invocation.
 
 ```sh
-podman build -t localhost/noca-chatgpt:local -f agent/Dockerfile agent
-image_id=$(podman image inspect --format '{{.Id}}' localhost/noca-chatgpt:local)
-noca-chatgpt agent --profile lab --fork-image "$image_id" --volume noca-pilot -- config --check
+image_id=$(
+  set -eu
+  stage=$(mktemp -d)
+  trap 'rm -r -- "$stage"' EXIT
+  uv lock --check --project agent >&2
+  uv build --wheel --python 3.12 --out-dir "$stage" agent >&2
+  cp agent/uv.lock "$stage/"
+  podman build --pull=never --network=none --layers=false --force-rm \
+    --build-arg "REVISION=$(git rev-parse HEAD)" --iidfile "$stage/image-id" \
+    -t localhost/noca-chatgpt:local -f cmd/noca-chatgpt/Containerfile "$stage" >&2
+  cat "$stage/image-id"
+)
+noca-chatgpt agent --profile lab --fork-image "${image_id:?build the fork image first}" \
+  --volume noca-pilot -- config --check
 ```
 
-With this option, the agent pauses on plan errors and incomplete streams. It saves a bounded reason in `data.checkpoint.chatgpt_error`. Only transient errors are eligible for the configured retries. Check [ChatGPT usage and app limits](https://chatgpt.com/settings/usage) or sign in again under the original profile, then resume. The agent preserves approvals and recorded effects. If it cannot verify the target or an action's outcome, review the recovery request before continuing.
+For other architectures or changed dependencies, follow the [full container build](../agent/docs/container-publishing.md#build-export-and-release-checks). It requires an NGC account with access to NVIDIA's container registry.
+
+With the fork image, the agent pauses on plan errors and incomplete streams. It saves a bounded reason in `data.checkpoint.chatgpt_error`. Only transient errors before generation are eligible for the configured retries. Check [ChatGPT usage and app limits](https://chatgpt.com/settings/usage) or sign in again under the original profile, then resume. Each attempt counts toward the task's request limit. Resuming preserves that limit. If the task has exhausted it, inspect prior effects before starting another task.
+
+The agent preserves approvals and recorded effects. If it cannot verify the target or an action's outcome, review the recovery request before continuing. The fork trims older screenshots above 16 MiB of raw image history while keeping the latest exchange intact. A request that still exceeds 25 MiB after encoding pauses with `request_too_large`.
 
 ## Data and sign-out
 
@@ -134,7 +151,7 @@ Run `noca-chatgpt logout --profile lab` to request remote revocation and clear t
 
 ```sh
 go test -race ./cmd/noca-chatgpt ./internal/chatgpt/...
-NOCA_TEST_PODMAN=1 go test -count=1 -run '^TestPodmanSignedAgent$' ./internal/chatgpt/responses
+NOCA_TEST_PODMAN=1 go test -v -count=1 -run '^TestPodmanSignedAgent$' ./internal/chatgpt/responses
 ```
 
 The second command requires the local signed image. It creates and removes a test volume and runs `run`, `respond` and `resume` through the real relay with a simulated OpenAI transport.
@@ -142,14 +159,15 @@ The second command requires the local signed image. It creates and removes a tes
 To check pause and resume after an injected plan limit, use a local fork image ID from the build above.
 
 ```sh
-NOCA_TEST_FORK_IMAGE="$image_id" go test -count=1 -run '^TestPodmanForkPlanRecovery$' ./internal/chatgpt/responses
+NOCA_TEST_FORK_IMAGE="${image_id:?build the fork image first}" \
+  go test -v -count=1 -run '^TestPodmanForkPlanRecovery$' ./internal/chatgpt/responses
 ```
 
 For an optional controller test, use a disposable HTTPS terminal controller on host loopback. Create a readable `proof.txt` in its working directory containing a unique string such as `noca-` followed by 20 random lowercase hex digits. Set `NOCA_TEST_MARKER` to that string, `NOCA_TEST_CA_FILE` to the trusted PEM file and `NOCA_AGENT_SERVICES__AUTH_TOKEN` to the controller token. Use the controller's port below. The test checks four simulated predictions, the actual read and the assessed value without putting the expected answer in the task prompt.
 
 ```sh
-NOCA_TEST_TERMINAL_PORT=18543 NOCA_TEST_FORK_IMAGE="$image_id" \
-  go test -count=1 -run '^TestPodmanTerminalEvidence$' ./internal/chatgpt/responses
+NOCA_TEST_TERMINAL_PORT=18543 NOCA_TEST_FORK_IMAGE="${image_id:?build the fork image first}" \
+  go test -v -count=1 -run '^TestPodmanTerminalEvidence$' ./internal/chatgpt/responses
 ```
 
 See the [design notes](chatgpt-sign-in.md) for the original probes and protocol details.
