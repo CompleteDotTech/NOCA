@@ -978,6 +978,19 @@ class RequestSizeCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[-2:], messages[-2:])
         self.assertEqual(len(result), len(messages))
 
+    async def test_document_still_counts_toward_the_history_budget_after_pruning(self):
+        messages = screenshot_history(3, 100)
+        document = BinaryContent(b'd' * 100, media_type='application/pdf')
+        messages[2].parts[1].content = ['Document:', document]
+        self.compactor.history_image_limit = 200
+        self.compactor.threshold = None
+        result = await self.compactor.process(None, messages)
+        self.assertEqual(image_bytes(result), 200)
+        self.assertEqual(result[2].parts[1].content, ['Document:', document])
+        self.assertIn(IMAGE_PLACEHOLDER, result[4].parts[1].content)
+        self.assertEqual(result[-2:], messages[-2:])
+        self.assertEqual(image_bytes(messages), 300)
+
     async def test_large_screenshots_trigger_compaction_below_the_token_threshold(self):
         messages = screenshot_history(17, 1_500_000)
         self.assertGreater(image_bytes(messages), MAX_IMAGE_BYTES)

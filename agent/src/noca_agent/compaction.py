@@ -230,13 +230,18 @@ IMAGE_PLACEHOLDER = ('[An earlier screenshot was removed to keep the request wit
 MAX_SUMMARY_FAILURES = 3
 
 
-def without_old_images(messages, keep_from):
+def without_old_images(messages, keep_from, *, bytes_to_free=None):
     """The history with screenshots before message `keep_from` replaced by a short note.
 
     Message order, tool calls and tool results are unchanged; only attached media in older
-    parts becomes text, so the latest exchange keeps its images."""
+    parts becomes text, so the latest exchange keeps its images. Stop after
+    freeing enough bytes, counting only screenshots actually replaced."""
+    removed = 0
+
     def strip(value):
+        nonlocal removed
         if isinstance(value, BinaryContent) and value.is_image:
+            removed += len(value.data)
             return IMAGE_PLACEHOLDER
         if isinstance(value, list):
             return [strip(item) for item in value]
@@ -246,7 +251,10 @@ def without_old_images(messages, keep_from):
 
     pruned = []
     for index, message in enumerate(messages):
-        if index >= keep_from or not isinstance(message, ModelRequest):
+        if index >= keep_from or (bytes_to_free is not None and removed >= bytes_to_free):
+            pruned.extend(messages[index:])
+            break
+        if not isinstance(message, ModelRequest):
             pruned.append(message)
             continue
         parts = [replace(part, content=strip(part.content)) if hasattr(part, 'content') else part
@@ -279,11 +287,7 @@ class ExecutorCompaction:
             return messages
         last_response = next((i for i in range(len(messages) - 1, -1, -1)
                               if isinstance(messages[i], ModelResponse)), 0)
-        remaining, keep_from = media, 0
-        while remaining > self.history_image_limit and keep_from < last_response:
-            remaining -= image_bytes([messages[keep_from]])
-            keep_from += 1
-        pruned = without_old_images(messages, keep_from)
+        pruned = without_old_images(messages, last_response, bytes_to_free=media - self.history_image_limit)
         after = image_bytes(pruned)
         if after >= media:
             return messages
