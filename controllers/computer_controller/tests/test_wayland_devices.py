@@ -170,6 +170,20 @@ class WaylandDeviceTests(unittest.TestCase):
         self.assertEqual(self.client.sendall.call_count, 3)
         pointer.close()
 
+    def test_failed_release_closes_connection_without_replaying_partial_message(self):
+        self.advertise(POINTER)
+        self.peer.sendall(_done(8))
+        pointer = VirtualPointer(self.env, self.deadline)
+        pointer.button("left", True, self.deadline)
+        self.peer.sendall(_done(9)[:6])
+        self.peer.shutdown(socket.SHUT_WR)
+        with self.assertRaises(RuntimeError):
+            pointer.button("left", False, self.deadline)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            pointer.button("left", False, self.deadline)
+        self.client.close.assert_called_once()
+        self.assertEqual(self.client.sendall.call_count, 4)
+
     def test_invalid_size_terminates_without_waiting_for_body(self):
         self.peer.sendall(struct.pack("=II", 2, 8192 << 16))
         with self.assertRaisesRegex(RuntimeError, "malformed"):

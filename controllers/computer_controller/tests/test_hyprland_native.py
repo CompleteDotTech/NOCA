@@ -108,6 +108,7 @@ class HyprlandNativeTests(unittest.TestCase):
             '{"DP-2":[13,-1]}', '{"DP-2":[2147483648]}', '{"DP-2":[{}]}',
             '{"DP-2":13}', '{"DP-2":[13],"-":[1]}', '{"bad name":[13]}',
             json.dumps({"x" * 257: [1]}), json.dumps({"DP-2": list(range(1, 258))}),
+            json.dumps({"D" + ":" * 255: [1]}),
             json.dumps({f"DP-{i}": [13] for i in range(65)}),
             '{"DP-2":[13]}' + " " * 65_536,
         ]

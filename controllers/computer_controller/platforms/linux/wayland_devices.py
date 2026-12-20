@@ -52,6 +52,7 @@ class _Device:
         path = _socket_path(env)
         self._globals: dict[int, bytes] = {}
         self._callback = 3
+        self._closed = False
         try:
             self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
@@ -70,7 +71,9 @@ class _Device:
             raise RuntimeError("Wayland connection unavailable") from None
 
     def close(self) -> None:
-        self._socket.close()
+        if not self._closed:
+            self._closed = True
+            self._socket.close()
 
     def _timeout(self, deadline_ns: int) -> None:
         remaining = deadline_ns - time.monotonic_ns()
@@ -105,6 +108,8 @@ class _Device:
             self._globals[name] = interface
 
     def _sync(self, requests: bytes, deadline_ns: int, fd: int | None = None) -> None:
+        if self._closed:
+            raise RuntimeError("Wayland device is closed")
         # A sync callback acknowledges processing of the preceding requests,
         # without asserting that any particular application consumed the events.
         deadline_ns = min(deadline_ns, time.monotonic_ns() + 2_000_000_000)
@@ -140,7 +145,13 @@ class _Device:
                         raise RuntimeError("Wayland device interface removed")
             raise RuntimeError("excessive Wayland events")
         except (OSError, struct.error, ValueError):
+            self.close()
             raise RuntimeError("Wayland device communication failed") from None
+        except RuntimeError:
+            # A failed round trip may leave a partial frame. Never submit a
+            # second request on it or recreate an already-held virtual device.
+            self.close()
+            raise
 
 
 class VirtualPointer(_Device):

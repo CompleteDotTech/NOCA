@@ -21,6 +21,7 @@ from typing import Mapping
 from PIL import Image
 
 from computer_controller.contracts.scalars import RootKind
+from computer_controller.core.resource_keys import display_resource_key
 from .wayland_tools import ToolError, run_tool, session_environment
 from .native import (
     LinuxNativeError,
@@ -81,6 +82,10 @@ def _targets(env: Mapping[str, str]) -> dict[str, frozenset[int]]:
             or any(type(w) is not int or not 0 < w < 2**31 for w in ids)
             or len(set(ids)) != len(ids)
         ):
+            return {}
+        try:
+            display_resource_key(f"hyprland:display:{name}")
+        except ValueError:
             return {}
         targets[name] = frozenset(ids)
     return targets
