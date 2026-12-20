@@ -123,7 +123,7 @@ func validSystemOneQuestions(questions map[string]any, images bool) bool {
 			return false
 		}
 		kind, ok := question["type"].(string)
-		if !ok || (kind != "choice" && kind != "noul" && !(kind == "box" && images)) {
+		if !ok || (kind != "choice" && kind != "noul" && (kind != "box" || !images)) {
 			return false
 		}
 	}
