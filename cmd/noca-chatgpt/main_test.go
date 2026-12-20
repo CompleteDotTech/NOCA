@@ -67,6 +67,44 @@ func TestExplicitDestinationsCannotBeEmpty(t *testing.T) {
 	}
 }
 
+func TestServiceTierFlag(t *testing.T) {
+	for _, cmd := range []string{"agent", "check"} {
+		var unset options
+		if _, err := unset.parse(cmd, nil, io.Discard); err != nil || unset.serviceTier != nil {
+			t.Fatal("omission must not override the configured speed")
+		}
+		for value, want := range map[string]responses.ServiceTier{
+			"standard": responses.Standard, "fast": responses.Fast, "priority": responses.Fast, "ultrafast": responses.Ultrafast,
+		} {
+			var opt options
+			if _, err := opt.parse(cmd, []string{"--service-tier", value}, io.Discard); err != nil ||
+				opt.serviceTier == nil || *opt.serviceTier != want {
+				t.Fatalf("%s failed to parse %q", cmd, value)
+			}
+		}
+		for _, invalid := range []string{"", "turbo", "auto"} {
+			var opt options
+			if _, err := opt.parse(cmd, []string{"--service-tier", invalid}, io.Discard); err == nil {
+				t.Errorf("%s accepted %q", cmd, invalid)
+			}
+		}
+	}
+}
+
+func TestModelSpeedColumn(t *testing.T) {
+	models := []responses.Model{
+		{Slug: "test", DisplayName: "One", ServiceTiers: []responses.CatalogTier{{ID: "ultrafast"}, {ID: "priority"}, {ID: "unsafe\n"}}},
+		{Slug: "other", DisplayName: "Two"},
+	}
+	var out bytes.Buffer
+	if err := printModels("lab", models, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(out.String(), "test\tOne\tstandard, fast, ultrafast\nother\tTwo\tstandard\n") {
+		t.Fatal(out.String())
+	}
+}
+
 func TestAgentExitCode(t *testing.T) {
 	err := exec.CommandContext(t.Context(), "sh", "-c", "exit 4").Run()
 	var out bytes.Buffer

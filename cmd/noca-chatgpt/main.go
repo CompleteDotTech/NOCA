@@ -28,11 +28,12 @@ const help = `Use your ChatGPT plan with the standalone NOCA agent.
   noca-chatgpt login [--ssh HOST] [--callback-port PORT]
   noca-chatgpt status
   noca-chatgpt models
-  noca-chatgpt check --live --model SLUG
-  noca-chatgpt agent [--fork-image DIGEST] [--volume NAME] [--local-terminal-port PORT] -- COMMAND [ARGS...]
+  noca-chatgpt check --live --model SLUG [--service-tier SPEED]
+  noca-chatgpt agent [--service-tier SPEED] [--fork-image DIGEST] [--volume NAME] [--local-terminal-port PORT] -- COMMAND [ARGS...]
   noca-chatgpt logout
 
 Every command accepts --profile NAME (default "default") after its name.
+Speeds are standard, fast and ultrafast. The faster options can use more plan allowance.
 Use "agent -- config --check" for offline validation of chatgpt.toml.
 "check --live" uses your plan for a synthetic planning and vision check.
 `
@@ -75,6 +76,7 @@ func report(err error, stderr io.Writer) int {
 
 type options struct {
 	profile, volume, forkImage, model string
+	serviceTier                       *responses.ServiceTier
 	sshHost                           string
 	port, terminalPort                int
 	live                              bool
@@ -109,6 +111,15 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 	flags := flag.NewFlagSet("noca-chatgpt "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&o.profile, "profile", "default", "local label for one ChatGPT registration")
+	if command == "agent" || command == "check" {
+		flags.Func("service-tier", "request standard, fast or ultrafast `speed` for this invocation", func(value string) error {
+			tier, err := responses.ParseServiceTier(value)
+			if err == nil {
+				o.serviceTier = &tier
+			}
+			return err
+		})
+	}
 	switch command {
 	case "login":
 		flags.Func("callback-port", "loopback `port` for the browser (0 selects a free port)", decimalPort(&o.port, true))
@@ -168,7 +179,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	dir := filepath.Join(config, "noca-agent")
 	store := session.New(filepath.Join(dir, "chatgpt"))
 	client := responses.New()
-	launcher := chatgpt.Launcher{ConfigDir: dir, Profile: opt.profile, ForkImage: opt.forkImage, Volume: opt.volume,
+	launcher := chatgpt.Launcher{ConfigDir: dir, Profile: opt.profile, ForkImage: opt.forkImage, Volume: opt.volume, ServiceTier: opt.serviceTier,
 		LocalTerminalPort: opt.terminalPort, Profiles: store, Provider: client, Stdout: stdout, Stderr: stderr}
 	switch args[0] {
 	case "agent":
@@ -241,7 +252,13 @@ func printModels(profile string, models []responses.Model, out io.Writer) error 
 		return err
 	}
 	for _, model := range models {
-		if _, err := fmt.Fprintf(out, "%s\t%s\n", model.Slug, model.DisplayName); err != nil {
+		speeds := []string{responses.Standard.Name()}
+		for _, tier := range []responses.ServiceTier{responses.Fast, responses.Ultrafast} {
+			if model.Supports(tier) {
+				speeds = append(speeds, tier.Name())
+			}
+		}
+		if _, err := fmt.Fprintf(out, "%s\t%s\t%s\n", model.Slug, model.DisplayName, strings.Join(speeds, ", ")); err != nil {
 			return err
 		}
 	}

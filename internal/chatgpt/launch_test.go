@@ -17,6 +17,7 @@ import (
 
 	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
 	"github.com/NVIDIA/NOCA/internal/chatgpt/session"
+	"github.com/pelletier/go-toml/v2"
 )
 
 const testConfig = `[models.default]
@@ -32,6 +33,9 @@ func TestConfigOwnership(t *testing.T) {
 		testConfig + "api_key='sensitive'",
 		testConfig + "base_url='http://other'",
 		testConfig + "temperature=0.1",
+		testConfig + "service_tier='sensitive'",
+		testConfig + "service_tier=''",
+		testConfig + "service_tier=true",
 		testConfig + "[models.planner]\nmodel='other'",
 		testConfig + "[services]\nca_file='/tmp/cert'",
 		testConfig + "[services]\nauth_token='sensitive'",
@@ -45,6 +49,34 @@ func TestConfigOwnership(t *testing.T) {
 	cfg, err := parseConfig([]byte(testConfig+"[limits]\nmodel_retries=3"), true, launchModel)
 	if err != nil || cfg.Limits.Requests != 64 || cfg.Limits.Retries != 3 || cfg.Limits.Timeout != 60 {
 		t.Fatal("expected finite defaults and fork retries")
+	}
+}
+
+func TestHostOnlyTierAndOverride(t *testing.T) {
+	data := []byte(testConfig + "service_tier='ultrafast'\nreasoning_effort='high'\n[services]\nbase_host='example.org'\n[limits]\nmax_model_requests=7\n")
+	for _, fork := range []bool{false, true} {
+		cfg, err := parseConfig(data, fork, launchModel)
+		if err != nil || cfg.tier != responses.Ultrafast {
+			t.Fatalf("configured tier %q, error %v", cfg.tier, err)
+		}
+		snapshot, err := cfg.agentConfig(data)
+		if err != nil || bytes.Contains(snapshot, []byte("service_tier")) {
+			t.Fatalf("tier must stay on the host: %v", err)
+		}
+		var settings map[string]map[string]any
+		if err := toml.Unmarshal(snapshot, &settings); err != nil ||
+			settings["models"]["default"].(map[string]any)["reasoning_effort"] != "high" ||
+			settings["services"]["base_host"] != "example.org" || settings["limits"]["max_model_requests"] != int64(7) {
+			t.Fatalf("unexpected snapshot %s: %v", snapshot, err)
+		}
+	}
+	t.Setenv(requestLimitEnv, "7")
+	for _, tier := range []responses.ServiceTier{responses.Standard, responses.Fast} {
+		l := Launcher{ServiceTier: &tier}
+		cfg, err := l.effectiveConfig(data, launchConfigCheck)
+		if err != nil || cfg.tier != tier {
+			t.Fatalf("CLI override lost: %q, %v", cfg.tier, err)
+		}
 	}
 }
 
@@ -96,23 +128,52 @@ func (a *account) Models(_ context.Context, token string) ([]responses.Model, er
 	if token != a.token {
 		return nil, errors.New("wrong catalog token")
 	}
-	return []responses.Model{{Slug: "selected"}}, nil
+	return []responses.Model{
+		{Slug: "selected", AdditionalSpeedTiers: []string{"fast", "ultrafast"}},
+		{Slug: "basic"},
+	}, nil
 }
 
-func (a *account) Complete(_ context.Context, token, model string, data []byte) ([]byte, error) {
+func (a *account) Complete(_ context.Context, token, model string, tier responses.ServiceTier, data []byte) ([]byte, error) {
 	if token != a.token || model != "selected" {
 		return nil, errors.New("wrong model or stale token")
 	}
-	return data, nil
+	return append([]byte(tier), data...), nil
+}
+
+func TestBindSpeedToProfileAndResumeRoute(t *testing.T) {
+	a := &account{"original", "first"}
+	var log bytes.Buffer
+	l := Launcher{Profile: "lab", Profiles: a, Provider: a, Stderr: &log}
+	if _, complete, err := l.bind(t.Context(), "basic", responses.Fast); err == nil || complete != nil || log.Len() != 0 {
+		t.Fatal("bound an unadvertised tier")
+	}
+	for tier, route := range map[responses.ServiceTier]string{
+		responses.Standard: "original", responses.Fast: "original_fast", responses.Ultrafast: "original_ultrafast",
+	} {
+		log.Reset()
+		id, complete, err := l.bind(t.Context(), "selected", tier)
+		if err != nil || id != route {
+			t.Fatalf("unexpected relay route %q: %v", id, err)
+		}
+		if tier != responses.Standard && !strings.Contains(log.String(), tier.Name()) {
+			t.Fatal("no usage notice for accelerated speed")
+		}
+		a.token += "-rotated"
+		reply, err := complete(t.Context(), nil)
+		if err != nil || string(reply) != string(tier) {
+			t.Fatalf("lost bound tier after token refresh: %s, %v", reply, err)
+		}
+	}
 }
 
 func TestBindingRotatesTokensButPinsRegistrationAndModel(t *testing.T) {
 	a := &account{"original", "first"}
 	l := Launcher{Profile: "lab", Profiles: a, Provider: a, Stderr: io.Discard}
-	if _, _, err := l.bind(t.Context(), "missing"); err == nil {
+	if _, _, err := l.bind(t.Context(), "missing", responses.Standard); err == nil {
 		t.Fatal("unavailable model accepted")
 	}
-	id, complete, err := l.bind(t.Context(), "selected")
+	id, complete, err := l.bind(t.Context(), "selected", responses.Standard)
 	if err != nil || id != "original" {
 		t.Fatal(err)
 	}
@@ -132,7 +193,7 @@ func TestBindingRequiresUsageAnnouncement(t *testing.T) {
 	_ = reader.Close()
 	defer func() { _ = writer.Close() }()
 	l := Launcher{Profile: "lab", Profiles: a, Provider: a, Stderr: writer}
-	if _, complete, err := l.bind(t.Context(), "selected"); !errors.Is(err, io.ErrClosedPipe) || complete != nil {
+	if _, complete, err := l.bind(t.Context(), "selected", responses.Standard); !errors.Is(err, io.ErrClosedPipe) || complete != nil {
 		t.Fatalf("bound a model after a failed usage announcement: %v", err)
 	}
 }

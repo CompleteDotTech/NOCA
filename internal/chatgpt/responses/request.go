@@ -26,7 +26,7 @@ func requestTooLarge() *Error {
 	return &Error{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large"}
 }
 
-func translate(body []byte, model string) ([]byte, toolSet, error) {
+func translate(body []byte, model string, tier ServiceTier) ([]byte, toolSet, error) {
 	if len(body) > MaxRequestBytes {
 		return nil, nil, requestTooLarge()
 	}
@@ -41,6 +41,15 @@ func translate(body []byte, model string) ([]byte, toolSet, error) {
 	}
 	if err := checkParams(request); err != nil {
 		return nil, nil, err
+	}
+	// Only the host can opt into additional plan usage. Reject agent-supplied
+	// service_tier above, then include the bound tier in the encoded size check.
+	switch tier {
+	case Standard:
+	case Fast, Ultrafast:
+		request["service_tier"] = tier
+	default:
+		return nil, nil, badRequest("unsupported_parameter", "service_tier")
 	}
 	tools := make(toolSet)
 	if err := tools.group(request); err != nil {

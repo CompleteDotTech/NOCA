@@ -5,6 +5,7 @@ package responses
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -77,8 +78,28 @@ func TestVisibleModels(t *testing.T) {
 		}
 	})
 	got, err := client.Models(t.Context(), "synthetic")
-	if err != nil || !reflect.DeepEqual(got, []Model{{"b", "Beta"}, {"a", "Alpha"}}) {
+	if err != nil || !reflect.DeepEqual(got, []Model{{Slug: "b", DisplayName: "Beta"}, {Slug: "a", DisplayName: "Alpha"}}) {
 		t.Fatalf("catalog %v, err %v", got, err)
+	}
+}
+
+func TestAccountSpeeds(t *testing.T) {
+	client := testClient(t, 200, `{"models":[
+		{"slug":"both","visibility":"list","service_tiers":[{"id":"priority"},{"id":"ultrafast"}]},
+		{"slug":"old","visibility":"list","additional_speed_tiers":["fast"]},
+		{"slug":"empty","visibility":"list","service_tiers":[],"additional_speed_tiers":["fast"]},
+		{"slug":"unknown","visibility":"list","service_tiers":[{"id":"other"}]},
+		{"slug":"basic","visibility":"list"}
+	]}`, "application/json", nil)
+	models, err := client.Models(t.Context(), "synthetic")
+	if err != nil || len(models) != 5 {
+		t.Fatalf("unexpected catalog %v, %v", models, err)
+	}
+	for _, m := range models {
+		if !m.Supports(Standard) || m.Supports(Fast) != (m.Slug == "both" || m.Slug == "old") ||
+			m.Supports(Ultrafast) != (m.Slug == "both") || m.Supports("other") {
+			t.Errorf("wrong speeds for %q", m.Slug)
+		}
 	}
 }
 
@@ -125,15 +146,51 @@ func TestCompleteBuffersFinalResponse(t *testing.T) {
 			}
 		}
 	})
-	got, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+	got, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(requestJSON))
 	if err != nil || string(got) != completed {
 		t.Fatalf("completed response or usage lost: %v, %s", err, got)
 	}
 }
 
+func TestHostSelectsServiceTier(t *testing.T) {
+	for tier, wire := range map[ServiceTier]string{Standard: "", Fast: "priority", Ultrafast: "ultrafast"} {
+		t.Run(tier.Name(), func(t *testing.T) {
+			client := testClient(t, 200, completion(completed), "text/event-stream", func(req *http.Request) {
+				var payload object
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				got, set := payload["service_tier"]
+				if set != (wire != "") || (set && got != wire) {
+					t.Fatalf("service_tier = %v, want %q", got, wire)
+				}
+			})
+			if _, err := client.Complete(t.Context(), "synthetic", "test", tier, []byte(requestJSON)); err != nil {
+				t.Fatal(err)
+			}
+			// Even a matching value is not an agent-controlled option.
+			injected := strings.Replace(requestJSON, `"store":false`, `"service_tier":"ultrafast"`, 1)
+			_, err := client.Complete(t.Context(), "synthetic", "test", tier, []byte(injected))
+			var detail *Error
+			if !errors.As(err, &detail) || detail.Code != "unsupported_parameter" || detail.Param != "service_tier" {
+				t.Errorf("agent-supplied speed was not rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestServiceTierRejectionDoesNotRetry(t *testing.T) {
+	client := testClient(t, 400, `{"error":{"code":"subscription_sharing_unsupported_capability","param":"service_tier"}}`, "application/json", nil)
+	_, err := client.Complete(t.Context(), "synthetic", "test", Fast, []byte(requestJSON))
+	var detail *Error
+	if !errors.As(err, &detail) || detail.Status != 400 || detail.Param != "service_tier" {
+		t.Fatalf("lost tier rejection: %v", err)
+	}
+}
+
 func TestMissingStreamContentType(t *testing.T) {
 	client := testClient(t, 200, completion(completed), "", nil)
-	got, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+	got, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(requestJSON))
 	if err != nil || string(got) != completed {
 		t.Fatalf("valid event stream without Content-Type: %v", err)
 	}
@@ -143,7 +200,7 @@ func TestMissingStreamContentType(t *testing.T) {
 		{"application/json", completion(completed)},
 	} {
 		client := testClient(t, 200, tc.body, tc.media, nil)
-		if data, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON)); err == nil || data != nil {
+		if data, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(requestJSON)); err == nil || data != nil {
 			t.Error("accepted incomplete or non-streaming input")
 		}
 	}
@@ -166,7 +223,7 @@ func TestRejectBeforeInference(t *testing.T) {
 		strings.Replace(requestJSON, `"required"`, `{"type":"function","name":"unknown"}`, 1),
 		`{"model":"test","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"mcp","name":"test"}]}]}`,
 	} {
-		if _, err := client.Complete(t.Context(), "synthetic", "test", []byte(payload)); err == nil {
+		if _, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(payload)); err == nil {
 			t.Errorf("accepted invalid payload %s", payload)
 		}
 	}
@@ -177,7 +234,7 @@ func TestLocalDeferredTool(t *testing.T) {
 		{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"mcp_weather"}]},
 		{"type":"function_call","name":"mcp_weather","call_id":"cx","arguments":"{}"}
 	]}`
-	got, tools, err := translate([]byte(body), "test")
+	got, tools, err := translate([]byte(body), "test", Standard)
 	if err != nil || tools["mcp_weather"] != "mcp_weather" || !bytes.Contains(got, []byte(`"namespace":"mcp_weather"`)) {
 		t.Fatalf("local tool namespace lost: %v, %s", err, got)
 	}
@@ -199,7 +256,7 @@ func TestSafeProviderFailures(t *testing.T) {
 		{200, `data: {"type":"error","code":"subscription_sharing_usage_unavailable"}` + "\n\n", Error{Status: 503, Code: "subscription_sharing_usage_unavailable"}},
 	} {
 		client := testClient(t, tc.status, tc.body, "text/event-stream", nil)
-		got, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+		got, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(requestJSON))
 		var failure *Error
 		tc.want.RequestID = "req_123"
 		if got != nil || !errors.As(err, &failure) || *failure != tc.want {
@@ -231,7 +288,7 @@ func TestInferenceTransportFailure(t *testing.T) {
 				}
 				return nil, tc.cause
 			})
-			data, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+			data, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(requestJSON))
 			var failure *Error
 			if data != nil || !errors.As(err, &failure) || failure.Code != tc.want {
 				t.Fatalf("got data %s, error %v, want %s", data, err, tc.want)
@@ -276,7 +333,7 @@ func TestRetryAfterSeconds(t *testing.T) {
 				Body:       http.NoBody,
 			}, nil
 		})
-		_, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+		_, err := client.Complete(t.Context(), "synthetic", "test", Standard, []byte(requestJSON))
 		var failure *Error
 		if !errors.As(err, &failure) || failure.RetryAfterSeconds != tc.want {
 			t.Errorf("Retry-After %q: got %#v, want %d seconds", tc.values, err, tc.want)
@@ -295,7 +352,7 @@ func TestRequestDeadline(t *testing.T) {
 		client := testClient(t, 200, completion(completed), "", func(r *http.Request) {
 			deadline, _ = r.Context().Deadline()
 		})
-		if _, err := client.Complete(ctx, "synthetic", "test", []byte(requestJSON)); err != nil {
+		if _, err := client.Complete(ctx, "synthetic", "test", Standard, []byte(requestJSON)); err != nil {
 			t.Fatal(err)
 		}
 		if want, ok := ctx.Deadline(); ok {
@@ -338,7 +395,7 @@ func TestDeadlinePropagates(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 0)
 	defer cancel()
-	_, err := client.Complete(ctx, "synthetic", "test", []byte(requestJSON))
+	_, err := client.Complete(ctx, "synthetic", "test", Standard, []byte(requestJSON))
 	var failure *Error
 	if !errors.As(err, &failure) || failure.Status != 504 {
 		t.Fatalf("expected timeout, got %#v", err)

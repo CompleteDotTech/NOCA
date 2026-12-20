@@ -169,9 +169,15 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 	return nil, withResponseHeaders(resp, detail.Error.failure(status))
 }
 
+type CatalogTier struct {
+	ID string `json:"id"`
+}
+
 type Model struct {
-	Slug        string `json:"slug"`
-	DisplayName string `json:"display_name"`
+	Slug                 string        `json:"slug"`
+	DisplayName          string        `json:"display_name"`
+	ServiceTiers         []CatalogTier `json:"service_tiers"`
+	AdditionalSpeedTiers []string      `json:"additional_speed_tiers"`
 }
 
 // Models returns visible entries in the account's own catalog order.
@@ -207,10 +213,10 @@ func (c *Client) Models(ctx context.Context, token string) ([]Model, error) {
 }
 
 // Complete makes one inference attempt. Only a complete final response reaches NOCA.
-func (c *Client) Complete(ctx context.Context, token, model string, body []byte) ([]byte, error) {
+func (c *Client) Complete(ctx context.Context, token, model string, tier ServiceTier, body []byte) ([]byte, error) {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
-	payload, tools, err := translate(body, model)
+	payload, tools, err := translate(body, model, tier)
 	if err != nil {
 		return nil, err
 	}

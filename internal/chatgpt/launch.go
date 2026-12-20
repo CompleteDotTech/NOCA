@@ -32,7 +32,7 @@ const (
 
 type modelAPI interface {
 	Models(context.Context, string) ([]responses.Model, error)
-	Complete(context.Context, string, string, []byte) ([]byte, error)
+	Complete(context.Context, string, string, responses.ServiceTier, []byte) ([]byte, error)
 }
 
 type profileStore interface {
@@ -44,6 +44,7 @@ type profileStore interface {
 // argument list. ForkImage opts in to recovery support in a locally built image.
 type Launcher struct {
 	ConfigDir, Profile, ForkImage, Volume string
+	ServiceTier                           *responses.ServiceTier
 	LocalTerminalPort                     int
 	Profiles                              profileStore
 	Provider                              modelAPI
@@ -51,6 +52,7 @@ type Launcher struct {
 }
 
 type config struct {
+	tier     responses.ServiceTier
 	StateDir string                    `toml:"state_dir"`
 	Models   map[string]map[string]any `toml:"models"`
 	Limits   struct {
@@ -102,6 +104,9 @@ func (l *Launcher) effectiveConfig(data []byte, mode launchMode) (config, error)
 	if err != nil {
 		return c, err
 	}
+	if l.ServiceTier != nil {
+		c.tier = *l.ServiceTier
+	}
 	if raw, set := os.LookupEnv(requestLimitEnv); set {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 1 {
@@ -114,7 +119,7 @@ func (l *Launcher) effectiveConfig(data []byte, mode launchMode) (config, error)
 	return c, nil
 }
 
-func (c config) validateModel(mode launchMode) error {
+func (c *config) validateModel(mode launchMode) error {
 	if len(c.Models) == 0 && (mode == launchController || mode == launchConfig) {
 		return nil
 	}
@@ -126,6 +131,13 @@ func (c config) validateModel(mode launchMode) error {
 	for field := range model {
 		switch field {
 		case "model", "api", "reasoning_effort", "schema_compatibility", "context_window":
+		case "service_tier":
+			raw, _ := model[field].(string)
+			tier, err := responses.ParseServiceTier(raw)
+			if err != nil {
+				return err
+			}
+			c.tier = tier
 		default:
 			return errors.New("unsupported model setting in chatgpt.toml (the launcher supplies the URL and credentials)")
 		}
@@ -133,9 +145,33 @@ func (c config) validateModel(mode launchMode) error {
 	return nil
 }
 
+// Both agent images reject host-only options. Preserve the original snapshot
+// byte-for-byte unless a tier was supplied, and retain all other TOML fields
+// (including those validated only by the agent).
+func (c config) agentConfig(data []byte) ([]byte, error) {
+	if _, set := c.Models["default"]["service_tier"]; !set {
+		return data, nil
+	}
+	var doc map[string]any
+	if err := toml.Unmarshal(data, &doc); err != nil {
+		return nil, errors.New("invalid chatgpt.toml")
+	}
+	models, _ := doc["models"].(map[string]any)
+	model, _ := models["default"].(map[string]any)
+	if model == nil {
+		return nil, errors.New("expected [models.default] in chatgpt.toml")
+	}
+	delete(model, "service_tier")
+	snapshot, err := toml.Marshal(doc)
+	if err != nil {
+		return nil, errors.New("cannot prepare agent configuration from chatgpt.toml")
+	}
+	return snapshot, nil
+}
+
 // Bind the model and the verified registration once. Refreshes can rotate the
 // session during a long task without switching which account pays for it.
-func (l *Launcher) bind(ctx context.Context, model string) (string, completeFunc, error) {
+func (l *Launcher) bind(ctx context.Context, model string, tier responses.ServiceTier) (string, completeFunc, error) {
 	state, err := l.Profiles.Status(ctx, l.Profile)
 	if err != nil {
 		return "", nil, err
@@ -153,23 +189,39 @@ func (l *Launcher) bind(ctx context.Context, model string) (string, completeFunc
 	if err != nil {
 		return "", nil, err
 	}
-	if !slices.ContainsFunc(models, func(m responses.Model) bool { return m.Slug == model }) {
+	index := slices.IndexFunc(models, func(m responses.Model) bool { return m.Slug == model })
+	if index < 0 {
 		return "", nil, errors.New("model unavailable on the selected ChatGPT profile. Run noca-chatgpt models for this profile")
 	}
-	if _, err := fmt.Fprintf(l.Stderr, "Using ChatGPT plan for profile %s. Manage usage at %s\n", l.Profile, UsageURL); err != nil {
+	if !models[index].Supports(tier) {
+		return "", nil, errors.New("speed unavailable for this model on the selected ChatGPT profile. Run noca-chatgpt models for this profile")
+	}
+	// The agent fingerprints the relay URL on resume. Preserve existing paths
+	// for Standard and never change the registration used for token rotation.
+	route := state.ID
+	notice := ""
+	if tier != responses.Standard {
+		route += "_" + tier.Name()
+		notice = " Requesting " + tier.Name() + " speed, which can use more of your plan."
+	}
+	if _, err := fmt.Fprintf(l.Stderr, "Using ChatGPT plan for profile %s.%s Manage usage at %s\n", l.Profile, notice, UsageURL); err != nil {
 		return "", nil, err
 	}
-	return state.ID, func(ctx context.Context, body []byte) ([]byte, error) {
+	return route, func(ctx context.Context, body []byte) ([]byte, error) {
 		current, err := access(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return l.Provider.Complete(ctx, current, model, body)
+		return l.Provider.Complete(ctx, current, model, tier, body)
 	}, nil
 }
 
 func (l *Launcher) LiveCheck(ctx context.Context, model string) error {
-	_, complete, err := l.bind(ctx, model)
+	tier := responses.Standard
+	if l.ServiceTier != nil {
+		tier = *l.ServiceTier
+	}
+	_, complete, err := l.bind(ctx, model, tier)
 	if err != nil {
 		return err
 	}
@@ -292,6 +344,15 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string, 
 	if err != nil {
 		return err
 	}
+	data, err = cfg.agentConfig(data)
+	if err != nil {
+		return err
+	}
+	if (mode == launchConfig || mode == launchConfigCheck) && len(cfg.Models) != 0 {
+		if _, err := fmt.Fprintf(l.Stderr, "ChatGPT speed %s (offline configuration)\n", cfg.tier.Name()); err != nil {
+			return err
+		}
+	}
 	if err = os.WriteFile(filepath.Join(dir, agentConfigName), data, 0600); err != nil {
 		return err
 	}
@@ -328,7 +389,7 @@ func (l *Launcher) withModel(ctx context.Context, args []string, image string, c
 	key := "offline"
 	if snapshot.mode == launchModel {
 		model := strings.TrimSpace(cfg.Models["default"]["model"].(string))
-		profile, complete, err := l.bind(ctx, model)
+		profile, complete, err := l.bind(ctx, model, cfg.tier)
 		if err != nil {
 			return err
 		}
