@@ -627,7 +627,7 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed["used_requests"], paused["used_requests"])
         self.assertEqual(self.actions, ["echo verified"])
 
-    async def test_sibling_approval_cannot_confirm_stale_chatgpt_step_observations(self):
+    async def _pause_with_sibling_approval(self):
         self.use_chatgpt_plan()
         self.plans[0]["steps"].append({"id": "b", "description": "Check website",
                                        "profile": "browser_use", "dependencies": []})
@@ -656,6 +656,10 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             paused = await asyncio.wait_for(runner.run("t", "Verify release", "parallel"), timeout=5)
         self.assertEqual(paused["status"], "paused")
         self.assertEqual(self.actions, ["echo verified"])
+        return paused
+
+    async def test_sibling_approval_cannot_confirm_stale_chatgpt_step_observations(self):
+        paused = await self._pause_with_sibling_approval()
         old = self.answer(paused, {"decision": "approve"})
         self.cwd = "/changed"
         resumed = await self.invoke(resume=True)
@@ -663,6 +667,23 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
         self.assertEqual(next(r["status"] for r in resumed["requests"] if r["id"] == old), "superseded")
         self.assertEqual(resumed["used_requests"], paused["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_chatgpt_pause_renews_approval_when_only_its_target_changed(self):
+        from unittest.mock import patch
+
+        paused = await self._pause_with_sibling_approval()
+        old = self.answer(paused, {"decision": "approve"})
+        fresh = {**paused["checkpoint"]["target"], "browser_use": "changed"}
+        with patch.object(Orchestrator, "_target_state", return_value=fresh):
+            renewed = await self.invoke(resume=True)
+        self.assertEqual(renewed["status"], "awaiting_input")
+        self.assertIsNone(renewed["checkpoint"]["recovery"])
+        self.assertNotIn("chatgpt_error", renewed["checkpoint"])
+        self.assertEqual(renewed["checkpoint"]["target"], fresh)
+        self.assertEqual(next(r["status"] for r in renewed["requests"] if r["id"] == old), "superseded")
+        self.assertTrue(any(r["status"] == "pending" and r["payload"].get("approvals") for r in renewed["requests"]))
+        self.assertEqual(renewed["used_requests"], paused["used_requests"])
         self.assertEqual(self.actions, ["echo verified"])
 
     async def test_stop_during_chatgpt_pause_takes_precedence(self):

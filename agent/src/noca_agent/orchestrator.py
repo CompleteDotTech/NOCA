@@ -241,6 +241,22 @@ class Orchestrator:
         except ServiceError:
             self.target = {}
 
+    def _chatgpt_recovery_reason(self, fresh: dict[str, str], active: set[str],
+                                 renew: list[ExecutionResult]) -> str | None:
+        """Decide whether a ChatGPT pause requires review beyond renewing individual approvals."""
+        if not self.chatgpt_error or not self.plan or (self.target and self.target == fresh):
+            return None
+
+        # A replan can reuse old evidence. Renewing one approval cannot validate
+        # another step's observations or task-wide preapproval.
+        siblings = active - {r.step_id for r in renew}
+        if not renew or self.approve_tools or any(
+            r.step_id in siblings and r.observations and self.target.get(r.profile) != fresh.get(r.profile)
+            for r in self.results.values()
+        ):
+            return "target_changed" if self.target else "target_snapshot_unavailable"
+        return None
+
     async def resume(self, task_id):
         state = self.store.read_task(task_id)
         checkpoint = state["checkpoint"]
@@ -355,17 +371,9 @@ class Orchestrator:
                      and requests.get(r.human_request.request_id, {}).get("status") in {"answered", "consumed"}
                      and requests[r.human_request.request_id]["response"].get("decision") == "approve"
                      and (not self.target or changed)]
-            if self.chatgpt_error and self.plan and (not self.target or changed):
-                # A replan can reuse old evidence. Renewing one approval cannot
-                # validate another step's observations or task-wide preapproval.
-                siblings = active - {r.step_id for r in renew}
-                if not renew or self.approve_tools or any(
-                    r.step_id in siblings and r.observations and self.target.get(r.profile) != fresh.get(r.profile)
-                    for r in self.results.values()
-                ):
-                    reason = "target_changed" if self.target else "target_snapshot_unavailable"
-                    await self._prepare_recovery(reason, [])
-                    return self._state()
+            if reason := self._chatgpt_recovery_reason(fresh, active, renew):
+                await self._prepare_recovery(reason, [])
+                return self._state()
             self.chatgpt_error = None
             if renew:
                 self.target = fresh
