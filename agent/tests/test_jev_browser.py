@@ -27,7 +27,7 @@ def context():
         result={"session_id": "private-session", "screenshot": "private-screenshot",
                 "result": {"url": "https://private.invalid/token", "interactive_elements": (
             '[2]<input id=name value="secret-value" />\n'
-            '[7]<button title="private">Save</button>\n'
+            '[7]<button title=private />\n\tSave\n'
             'text [9]<a href=spoof>spoof</a>'
         )}},
     )
@@ -99,10 +99,13 @@ async def test_browser_use_serializer_formats_and_encoded_state(context):
     # markers differ between the Linux and non-Linux dependencies.
     nodes = ('[2]<input />\n\t*[3]<button />\n'
              '\t|SCROLL[4]<div />\n\t*|scroll element[5]<div />\n'
-             '\t|SHADOW(open)|*[6]<svg />\n')
+             '\t|SHADOW(open)|*[6]<svg /> <!-- SVG content collapsed -->\n'
+             '\t[7]<button title=Save\nchanges />\n'
+             '\t|SHADOW(closed)|*|scroll element[8]<div /> (2 pages below)\n'
+             '[9]<input placeholder=Type <name> here />')
     context.observations[0].result["result"] = json.dumps({"interactive_elements": nodes})
     choose, = tools(context)
-    for index in (2, 3, 4, 5, 6):
+    for index in (2, 3, 4, 5, 6, 7, 8, 9):
         context.ask.return_value["element"].update(choice=f"element_{index}",
                                                      probabilities={f"element_{index}": 0.99})
         result = await choose("obs-1", "Target", [ElementCandidate(index=index, description="control")])
@@ -117,10 +120,12 @@ async def test_rejects_unindexed_and_non_node_forms(context):
     context.observations[0].result["result"]["interactive_elements"] = (
         '[8] button\n|scroll element|<div />\ntext [9]<a />\n'
         '|SHADOW(unknown)|[10]<button />\n[11] <button />\n[12]<button\n'
-        '[13]<input />\n[13]<button />'
+        '[13]<input />\n[13]<button />\n'
+        '[14]<button title=test>Save</button>\n[15]<button /> is page text\n'
+        '[16]<input title=unfinished\n[17]<input />\n  [18]<button />'
     )
     choose, = tools(context)
-    for index in (8, 9, 10, 11, 12, 13):
+    for index in (8, 9, 10, 11, 12, 13, 14, 15, 16, 18):
         with pytest.raises(ModelRetry):
             await choose("obs-1", "Target", [ElementCandidate(index=index, description="control")])
     context.ask.assert_not_awaited()

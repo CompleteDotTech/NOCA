@@ -23,9 +23,12 @@ class ElementCandidate(BaseModel):
 # shadow hosts and interactive scroll containers. The representation also
 # contains unescaped page text, so matching this syntax is only best effort.
 _INDEX = re.compile(
-    r"^[\t ]*(?:\|SHADOW\((?:open|closed)\)\|)?\*?"
+    r"^\t*(?:\|SHADOW\((?:open|closed)\)\|)?\*?"
     r"(?:\|SCROLL|\|scroll element)?\[(0|[1-9][0-9]{0,9})\]"
-    r"<[a-zA-Z][\w:-]*(?:[ \t][^\r\n>]*)?/?>", re.MULTILINE,
+    # Both serializers close every node with " />". Attribute values may
+    # contain newlines. Stop continuations before another node's opening tag.
+    r"<[a-zA-Z][\w:.-]*(?: [\w:-]+=[^\n]*(?:\n[^<]*)?)? />"
+    r"(?: <!-- SVG content collapsed -->| \([^()\r\n]*\))?\r?$", re.MULTILINE,
 )
 _MAX_STATE_CHARS = 1_000_000
 # These operations query browser session metadata without touching its DOM snapshot.
