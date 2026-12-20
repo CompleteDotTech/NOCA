@@ -51,12 +51,15 @@ async def test_locates_original_capture_and_batches_questions():
     assert result["box"] == {"left": 20, "top": 20, "right": 100, "bottom": 60}
     assert result["space"] == "capture_px"
     assert result["state_id"] == "state-1" and result["source_observation"] == "obs-1"
+    assert result["source_artifact_index"] == 0
     args, kwargs = ctx.ask.call_args
     assert set(args[1]) == {"present", "unique", "box"}
     assert args[0] == {"target": "Save button"}
     assert kwargs["images"] == {"screen": ctx.image("obs-1", 0)}
-    obs.result = {"observation": obs.result, "parser": {}}
-    assert (await locate("obs-1", "Save"))["status"] == "located"
+    original = obs.result
+    for extra in ({"parser": {"state_id": "parser-state"}}, {"parser_error": "timeout"}):
+        obs.result = {"observation": original, **extra}
+        assert await locate("obs-1", "Save button") == result
 
 
 @run_async
@@ -87,6 +90,7 @@ async def test_uncertain_absent_ambiguous_or_empty_box_abstains():
     ctx.ask.return_value = None
     result = await locate("obs-1", "Save")
     assert result["status"] == "unknown"
+    assert result["source_observation"] == "obs-1" and result["source_artifact_index"] == 0
     assert "box" not in result and "state_id" not in result
 
 

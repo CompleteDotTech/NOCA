@@ -70,7 +70,8 @@ def tools(ctx) -> list:
             },
             images={"screen": image},
         )
-        fallback = {"status": "unknown", "source_observation": observation_id,
+        source = {"source_observation": observation_id, "source_artifact_index": 0}
+        fallback = {"status": "unknown", **source,
                     "note": "Unable to locate a unique target confidently. Inspect or refresh the screenshot."}
         if answers is None:
             return fallback
@@ -80,7 +81,7 @@ def tools(ctx) -> list:
                 or box_answer["confidence"] < ctx.threshold
                 or box["left"] >= box["right"] or box["top"] >= box["bottom"]):
             return fallback
-        return {"status": "located", "source_observation": observation_id, "state_id": state_id,
+        return {"status": "located", **source, "state_id": state_id,
                 "space": "capture_px", "box": {"left": box["left"] * width,
                 "top": box["top"] * height, "right": box["right"] * width,
                 "bottom": box["bottom"] * height},
