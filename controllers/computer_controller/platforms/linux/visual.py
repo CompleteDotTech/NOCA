@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Protocol
 
 from computer_controller.contracts.adapters import (
@@ -62,10 +61,15 @@ from computer_controller.core.physical_input import (
     HeldInputInventory,
     PhysicalInputSession,
 )
-from computer_controller.platforms.linux.x11 import (
+from computer_controller.platforms.linux.native import (
+    LinuxNativeError,
     NativeRect,
     NativeRoot,
     NativeScreenGeometry,
+    _timestamp,
+    focus_identity as _focus_identity,
+)
+from computer_controller.platforms.linux.x11 import (
     X11CoordinateTransform,
     X11Unavailable,
     X11VisualNative,
@@ -309,18 +313,6 @@ class XTestInputExecutor:
         return session.release(absolute_deadline_monotonic_ns)
 
 
-def _focus_identity(root: NativeRoot) -> str:
-    return f"{root.surface_identity}|{root.pid}|{root.process_generation}|{root.provider_identity}"
-
-
-def _timestamp() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
-
-
 class LinuxVisualAdapter:
     """Adapt supported Linux X11 facts to the frozen P1-06 protocol."""
 
@@ -410,7 +402,7 @@ class LinuxVisualAdapter:
                 expected_pid=expected_pid,
                 expected_process_generation=expected_process_generation,
             )
-        except X11Unavailable as exc:
+        except LinuxNativeError as exc:
             # A minimised or unmapped window exists but has no pixels to capture.
             if exc.reason in {"capture_bounds_outside_root", "root_not_visible"}:
                 raise VisualCaptureError("The root has no visible screen area.") from exc
@@ -1021,7 +1013,7 @@ def _normalized_keys(request: AdapterKeyboardRequest) -> list[str]:
 
 
 def _exception_category(exc: Exception) -> str:
-    if isinstance(exc, X11Unavailable):
+    if isinstance(exc, LinuxNativeError):
         return exc.reason[:128]
     name = type(exc).__name__
     safe = "".join(character if character.isalnum() else "_" for character in name)
