@@ -176,6 +176,24 @@ def test_normalization_rejects_apng_and_rotates_exif():
     assert run(handler, {}, {"q": {"type": "noul"}}, images={"screen": raw.getvalue()})[1:] == (9, 3)
 
 
+@pytest.mark.parametrize("transparent", [None, 32768])
+def test_preparation_preserves_grayscale_range_and_exact_transparency(transparent):
+    raw = BytesIO()
+    with Image.new("I;16", (400, 300)) as image16:
+        image16.putpixel((1, 0), 32768)
+        image16.putpixel((2, 0), 32769)
+        image16.putpixel((3, 0), 65535)
+        image16.save(raw, "PNG", transparency=transparent)
+
+    with Image.open(BytesIO(jev_client._prepare_image(raw.getvalue()))) as prepared:
+        assert prepared.mode == ("RGB" if transparent is None else "RGBA")
+        with prepared.convert("RGBA") as pixels:
+            assert pixels.getpixel((0, 0)) == (0, 0, 0, 255)
+            assert pixels.getpixel((1, 0)) == (128, 128, 128, 255 if transparent is None else 0)
+            assert pixels.getpixel((2, 0)) == (128, 128, 128, 255)
+            assert pixels.getpixel((3, 0)) == (255, 255, 255, 255)
+
+
 def test_rejects_compressed_or_ambiguous_responses():
     questions = {"q": {"type": "noul"}}
     answer = (b'{"model":"jev-1.16.0","answers":{"q":{"type":"noul","noul":0.2,"noul":0.95}},'

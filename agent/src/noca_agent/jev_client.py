@@ -51,6 +51,24 @@ def validate_image(raw: bytes) -> None:
     _open_image(raw).close()
 
 
+def image_pixels(image: Image.Image) -> Image.Image:
+    """Normalize decoded PNG or JPEG pixels to RGB or RGBA for Jev."""
+    if image.mode != "I;16":
+        return image.convert("RGBA" if image.has_transparency_data else "RGB")
+
+    # Pillow clips 16-bit grayscale at 255 when converting directly to RGB.
+    with image.point(lambda value: value / 257 + 0.5) as scaled:
+        scaled.info.pop("transparency", None)
+        pixels = scaled.convert("RGB")
+    if image.has_transparency_data:
+        # Match the original sample before rounding it down to eight bits.
+        opacity = [255] * 65536
+        opacity[image.info["transparency"]] = 0
+        with image.convert("I") as samples, samples.point(opacity, mode="L") as alpha:
+            pixels.putalpha(alpha)
+    return pixels
+
+
 def _prepare_image(raw: bytes) -> bytes:
     with _open_image(raw) as image:
         width, height = image.size
@@ -63,8 +81,7 @@ def _prepare_image(raw: bytes) -> bytes:
                 min(1568, max(280, round(height * scale))))
         # Normalize before resizing so packed, palette and high-bit-depth inputs
         # also use the requested resampling filter.
-        mode = "RGBA" if image.has_transparency_data else "RGB"
-        with image.convert(mode) as pixels, BytesIO() as output:
+        with image_pixels(image) as pixels, BytesIO() as output:
             pixels.info.clear()
             if size == pixels.size:
                 pixels.save(output, format="PNG")
