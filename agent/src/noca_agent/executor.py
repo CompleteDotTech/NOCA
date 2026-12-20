@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from contextlib import asynccontextmanager
 from collections.abc import Callable
 from copy import deepcopy
@@ -251,6 +252,7 @@ class Observation:
     artifacts: list[str] = field(default_factory=list)
     arguments: dict[str, Any] | None = None
     artifact_media_types: dict[str, str] = field(default_factory=dict)
+    artifact_sha256: dict[str, str] = field(default_factory=dict)
 
     def artifact_media_type(self, path: str) -> str | None:
         # Older saved observations contain paths only; their suffixes retain the type.
@@ -577,6 +579,7 @@ class _RunHooks(AuditHooks):
         observation_id = "obs-" + uuid4().hex
         artifact_paths = []
         artifact_media_types = {}
+        artifact_sha256 = {}
         images = []
 
         def extract(value):
@@ -588,6 +591,10 @@ class _RunHooks(AuditHooks):
                 images.append(value)
                 artifact_paths.append(str(path))
                 artifact_media_types[str(path)] = value.media_type
+                # Browser captures do not carry the computer controller's digest.
+                # Bind the original bytes to the saved observation before reuse.
+                if call.tool_name == "browser" and value.media_type in {"image/png", "image/jpeg"}:
+                    artifact_sha256[str(path)] = hashlib.sha256(value.data).hexdigest()
                 return {"artifact": str(path), "media_type": value.media_type}
             if isinstance(value, dict):
                 cleaned = {}
@@ -636,7 +643,8 @@ class _RunHooks(AuditHooks):
             self.observations.append(
                 Observation(
                     observation_id, call.tool_name, call.tool_call_id, retained, artifact_paths,
-                    arguments=observation_arguments(call.tool_name, args), artifact_media_types=artifact_media_types
+                    arguments=observation_arguments(call.tool_name, args), artifact_media_types=artifact_media_types,
+                    artifact_sha256=artifact_sha256,
                 )
             )
             if read_only_call(call.tool_name, args):
@@ -646,7 +654,8 @@ class _RunHooks(AuditHooks):
             raise ServiceError(code) from None
         self.observations.append(
             Observation(observation_id, call.tool_name, call.tool_call_id, cleaned, artifact_paths,
-                        arguments=observation_arguments(call.tool_name, args), artifact_media_types=artifact_media_types)
+                        arguments=observation_arguments(call.tool_name, args), artifact_media_types=artifact_media_types,
+                        artifact_sha256=artifact_sha256)
         )
         self.emit("tool_finished", call_id=call.tool_call_id, tool=call.tool_name,
                   result=cleaned, artifacts=artifact_paths, artifact_media_types=artifact_media_types)

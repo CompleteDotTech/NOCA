@@ -89,8 +89,19 @@ def without_length_limits(schema):
 
 class FlatActionSchema(AbstractCapability):
     async def prepare_tools(self, ctx, tool_defs):
-        return [replace(t, parameters_json_schema=without_length_limits(flatten_actions(t.parameters_json_schema)))
-                if t.name == "computer_action" else t for t in tool_defs]
+        prepared = []
+        for tool in tool_defs:
+            if tool.name == "computer_action":
+                schema = flatten_actions(tool.parameters_json_schema)
+            elif tool.name.startswith("jev_"):
+                # Preserve nested constraints for local validation while advertising
+                # only the subset accepted by Gemini's OpenAI-compatible gateway.
+                schema = tool.parameters_json_schema
+            else:
+                prepared.append(tool)
+                continue
+            prepared.append(replace(tool, parameters_json_schema=without_length_limits(schema)))
+        return prepared
 
     async def before_tool_validate(self, ctx, *, call, tool_def, args):
         if call.tool_name != "computer_action":
