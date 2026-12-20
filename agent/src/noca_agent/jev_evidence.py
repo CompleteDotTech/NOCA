@@ -8,6 +8,8 @@ from typing import Annotated
 from pydantic import Field
 from pydantic_ai import ModelRetry
 
+from .jev_client import confidently_negative
+
 
 _MAX_REQUIREMENTS = 8
 _MAX_REQUIREMENT_LENGTH = 300
@@ -59,7 +61,7 @@ def tools(ctx) -> list:
                 probability = answers[f"item_{i}"]["noul"]
                 if probability >= ctx.threshold:
                     status = "supported"
-                elif 1 - probability >= ctx.threshold:
+                elif confidently_negative(probability, ctx.threshold):
                     status = "missing"
             items.append({"requirement_index": i, "status": status})
         return {"observation_id": observation_id, "artifact_index": artifact_index, "items": items}
