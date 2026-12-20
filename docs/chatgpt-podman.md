@@ -83,9 +83,9 @@ model_retries = 0
 
 - With a private CA, put `service-ca.pem` beside the TOML file and add `ca_file = "/config/service-ca.pem"` under `[services]`. The helper mounts a read-only copy. The target must be reachable from the container. Its default HTTPS ports are 8000, 8001 and 8002.
 - For an authenticated target, supply `NOCA_AGENT_SERVICES__AUTH_TOKEN` in the host environment of each command that needs it. The helper passes a private temporary file to Podman. Keep controller secrets out of the TOML and command line.
-- For an HTTPS terminal controller bound to the Podman host's loopback address, add `--local-terminal-port 18543` before `--`, replacing 18543 with its actual port. This overrides only the terminal URL and explicitly maps that port with pasta. The certificate must cover `127.0.0.1`. Reserve 18427 for the model relay. The controller still needs authentication. Offline config checks never open a port.
+- For an HTTPS terminal controller bound to the Podman host's loopback address, add `--local-terminal-port 18543` before `--`, replacing 18543 with its actual decimal port. This overrides only the terminal URL and maps that port with pasta. Omit the flag to use the configured target. Zero is invalid and port 18427 is reserved for the model relay. The certificate must cover `127.0.0.1`. The controller still needs authentication. Offline config checks never open a port.
 - All roles use the same model. The helper provides its relay URL and key file. Omit role overrides, provider credentials, sampling parameters and output token limits. See [agent settings](../agent/docs/configuration.md) for the remaining controls.
-- Without explicit limits the launcher sets a 64-request budget and the agent defaults to a 60-second request timeout. The relay also bounds requests per launch. It counts retries and uses a shorter upstream deadline. A request count does not cap the number of tokens used.
+- Without explicit limits the launcher sets a 64-request budget and the agent defaults to a 60-second request timeout. Set `NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS` to a positive integer to override the TOML budget for both the agent and the relay. The relay counts retries per launch and uses a shorter upstream deadline. The agent reserves a prediction before summarizing long histories so it can recover after a crash. If summarization is interrupted, that reservation still counts. A request count does not cap the number of tokens used.
 
 ## Run and inspect a task
 
@@ -133,11 +133,22 @@ noca-chatgpt agent --profile lab --fork-image "${image_id:?build the fork image 
   --volume noca-pilot -- config --check
 ```
 
-For other architectures or changed dependencies, follow the [full container build](../agent/docs/container-publishing.md#build-export-and-release-checks). It requires an NGC account with access to NVIDIA's container registry.
+For other architectures or changed dependencies, follow the [full container build](../agent/docs/container-publishing.md#build-export-and-release-checks). It requires an NGC account with access to NVIDIA's container registry. Build for the architecture of the Podman host. If you built `noca-agent:review` in Docker on the same machine, import it as the user who runs rootless Podman and get its local ID.
 
-With the fork image, the agent pauses on plan errors and incomplete streams. It saves a bounded reason in `data.checkpoint.chatgpt_error`. Only transient errors before generation are eligible for the configured retries. Check [ChatGPT usage and app limits](https://chatgpt.com/settings/usage) or sign in again under the original profile, then resume. Each attempt counts toward the task's request limit. Resuming preserves that limit. If the task has exhausted it, inspect prior effects before starting another task.
+```sh
+image_id=$(
+  set -eu
+  docker image tag noca-agent:review localhost/noca-agent:review
+  docker save localhost/noca-agent:review | podman load >&2
+  podman image inspect --format '{{.Id}}' localhost/noca-agent:review
+)
+noca-chatgpt agent --profile lab --fork-image "${image_id:?import the fork image first}" \
+  --volume noca-pilot -- config --check
+```
 
-The agent preserves approvals and recorded effects. If it cannot verify the target or an action's outcome, review the recovery request before continuing. The fork trims older screenshots above 16 MiB of raw image history while keeping the latest exchange intact. A request that still exceeds 25 MiB after encoding pauses with `request_too_large`.
+With the fork image, the agent pauses on plan errors and incomplete streams. It saves a bounded reason in `data.checkpoint.chatgpt_error`. It retries eligible transient errors within the configured budget. If a connection drops while sending the request or reading the reply, the agent pauses because the provider may already have completed the work. Check [ChatGPT usage and app limits](https://chatgpt.com/settings/usage) or sign in again under the original profile, then resume. Each attempt counts toward the task's request limit. Resuming preserves that limit. If the task has exhausted it, inspect prior effects before starting another task.
+
+The agent preserves approvals and recorded effects. If it cannot verify the target or an action's outcome, review the recovery request before continuing. The fork trims older screenshots above 16 MiB of raw image history while keeping the latest exchange intact. Final assessment also budgets 16 MiB for screenshots, prioritizes recent evidence and labels any omitted images. The original evidence stays on the state volume. A request that still exceeds 25 MiB after encoding pauses with `request_too_large`.
 
 ## Data and sign-out
 
