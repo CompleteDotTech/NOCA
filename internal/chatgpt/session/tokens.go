@@ -79,8 +79,10 @@ func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) 
 		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	// A gateway can lose the response after the provider rotated the token.
-	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+	// A gateway may lose a replacement grant. An unexpected 2xx can
+	// likewise mean rotation succeeded without a usable token response.
+	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout ||
+		(resp.StatusCode > http.StatusOK && resp.StatusCode < http.StatusMultipleChoices) {
 		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
@@ -112,6 +114,9 @@ func tokenFailure(body []byte) *exchangeFailure {
 	switch rejection.Error {
 	case "invalid_client":
 		return &exchangeFailure{refreshClientRejected, errClientRejected}
+	case "invalid_scope", "unauthorized_client", "unsupported_grant_type":
+		err := fmt.Errorf("ChatGPT rejected the OAuth request (%s). Check the OAuth client configuration, then %w", rejection.Error, ErrLoginRequired)
+		return &exchangeFailure{refreshClientRejected, err}
 	case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
 		"refresh_token_invalidated", "refresh_token_reused":
 		return &exchangeFailure{refreshGrantRejected, ErrLoginRequired}
@@ -197,6 +202,11 @@ func (s *Store) authorize(ctx context.Context, profile string, before profileRec
 		p.tokenSet = tokenSet{}
 		if err := s.credentials(ctx, p, data, nonce); err != nil {
 			return err
+		}
+		// Discovery can outlast a short grant. Preserve the prior profile
+		// if the new access token has expired and cannot be renewed.
+		if strings.TrimSpace(p.RefreshToken) == "" && p.ExpiresAt <= s.now().Unix() {
+			return errTokenInvalid
 		}
 		return s.commitGrant(profile, p)
 	})

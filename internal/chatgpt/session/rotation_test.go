@@ -47,19 +47,31 @@ func TestRefreshStateWithWrappedDiagnostics(t *testing.T) {
 	}
 }
 
-func TestGatewayFailureStopsRotation(t *testing.T) {
-	for _, status := range []int{http.StatusBadGateway, http.StatusGatewayTimeout} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+func TestAmbiguousResponseStopsRotation(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusCreated, rotatedJSON},
+		{http.StatusNoContent, ""},
+		{http.StatusBadGateway, ""},
+		{http.StatusGatewayTimeout, ""},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
 			var calls atomic.Int32
 			s, _ := tokenFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 				calls.Add(1)
-				w.WriteHeader(status)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
 			})
 			if _, err := s.AccessToken(t.Context(), "lab"); !errors.Is(err, errTokenUncertain) {
-				t.Fatalf("expected uncertain rotation, got %v", err)
+				t.Errorf("expected uncertain rotation, got %v", err)
 			}
 			other := New(s.root)
 			other.issuer = s.issuer
+			if p, err := other.load("lab"); err != nil || !p.Refreshing {
+				t.Errorf("lost interrupted rotation marker: %v", err)
+			}
 			if _, err := other.AccessToken(t.Context(), "lab"); !errors.Is(err, ErrLoginRequired) || calls.Load() != 1 {
 				t.Fatalf("expected one exchange and a new sign-in, got %d exchanges and %v", calls.Load(), err)
 			}
@@ -85,13 +97,20 @@ func TestUnavailableRotationCanRecover(t *testing.T) {
 }
 
 func TestRejectedClientRequiresLoginAndAllowsLogout(t *testing.T) {
+	for _, code := range []string{"invalid_client", "invalid_scope", "unauthorized_client", "unsupported_grant_type"} {
+		t.Run(code, func(t *testing.T) { assertRejectedClient(t, code) })
+	}
+}
+
+func assertRejectedClient(t *testing.T, code string) {
+	t.Helper()
 	var exchanges, revocations atomic.Int32
 	s, _ := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/accounts/oauth/token":
 			exchanges.Add(1)
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = fmt.Fprint(w, `{"error":"invalid_client","error_description":"private"}`)
+			_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"private"}`, code)
 		case "/.well-known/openid-configuration":
 			_, _ = fmt.Fprintf(w, `{"issuer":"http://%[1]s","revocation_endpoint":"http://%[1]s/revoke"}`, r.Host)
 		case "/revoke":
@@ -105,11 +124,12 @@ func TestRejectedClientRequiresLoginAndAllowsLogout(t *testing.T) {
 		}
 	})
 	_, err := s.AccessToken(t.Context(), "lab")
-	if !errors.Is(err, ErrLoginRequired) || !strings.Contains(err.Error(), "client configuration") || strings.Contains(err.Error(), "private") {
-		t.Fatalf("expected a client configuration diagnostic, got %v", err)
+	if !errors.Is(err, ErrLoginRequired) || !strings.Contains(err.Error(), "client configuration") ||
+		!strings.Contains(err.Error(), code) || strings.Contains(err.Error(), "private") {
+		t.Errorf("expected a client configuration diagnostic, got %v", err)
 	}
 	if status, err := s.Status(t.Context(), "lab"); err != nil || status.Connected || status.Enabled {
-		t.Fatalf("expected a disconnected profile, got %v and %v", status, err)
+		t.Errorf("expected a disconnected profile, got %v and %v", status, err)
 	}
 	if _, err := s.AccessToken(t.Context(), "lab"); !errors.Is(err, ErrLoginRequired) || exchanges.Load() != 1 {
 		t.Fatalf("expected sign-in without another exchange, got %v and %d exchanges", err, exchanges.Load())

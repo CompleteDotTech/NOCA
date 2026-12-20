@@ -217,6 +217,31 @@ func TestTokenExpiresDuringIdentityVerification(t *testing.T) {
 	}
 }
 
+func TestExpiredNonrefreshableLoginPreservesGrant(t *testing.T) {
+	s, provider := newLoginFixture(t)
+	now := s.now()
+	s.now = func() time.Time { return now }
+	p := savedGrant(t, s, "lab")
+	p.ExpiresAt = now.Add(2 * time.Hour).Unix()
+	if err := s.save("lab", &p); err != nil {
+		t.Fatal(err)
+	}
+	provider.claims["aud"], provider.claims["sub"] = p.ClientID, p.Subject
+	provider.claims["nonce"], provider.claims["exp"] = "nonce", p.ExpiresAt
+	provider.scope, provider.refresh = "resource.invoke "+planScope, ""
+	s.http.Transport = delayedDiscovery{provider, func() { now = now.Add(time.Hour) }}
+	err := s.authorize(t.Context(), "lab", p, "code", "callback", "verifier", "nonce")
+	if !errors.Is(err, ErrLoginRequired) {
+		t.Errorf("expected expired authorization to require sign-in, got %v", err)
+	}
+	if after, err := s.load("lab"); err != nil || after.Generation != p.Generation {
+		t.Errorf("expired authorization replaced the saved grant: %v", err)
+	}
+	if token, err := s.AccessToken(t.Context(), "lab"); err != nil || token != p.AccessToken {
+		t.Errorf("previous grant no longer usable: %v", err)
+	}
+}
+
 func TestLogoutDuringRefreshRevokesReplacement(t *testing.T) {
 	rotating, release := make(chan struct{}), make(chan struct{})
 	revoked := make(chan string, 1)
