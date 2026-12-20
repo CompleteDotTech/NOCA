@@ -125,7 +125,7 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 	if resp.StatusCode == http.StatusOK {
 		return resp, nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var detail struct {
 		Error providerError `json:"error"`
 	}
@@ -151,7 +151,7 @@ func (c *Client) Models(ctx context.Context, token string) ([]Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var catalog struct {
 		Models []struct {
 			Model
@@ -185,7 +185,7 @@ func (c *Client) Complete(ctx context.Context, token, model string, body []byte)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || media != "text/event-stream" {
 		return nil, withRequestID(resp, invalidStream())

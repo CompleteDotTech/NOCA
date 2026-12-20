@@ -33,31 +33,40 @@ func checkReply(t *testing.T, name, args string) []byte {
 	return data
 }
 
+type checkRequest struct {
+	Model         string
+	Store, Stream *bool
+	Choice        string `json:"tool_choice"`
+	Tools         []struct {
+		Type, Name string
+		Parameters struct{ Required []string }
+	}
+	Input []json.RawMessage
+}
+
+func verifyCheckRequest(t *testing.T, ctx context.Context, body []byte) checkRequest {
+	t.Helper()
+	var request checkRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		t.Fatal(err)
+	}
+	if ctx != t.Context() || request.Model != "test" || request.Store == nil || *request.Store ||
+		request.Stream == nil || *request.Stream || request.Choice != "required" || len(request.Tools) != 1 {
+		t.Fatal("expected buffered required-tool request")
+	}
+	tool := request.Tools[0]
+	if tool.Type != "function" || len(tool.Parameters.Required) == 0 {
+		t.Fatal("missing NOCA function schema")
+	}
+	return request
+}
+
 func TestCheckRoundTrip(t *testing.T) {
 	calls := 0
 	err := Check(t.Context(), "test", func(ctx context.Context, body []byte) ([]byte, error) {
 		calls++
-		var request struct {
-			Model         string
-			Store, Stream *bool
-			Choice        string `json:"tool_choice"`
-			Tools         []struct {
-				Type, Name string
-				Parameters struct{ Required []string }
-			}
-			Input []json.RawMessage
-		}
-		if err := json.Unmarshal(body, &request); err != nil {
-			t.Fatal(err)
-		}
-		if ctx != t.Context() || request.Model != "test" || request.Store == nil || *request.Store ||
-			request.Stream == nil || *request.Stream || request.Choice != "required" || len(request.Tools) != 1 {
-			t.Fatal("expected buffered required-tool request")
-		}
+		request := verifyCheckRequest(t, ctx, body)
 		tool := request.Tools[0]
-		if tool.Type != "function" || len(tool.Parameters.Required) == 0 {
-			t.Fatal("missing NOCA function schema")
-		}
 		if calls == 1 {
 			if len(request.Input) != 1 || tool.Name != "propose_plan" {
 				t.Fatal("expected planning request")

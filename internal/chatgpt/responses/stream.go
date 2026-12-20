@@ -113,7 +113,7 @@ func (f *frame) result(tools toolSet) ([]byte, *Error) {
 		if event.Error != nil {
 			return nil, event.Error.failure(0)
 		}
-		return nil, event.providerError.failure(0)
+		return nil, event.failure(0)
 	default:
 		if !strings.HasPrefix(event.Type, "response.") {
 			return nil, invalidStream()
@@ -122,15 +122,60 @@ func (f *frame) result(tools toolSet) ([]byte, *Error) {
 	}
 }
 
+type outputItem struct {
+	Type, Status, Name, Namespace, Role string
+	CallID                              string `json:"call_id"`
+	Arguments                           *string
+	Content                             []struct {
+		Type          string
+		Text, Refusal *string
+	}
+}
+
+func (item outputItem) validMessage() bool {
+	if item.Status != "completed" || item.Role != "assistant" || len(item.Content) == 0 {
+		return false
+	}
+	for _, part := range item.Content {
+		switch part.Type {
+		case "output_text":
+			if part.Text == nil {
+				return false
+			}
+		case "refusal":
+			if part.Refusal == nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (item outputItem) valid(tools toolSet, seen map[string]bool) bool {
+	switch item.Type {
+	case "message":
+		return item.validMessage()
+	case "reasoning":
+		return item.Status == "" || item.Status == "completed"
+	case "function_call":
+		if item.Status != "completed" || item.Arguments == nil || item.CallID == "" || seen[item.CallID] ||
+			item.Namespace == "" || tools[item.Name] != item.Namespace {
+			return false
+		}
+		seen[item.CallID] = true
+		return true
+	default:
+		return false
+	}
+}
+
 func (t toolSet) validResponse(raw json.RawMessage) bool {
 	var response struct {
 		ID, Object, Model, Status string
 		Error                     *json.RawMessage
-		Output                    []struct {
-			Type, Status, Name, Namespace string
-			CallID                        string `json:"call_id"`
-			Arguments                     *string
-		}
+		Output                    []outputItem
 	}
 	if json.Unmarshal(raw, &response) != nil || response.ID == "" || response.Object != "response" || response.Model == "" ||
 		response.Status != "completed" || response.Error != nil || len(response.Output) == 0 {
@@ -138,15 +183,7 @@ func (t toolSet) validResponse(raw json.RawMessage) bool {
 	}
 	seen := make(map[string]bool)
 	for _, item := range response.Output {
-		switch item.Type {
-		case "message", "reasoning":
-		case "function_call":
-			if item.Status != "completed" || item.Arguments == nil || item.CallID == "" || seen[item.CallID] ||
-				item.Namespace == "" || t[item.Name] != item.Namespace {
-				return false
-			}
-			seen[item.CallID] = true
-		default:
+		if !item.valid(t, seen) {
 			return false
 		}
 	}
