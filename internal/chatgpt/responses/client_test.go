@@ -41,7 +41,9 @@ func testClient(t *testing.T, status int, body, media string, check func(*http.R
 		}
 		headers := make(http.Header)
 		headers.Set("X-Request-Id", "req_123")
-		headers.Set("Content-Type", media)
+		if media != "" {
+			headers.Set("Content-Type", media)
+		}
 		if status == 307 {
 			headers.Set("Location", "https://elsewhere.invalid/")
 		}
@@ -117,6 +119,24 @@ func TestCompleteBuffersFinalResponse(t *testing.T) {
 	got, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
 	if err != nil || string(got) != completed {
 		t.Fatalf("completed response or usage lost: %v, %s", err, got)
+	}
+}
+
+func TestMissingStreamContentType(t *testing.T) {
+	client := testClient(t, 200, completion(completed), "", nil)
+	got, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+	if err != nil || string(got) != completed {
+		t.Fatalf("valid event stream without Content-Type: %v", err)
+	}
+	for _, tc := range []struct{ media, body string }{
+		{"", completed},
+		{"", "data: {\"type\":\"response.in_progress\"}\n\n"},
+		{"application/json", completion(completed)},
+	} {
+		client := testClient(t, 200, tc.body, tc.media, nil)
+		if data, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON)); err == nil || data != nil {
+			t.Error("accepted incomplete or non-streaming input")
+		}
 	}
 }
 

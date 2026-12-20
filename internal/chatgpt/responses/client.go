@@ -186,9 +186,13 @@ func (c *Client) Complete(ctx context.Context, token, model string, body []byte)
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || media != "text/event-stream" {
-		return nil, withRequestID(resp, invalidStream())
+	// Some plan responses omit Content-Type. In that case rely on the
+	// bounded SSE parser and the complete, validated response envelope.
+	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+		media, _, err := mime.ParseMediaType(contentType)
+		if err != nil || media != "text/event-stream" {
+			return nil, withRequestID(resp, invalidStream())
+		}
 	}
 	result, streamErr := readStream(resp.Body, tools, maxStreamBytes)
 	if streamErr != nil {
