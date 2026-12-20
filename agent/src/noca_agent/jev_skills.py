@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 
+from .jev_client import confidently_negative
 from .skill_library import Skill
 
 # Keep the request and response bounded, and skip catalogs unlikely to repay a call.
@@ -62,7 +63,7 @@ async def select_skills(ctx, instructions: str, candidates: list[Skill]) -> list
             return candidates
         if value >= threshold:
             selected.append(skill)
-        elif 1 - value < threshold:
+        elif not confidently_negative(value, threshold):
             return candidates
     # An empty selection may reflect a misunderstood task. Preserve discovery.
     return selected or candidates

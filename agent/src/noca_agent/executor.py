@@ -280,7 +280,7 @@ class ExecutionResult:
     browser_session_id: str | None = None
     operation_ids: list[str] = field(default_factory=list)
     environment: dict[str, str | None] = field(default_factory=dict)
-    substeps: int = 0
+    substeps: int | None = 0  # None only for checkpoints predating prediction counts.
     # Compaction archives referenced by history; recall_context needs them after resume.
     archives: list[str] = field(default_factory=list)
 

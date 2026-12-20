@@ -34,6 +34,14 @@ def test_selects_in_original_order_and_sends_only_catalog_metadata():
     assert "secret body" not in repr(state)
 
 
+@pytest.mark.parametrize("score,filtered", [(0.07, True), (0.0700000000000001, False)])
+def test_negative_confidence_at_decimal_boundary(score, filtered):
+    skills = catalog()
+    ctx = SimpleNamespace(threshold=0.93, ask=AsyncMock(return_value=answers([1, score, 0, 0, 0])))
+    result = asyncio.run(select_skills(ctx, "task", skills))
+    assert result == (skills[:1] if filtered else skills)
+
+
 @pytest.mark.parametrize("reply", [None, {}, answers([0.99, 0.01, 0.5, 0, 1]),
                                    answers([0, 0, 0, 0, 0]),
                                    answers([0.99, 0.01, float('nan'), 0, 1]),
