@@ -39,12 +39,12 @@ timeout_seconds = 10
 threshold = 0.9
 ```
 
-Each feature is disabled by default. The threshold must be greater than 0.5 and at most 1. Tune it on representative examples before relying on recommendations. Changing Jev configuration changes the task fingerprint, so start a new task for each comparison.
+Each feature is disabled by default. The threshold must be greater than 0.5 and at most 1. For yes/no questions both boundaries are inclusive. For example, a threshold of 0.93 treats a score of 0.07 as negative and a score of 0.93 as positive. Tune it on representative examples before relying on recommendations. Changing Jev configuration changes the task fingerprint, so start a new task for each comparison.
 
 ## Assess a rollout
 
 Each submitted batch consumes one model request, including failed requests. Before a Jev submission the executor checks its remaining prediction budget. In parallel mode the orchestrator also checks for a remaining prediction per active step and one final assessment. A pause or stop interrupts in-flight Jev requests, but a submitted request still counts. No automatic Jev retries run. Missing data or uncertain results leave the executor responsible for verification. The local event log includes `jev_request`, `jev_response` and `jev_skipped` records. Match the first two by `decision_id`. Use the Jev token counts and elapsed milliseconds to compare cost per successful task, total duration, fallback frequency and completion quality with the same tasks on the original agent. Missing provider usage is recorded as zero and can understate billing. [Check current rates](https://typesafe.ai/pricing).
 
-The host router records upstream attempts in its existing metrics. The agent accepts retained PNG screenshots and validated JPEG browser screenshots. Visual advice reports the actual source image index. An image can be resized before inference to meet the provider’s size limits.
+The host router records upstream attempts in its existing metrics. The agent accepts retained PNG screenshots and validated JPEG browser screenshots. It verifies screenshot bytes against a recorded digest before reuse when one is available. Older browser observations can lack this digest. Visual advice reports the actual source image index. An image can be resized before inference to meet the provider’s size limits.
 
 On-demand checks can add work. Start with repeated waits or replace an existing inspection. Retain original observations for the assessor, and treat saved task data, tool arguments and screenshots as sensitive.

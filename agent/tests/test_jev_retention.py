@@ -11,7 +11,7 @@ import unittest
 
 import httpx2
 from PIL import Image
-from pydantic_ai import BinaryContent, RunUsage
+from pydantic_ai import BinaryContent, ModelRetry, RunUsage
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 
@@ -19,6 +19,7 @@ from noca_agent.clients import ServiceClients
 from noca_agent.config import load_settings
 from noca_agent.executor import _RunHooks, execute_step
 from noca_agent.jev import JevContext
+from noca_agent.store import decode_result, encode_result
 
 
 class BrowserScreenshotRetentionTests(unittest.IsolatedAsyncioTestCase):
@@ -93,6 +94,29 @@ class BrowserScreenshotRetentionTests(unittest.IsolatedAsyncioTestCase):
                         hooks.observations = result.observations
                         context = JevContext(hooks, "browser_use", RunUsage())
                         self.assertEqual(context.image(observation.id), raw)
+
+    async def test_resumed_browser_capture_rejects_a_replaced_image(self):
+        def png(color):
+            with Image.new("RGB", (320, 300), color) as image, BytesIO() as stream:
+                image.save(stream, "PNG")
+                return stream.getvalue()
+
+        raw = png("blue")
+        encoded = base64.b64encode(raw).decode("ascii")
+        async with ServiceClients(self.settings, transport=self.transport(encoded)) as clients:
+            saved = encode_result(await self.capture(clients))
+            observation, = decode_result(saved).observations
+            hooks = _RunHooks(None, self.workspace / "artifacts", clients, None, lambda *_: False)
+            hooks.observations = [observation]
+            ctx = JevContext(hooks, "browser_use", RunUsage())
+            self.assertEqual(ctx.image(observation.id), raw)
+            Path(observation.artifacts[0]).write_bytes(png("red"))
+            with self.assertRaises(ModelRetry):
+                ctx.image(observation.id)
+
+        legacy = json.loads(saved)
+        del legacy["observations"][0]["artifact_sha256"]
+        self.assertEqual(decode_result(json.dumps(legacy)).observations[0].artifact_sha256, {})
 
     async def test_invalid_browser_jpeg_retains_state_without_an_artifact(self):
         fake_jpeg = base64.b64encode(b"\xff\xd8\xffinvalid JPEG").decode("ascii")
