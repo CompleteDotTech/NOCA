@@ -7,6 +7,7 @@ import json
 import time
 import unittest
 from io import BytesIO
+from threading import Event, Thread
 from unittest.mock import patch
 
 from PIL import Image
@@ -100,6 +101,29 @@ class HyprlandNativeTests(unittest.TestCase):
     def configure_both(self):
         self.desktop.set_targets({"DP-2": [13, 14], "DP-1": [7]})
         self.native = self.desktop.native()
+
+    def test_held_input_rechecks_can_time_out_while_a_capture_is_blocked(self):
+        entered, resume = Event(), Event()
+
+        def block_frame():
+            entered.set()
+            resume.wait(3)
+
+        self.desktop.on_capture = block_frame
+        worker = Thread(target=self.capture)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            for check in (self.native.cursor_position, self.native.check_target):
+                with self.subTest(check=check.__name__):
+                    with self.assertRaises(HyprlandUnavailable) as error:
+                        check(time.monotonic_ns() + 25_000_000)
+                    self.assertEqual(error.exception.reason, "native_deadline_exceeded")
+                    self.assertTrue(worker.is_alive())
+        finally:
+            resume.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
 
     def test_invalid_targets_never_probe_the_compositor(self):
         self.desktop.set_targets({"DP-2": [13]})

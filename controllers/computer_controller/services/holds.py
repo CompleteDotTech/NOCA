@@ -14,7 +14,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 
 from computer_controller.contracts.actions import (
-    ActionTransactionRequest, HoldKeyAction, MouseDownAction, MouseUpAction,
+    ActionTransactionRequest, ClickAction, HoldKeyAction,
 )
 from computer_controller.contracts.http import ButtonHold, HoldStarted, HoldStartRequest
 
@@ -33,16 +33,15 @@ class HoldUnavailable(Exception):
 def _transaction(request: HoldStartRequest) -> ActionTransactionRequest:
     hold = request.hold
     if isinstance(hold, ButtonHold):
-        actions = [
-            MouseDownAction(action="mouse_down", target=hold.target, button=hold.button),
-            MouseUpAction(action="mouse_up", button=hold.button),
-        ]
+        # Pause inside one balanced click, so no scheduler or capability
+        # checks can delay the release between two separate actions.
+        actions = [ClickAction(action="click", target=hold.target, button=hold.button)]
     else:
         actions = [HoldKeyAction(
             action="hold_key", target=hold.target, key=hold.key, duration_ms=request.timeout_ms,
         )]
     # Admission and cleanup share a bounded transaction budget. The hold's
-    # shorter timeout starts only when the backend confirms the down event.
+    # shorter timeout includes the compositor's acknowledgement of the press.
     return ActionTransactionRequest(
         state_id=request.state_id, actions=actions, deadline_ms=request.timeout_ms + 3_000,
     )
@@ -67,9 +66,13 @@ class _Hold:
             return 0
         return max(0, (self._expires_ns - time.monotonic_ns()) // 1_000_000)
 
-    def wait(self, deadline_ns: int, recheck: Callable[[int], None]) -> None:
-        """Run only in the dispatch worker, after ledger confirmation."""
+    def arm(self, deadline_ns: int) -> int:
+        """Bound the native down call as well as the subsequent wait."""
         self._expires_ns = min(deadline_ns, time.monotonic_ns() + self.timeout_ms * 1_000_000)
+        return self._expires_ns
+
+    def wait(self, recheck: Callable[[int], None]) -> None:
+        """Run only in the dispatch worker, after ledger confirmation."""
         self._holding.set()
         try:
             while True:

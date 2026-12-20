@@ -2740,12 +2740,22 @@ class HyprlandInputExecutor:
                     # NOCA's positive vertical scroll is up, Wayland's is down.
                     self._emit(sequence, "scroll", lambda: pointer.device.axis(dx, -dy, deadline))
                 elif operation == PointerOperation.CLICK:
+                    hold = current_hold.get()
+
+                    def recheck(limit):
+                        session.checkpoint()
+                        self._verify_cursor(trace, end, self._cursor(limit, generation))
+
                     for index in range(request.click_count):
                         if index:
                             interval = 0 if isinstance(request.interval_ms, UnsetType) else request.interval_ms
                             self._wait_pointer(sequence, generation, end, time.monotonic() + interval / 1000)
                             trace.final_cursor_position = end
+                        if hold is not None:
+                            pointer.deadline = hold.arm(deadline)
                         sequence.button_down(request.button)
+                        if hold is not None:
+                            hold.wait(recheck)
                         sequence.button_up(request.button)
                 elif operation in (PointerOperation.MOUSE_DOWN, PointerOperation.DRAG):
                     sequence.button_down(request.button)
@@ -2753,12 +2763,6 @@ class HyprlandInputExecutor:
                         self._move(sequence, generation, end,
                                    duration_ms=request.duration_ms, waypoints=waypoints)
                         sequence.button_up(request.button)
-                    elif (hold := current_hold.get()) is not None:
-                        def recheck(limit):
-                            session.checkpoint()
-                            self._verify_cursor(trace, end, self._cursor(limit, generation))
-
-                        hold.wait(deadline, recheck)
                 else:
                     raise ValueError("unsupported Hyprland pointer operation")
             sequence.complete()
@@ -2794,9 +2798,12 @@ class HyprlandInputExecutor:
             # Let the focused client install the virtual keyboard keymap.
             _sleep_with_checkpoints(session, 0.025)
             recheck(deadline)
+            hold = current_hold.get()
+            if hold is not None:
+                keyboard.deadline = hold.arm(deadline)
             sequence.key_down(request.key, modifier=request.key.lower() in self._modifiers)
-            if (hold := current_hold.get()) is not None:
-                hold.wait(deadline, recheck)
+            if hold is not None:
+                hold.wait(recheck)
             else:
                 end = time.monotonic() + request.duration_ms / 1000
                 # Reserve the end of the interval for release. A compositor

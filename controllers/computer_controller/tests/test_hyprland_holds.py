@@ -4,6 +4,7 @@
 """Exercise bounded holds through independent authenticated HTTP requests."""
 
 import os
+import time
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -49,7 +50,7 @@ class HyprlandHoldTests(HyprlandRouteFixture):
         self.assert_error(self.client.post("/holds/start", json=body), 409, "resource_conflict")
         self.assert_button_events(True)
         results = self.data(self.client.post("/holds/release", json=release))["results"]
-        self.assertEqual(len(results), 2)
+        self.assertEqual([r["action"] for r in results], ["click"])
         self.assertTrue(all(r["dispatched"] and "error" not in r for r in results), results)
         self.assert_button_events(True, False)
         self.pointer_device.close.assert_called_once()
@@ -104,6 +105,46 @@ class HyprlandHoldTests(HyprlandRouteFixture):
         self.assert_button_events(True, False)
         self.assert_error(self.client.post("/holds/release", json=release), 400, "invalid_target")
         self.assert_button_events(True, False)
+
+    def test_native_acknowledgement_uses_the_hold_deadline(self):
+        # Simulate a late acknowledgement after the press has taken effect.
+        # A handle must not grant an additional full interval in that case.
+        budgets = []
+
+        def late_ack(button, pressed, deadline):
+            if pressed:
+                budgets.append(deadline - time.monotonic_ns())
+                time.sleep(0.13)
+
+        self.pointer_device.button.side_effect = late_ack
+        result = self.data(self.client.post("/holds/start", json={
+            "state_id": self.capture(), "hold": BUTTON, "timeout_ms": 100,
+        }))
+        self.assertNotIn("hold_id", result)
+        self.assertEqual(len(budgets), 1)
+        self.assertLessEqual(budgets[0], 100_000_000)
+        self.assert_button_events(True, False)
+
+    def test_disconnect_before_acknowledgement_cancels_and_releases(self):
+        pressed = Event()
+
+        def delayed_press(button, down, deadline):
+            if down:
+                pressed.set()
+                time.sleep(0.12)
+
+        async def disconnected():
+            return pressed.is_set()
+
+        self.pointer_device.button.side_effect = delayed_press
+        state_id = self.capture()
+        with patch("starlette.requests.Request.is_disconnected", side_effect=disconnected):
+            response = self.client.post("/holds/start", json={
+                "state_id": state_id, "hold": BUTTON, "timeout_ms": 5000,
+            })
+        self.assertNotIn("hold_id", response.text)
+        self.assert_button_events(True, False)
+        self.pointer_device.close.assert_called_once()
 
     def test_other_mutations_cannot_use_the_desktop_while_a_key_is_held(self):
         state_id = self.capture()

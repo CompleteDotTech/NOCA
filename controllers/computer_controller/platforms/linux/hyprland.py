@@ -13,6 +13,7 @@ import re
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from io import BytesIO
@@ -243,6 +244,19 @@ class HyprlandVisualNative:
         if self._clock() >= deadline:
             raise HyprlandUnavailable("native_deadline_exceeded")
 
+    @contextmanager
+    def _locked_until(self, deadline: int):
+        # A held input must be able to unwind even if another observer is
+        # waiting on grim or the compositor while holding the provider lock.
+        remaining = (deadline - self._clock()) / 1e9
+        if remaining <= 0 or not self._lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+            raise HyprlandUnavailable("native_deadline_exceeded")
+        try:
+            self._checkpoint(deadline)
+            yield
+        finally:
+            self._lock.release()
+
     def _query(self, command: str, deadline: int) -> dict | list:
         self._checkpoint(deadline)
         try:
@@ -356,7 +370,7 @@ class HyprlandVisualNative:
     def screen_geometry(
         self, absolute_deadline_monotonic_ns: int, *, expected_provider_generation: int | None = None,
     ) -> NativeScreenGeometry:
-        with self._lock:
+        with self._locked_until(absolute_deadline_monotonic_ns):
             outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
             bounds = _union(tuple(outputs.values()))
             return NativeScreenGeometry(
@@ -367,7 +381,7 @@ class HyprlandVisualNative:
     def enumerate_roots_with_generation(
         self, *, absolute_deadline_monotonic_ns: int, include_transient: bool, pid: int | None,
     ) -> tuple[int, tuple[NativeRoot, ...]]:
-        with self._lock:
+        with self._locked_until(absolute_deadline_monotonic_ns):
             outputs = self._observe(absolute_deadline_monotonic_ns)
             if pid is not None:
                 return self._generation, ()
@@ -396,7 +410,7 @@ class HyprlandVisualNative:
         self, absolute_deadline_monotonic_ns: int, *, expected_provider_generation: int | None = None,
         for_motion: bool = False,
     ) -> tuple[int, int]:
-        with self._lock:
+        with self._locked_until(absolute_deadline_monotonic_ns):
             outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
             position = self._cursor(absolute_deadline_monotonic_ns)
             # Relative movement needs a starting point even on another display.
@@ -445,7 +459,7 @@ class HyprlandVisualNative:
         points: tuple[tuple[int, int], ...], expected_provider_generation: int | None = None,
         expected_pid: int | None = None, expected_process_generation: int | None = None,
     ) -> NativeWindowPreflight:
-        with self._lock:
+        with self._locked_until(absolute_deadline_monotonic_ns):
             if points or expected_pid is not None or expected_process_generation is not None:
                 raise HyprlandUnavailable("window_scope_unsupported")
             outputs = self._observe(absolute_deadline_monotonic_ns, expected_provider_generation)
@@ -458,7 +472,7 @@ class HyprlandVisualNative:
         self, deadline_ns: int, *, display_id: str | None = None, point: tuple[int, int] | None = None,
         focus: str | None = None, expected_provider_generation: int | None = None,
     ) -> None:
-        with self._lock:
+        with self._locked_until(deadline_ns):
             outputs = self._select(self._observe(deadline_ns, expected_provider_generation), display_id)
             if point is not None and focus is None and _covered(outputs, point):
                 return
@@ -472,7 +486,7 @@ class HyprlandVisualNative:
         self, deadline_ns: int, *, display_id: str, start: tuple[int, int], end: tuple[int, int],
         expected_provider_generation: int, waypoints: tuple[tuple[int, int], ...] = (),
     ) -> None:
-        with self._lock:
+        with self._locked_until(deadline_ns):
             outputs = self._select(self._observe(deadline_ns, expected_provider_generation), display_id)
             if not _path_covered(outputs, start, end):
                 raise HyprlandUnavailable("hyprland_path_outside_target")
@@ -523,7 +537,7 @@ class HyprlandVisualNative:
         if media_type not in ("image/png", "image/jpeg"):
             raise HyprlandUnavailable("capture_media_type_unsupported")
         deadline = absolute_deadline_monotonic_ns
-        with self._lock:
+        with self._locked_until(deadline):
             outputs = self._select(self._observe(deadline, expected_provider_generation), display_id)
             bounds = _union(outputs)
             if max(bounds.width, bounds.height) > 1_000_000 or bounds.width * bounds.height > _MAX_PIXELS:
