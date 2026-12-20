@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx2
-from openai import APIConnectionError, AsyncOpenAI, APITimeoutError
+from openai import AsyncOpenAI, APITimeoutError
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_ai import (
     Agent,
@@ -360,8 +360,7 @@ class _ChatGPTPlanModel(OpenAIResponsesModel):
         except ModelHTTPError as exc:
             raise ChatGPTPlanError.from_http(exc) from None
         except (ModelAPIError, TimeoutError) as exc:
-            transport = isinstance(exc, TimeoutError) or isinstance(exc.__cause__, APIConnectionError)
-            raise ChatGPTPlanError("chatgpt_relay_error", retryable=transport) from None
+            raise ChatGPTPlanError.from_transport(exc) from None
 
 
 @asynccontextmanager

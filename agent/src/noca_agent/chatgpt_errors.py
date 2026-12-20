@@ -5,7 +5,9 @@
 
 import re
 
-from pydantic_ai.exceptions import ModelHTTPError
+import httpx2
+from openai import APIConnectionError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 
 
 # The host relay may report a failed stream as an HTTP error. Trust only its
@@ -31,6 +33,16 @@ class ChatGPTPlanError(Exception):
         self.retryable = retryable
         self.headers: dict[str, str] = {}
         super().__init__(self.code)
+
+    @classmethod
+    def from_transport(cls, error: ModelAPIError | TimeoutError) -> "ChatGPTPlanError":
+        # The SDK wraps connect, write and read failures alike. Once dispatch
+        # is possible, the relay may already have completed the inference.
+        sdk_error = error.__cause__
+        retryable = isinstance(sdk_error, APIConnectionError) and isinstance(
+            sdk_error.__cause__, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
+        )
+        return cls("chatgpt_relay_error", retryable=retryable)
 
     @classmethod
     def from_http(cls, error: ModelHTTPError) -> "ChatGPTPlanError":
