@@ -5,7 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from pydantic_ai import ModelRetry
+from pydantic import ValidationError
+from pydantic_ai import ModelRetry, Tool
 
 from noca_agent.jev_alerts import tools
 
@@ -16,7 +17,10 @@ def answer(value):
 
 class AlertTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.ctx = SimpleNamespace(image=Mock(return_value=b'png'), ask=AsyncMock(), threshold=0.9)
+        self.ctx = SimpleNamespace(
+            artifact_index=Mock(side_effect=lambda _, index: 1 if index is None else index),
+            image=Mock(return_value=b'png'), ask=AsyncMock(), threshold=0.9,
+        )
         self.detect, = tools(self.ctx)
 
     async def test_batched_assessment_and_thresholds(self):
@@ -27,6 +31,7 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {'source_observation': 'obs-1', 'source_artifact_index': 2,
                                   'error': 'detected', 'dialog': 'not_detected',
                                   'unexpected_state': 'uncertain'})
+        self.ctx.artifact_index.assert_called_once_with('obs-1', 2)
         self.ctx.image.assert_called_once_with('obs-1', 2)
         args, kwargs = self.ctx.ask.call_args
         self.assertEqual(args[0], {'expected_state': 'Settings page'})
@@ -38,24 +43,40 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
         result = await self.detect('obs-2')
         self.assertEqual((result['error'], result['dialog'], result['unexpected_state']),
                          ('uncertain', 'uncertain', 'not_checked'))
+        self.assertEqual(result['source_artifact_index'], 1)
         self.assertEqual(set(self.ctx.ask.call_args.args[1]), {'error', 'dialog'})
-        self.ctx.image.assert_called_once_with('obs-2', None)
+        self.ctx.artifact_index.assert_called_once_with('obs-2', None)
+        self.ctx.image.assert_called_once_with('obs-2', 1)
 
     async def test_invalid_input_and_missing_observation(self):
         for args in [('',), ('x' * 201,), ('id', -1), ('id', True), ('id', None, ''),
                      ('id', None, 'x' * 501), ('id', None, 7)]:
             with self.subTest(args=args), self.assertRaises(ModelRetry):
                 await self.detect(*args)
-        self.ctx.image.side_effect = ModelRetry('missing')
+        self.ctx.artifact_index.side_effect = ModelRetry('missing')
         with self.assertRaises(ModelRetry):
             await self.detect('missing')
+        self.ctx.image.assert_not_called()
         self.ctx.ask.assert_not_awaited()
 
     async def test_boundary_and_uncertainty(self):
-        self.ctx.ask.return_value = {'error': answer(0.9), 'dialog': answer(0.11)}
-        result = await self.detect('obs-1')
+        self.ctx.ask.return_value = {
+            'error': answer(0.9), 'dialog': answer(0.1), 'unexpected_state': answer(0.11),
+        }
+        result = await self.detect('obs-1', expected_state='Settings page')
         self.assertEqual(result['error'], 'detected')
-        self.assertEqual(result['dialog'], 'uncertain')
+        self.assertEqual(result['dialog'], 'not_detected')
+        self.assertEqual(result['unexpected_state'], 'uncertain')
+
+    def test_tool_schema_rejects_coerced_artifact_indices(self):
+        validator = Tool(self.detect).function_schema.validator
+        for index in (True, 1.0, '1'):
+            with self.subTest(index=index), self.assertRaises(ValidationError):
+                validator.validate_python({'observation_id': 'obs-1', 'artifact_index': index})
+        for index in (0, None):
+            with self.subTest(index=index):
+                args = validator.validate_python({'observation_id': 'obs-1', 'artifact_index': index})
+                self.assertEqual(args['artifact_index'], index)
 
 
 def test_profile_and_approval_registration():
