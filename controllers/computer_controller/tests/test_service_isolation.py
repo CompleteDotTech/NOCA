@@ -408,6 +408,8 @@ class ProductionSurfaceTests(unittest.TestCase):
                 "/accessibility/inspect",
                 "/accessibility/read-text",
                 "/actions",
+                "/holds/start",
+                "/holds/release",
                 "/accessibility/action",
                 "/mouse/click",
                 "/mouse/moveTo",

@@ -40,6 +40,37 @@ class ActionConvenienceRequest(CanonicalAdapterRequest):
     )
 
 
+class ButtonHold(StrictModel):
+    action: Literal["mouse_down"]
+    target: VisualPointerTarget
+    button: MouseButton = MouseButton.LEFT
+
+
+class KeyHold(StrictModel):
+    action: Literal["hold_key"]
+    target: FocusedTarget
+    key: KeyName
+
+
+HoldId = Annotated[str, Field(pattern=r"^hold_[A-Za-z0-9_-]{32}$")]
+
+
+class HoldStartRequest(StrictModel):
+    state_id: StateId
+    hold: Annotated[Union[ButtonHold, KeyHold], Field(discriminator="action")]
+    timeout_ms: Annotated[int, Field(ge=100, le=5_000)] = 2_000
+
+
+class HoldStarted(StrictModel):
+    status: Literal["holding"]
+    hold_id: HoldId
+    remaining_ms: Annotated[int, Field(ge=1, le=5_000)]
+
+
+class HoldReleaseRequest(StrictModel):
+    hold_id: HoldId
+
+
 class AccessibilityActionRequest(CanonicalAdapterRequest):
     action: Action
 
@@ -120,6 +151,9 @@ __all__ = [
     "AccessibilityActionRequest",
     "CanonicalAdapterRequest",
     "CanonicalMutationRequest",
+    "HoldReleaseRequest",
+    "HoldStarted",
+    "HoldStartRequest",
     "KeyboardHotkeyRequest",
     "KeyboardKeyDownUpRequest",
     "KeyboardKeyPressRequest",

@@ -57,6 +57,7 @@ from computer_controller.services.idempotency import (
 from computer_controller.services.http_artifacts import Phase1ArtifactService
 from computer_controller.services.http_diagnostics import Phase1DiagnosticsService
 from computer_controller.services.http_health import Phase1HealthService
+from computer_controller.services.holds import HoldService
 from computer_controller.services.http_surface import Phase1HttpApplicationService
 from computer_controller.services.input_controller import get_input_backend_status
 from computer_controller.services.semantic import SemanticObservationService
@@ -477,6 +478,8 @@ async def lifespan(app: FastAPI):
     app.state.coordinator = coordinator
     app.state.idempotency_store = idempotency_store
     app.state.mutation_service = mutation_service
+    holds = HoldService(mutation_service) if visual_provider == "linux-hyprland" else None
+    app.state.holds = holds
     app.state.http_service = Phase1HttpApplicationService(
         identities=identity_authority,
         clock=clock,
@@ -525,6 +528,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if holds is not None:
+            await holds.shutdown()
         stop.set()
         await retry_task
         await asyncio.to_thread(mutation_service.shutdown)

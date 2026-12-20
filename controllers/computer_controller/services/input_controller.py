@@ -31,6 +31,7 @@ from computer_controller.core.physical_input import (
     resolve_desktop_resource_key,
 )
 from computer_controller.core.visual_transforms import round_coordinate
+from computer_controller.services.holds import current_hold
 
 
 logger = logging.getLogger(__name__)
@@ -2752,6 +2753,12 @@ class HyprlandInputExecutor:
                         self._move(sequence, generation, end,
                                    duration_ms=request.duration_ms, waypoints=waypoints)
                         sequence.button_up(request.button)
+                    elif (hold := current_hold.get()) is not None:
+                        def recheck(limit):
+                            session.checkpoint()
+                            self._verify_cursor(trace, end, self._cursor(limit, generation))
+
+                        hold.wait(deadline, recheck)
                 else:
                     raise ValueError("unsupported Hyprland pointer operation")
             sequence.complete()
@@ -2776,23 +2783,28 @@ class HyprlandInputExecutor:
         device = VirtualKeyboard(self._native.env, symbol, deadline)
         keyboard = _WaylandGesture(self.keyboard_backend, device, request.context, (display_id, generation))
         sequence = _Sequence(session, keyboard, trace)
+
+        def recheck(limit):
+            session.checkpoint()
+            self._native.check_target(
+                limit, display_id=display_id, focus=focus, expected_provider_generation=generation,
+            )
+
         try:
             # Let the focused client install the virtual keyboard keymap.
             _sleep_with_checkpoints(session, 0.025)
-            self._native.check_target(
-                deadline, display_id=display_id, focus=focus, expected_provider_generation=generation,
-            )
+            recheck(deadline)
             sequence.key_down(request.key, modifier=request.key.lower() in self._modifiers)
-            end = time.monotonic() + request.duration_ms / 1000
-            # Reserve the end of the interval for release. A compositor
-            # query after sleeping the entire duration would extend the hold.
-            while end - time.monotonic() > 0.1:
-                _sleep_with_checkpoints(session, 0.05)
-                self._native.check_target(
-                    min(deadline, int(end * 1e9), time.monotonic_ns() + 500_000_000),
-                    display_id=display_id, focus=focus, expected_provider_generation=generation,
-                )
-            _sleep_until_with_checkpoints(session, end)
+            if (hold := current_hold.get()) is not None:
+                hold.wait(deadline, recheck)
+            else:
+                end = time.monotonic() + request.duration_ms / 1000
+                # Reserve the end of the interval for release. A compositor
+                # query after sleeping the entire duration would extend the hold.
+                while end - time.monotonic() > 0.1:
+                    _sleep_with_checkpoints(session, 0.05)
+                    recheck(min(deadline, int(end * 1e9), time.monotonic_ns() + 500_000_000))
+                _sleep_until_with_checkpoints(session, end)
             sequence.key_up(request.key)
             sequence.complete()
         finally:
