@@ -737,6 +737,26 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["used_requests"], 2)
         self.assertFalse(self.actions)
 
+    async def test_stop_after_chatgpt_pause_clears_only_active_error(self):
+        self.use_chatgpt_plan()
+
+        async def blocked(messages, info):
+            raise ChatGPTPlanError("stream_interrupted")
+
+        self.executing = blocked
+        paused = await self.invoke(approve=True)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["checkpoint"]["chatgpt_error"], "stream_interrupted")
+        await control_task(self.store, "t", "stop", settings=self.settings)
+        final = self.store.read_task("t")
+        self.assertEqual(final["status"], "stopped")
+        expected = dict(paused["checkpoint"])
+        del expected["chatgpt_error"]
+        self.assertEqual(final["checkpoint"], expected)
+        self.assertEqual(final["used_requests"], paused["used_requests"])
+        self.assertTrue(any(event["data"].get("checkpoint", {}).get("chatgpt_error") == "stream_interrupted"
+                            for event in self.store.events("t")))
+
     async def test_chatgpt_pause_settles_background_command_before_checkpoint(self):
         self.use_chatgpt_plan()
         original = self.service

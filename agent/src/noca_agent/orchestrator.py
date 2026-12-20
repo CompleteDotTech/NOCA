@@ -1163,7 +1163,13 @@ async def control_task(store, task_id, kind, *, settings=None):
             controls = [r for r in state["requests"] if r["status"] == "pending" and r["kind"] in {"pause", "stop"}]
             if any(r["kind"] == "stop" for r in controls):
                 selected = "stop"
-            store.save_progress(task_id, token, expected_revision=state["revision"],
+            # An idle stop must retire the active interruption just as a running
+            # stop does. Keep the earlier paused event and its diagnostic intact.
+            checkpoint = None
+            if selected == "stop" and "chatgpt_error" in (state["checkpoint"] or {}):
+                checkpoint = dict(state["checkpoint"])
+                del checkpoint["chatgpt_error"]
+            store.save_progress(task_id, token, expected_revision=state["revision"], checkpoint=checkpoint,
                                 status="stopped" if selected == "stop" else "paused", results=settled,
                                 reason=selected + "_applied", applied_requests=[r["id"] for r in controls if r["kind"] == selected])
             browser = (state["checkpoint"] or {}).get("browser_session_id")
