@@ -1,0 +1,33 @@
+{
+  "retryable_statuses": [408, 500, 502, 503, 504],
+  "retryable_codes": [
+    "chatgpt_relay_error",
+    "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_unavailable",
+    "upstream_error",
+    "upstream_timeout",
+    "upstream_unavailable"
+  ],
+  "terminal_codes": [
+    "chatgpt_login_required",
+    "chatgpt_consent_required",
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_user_not_eligible",
+    "subscription_sharing_unsupported_capability",
+    "subscription_sharing_route_not_supported",
+    "subscription_sharing_invalid_user",
+    "chatpass_v2_scope_not_authorized",
+    "chatpass_v2_invalid_authorization_context",
+    "stream_invalid",
+    "stream_interrupted",
+    "response_incomplete",
+    "invalid_request",
+    "unsupported_parameter",
+    "invalid_tool",
+    "model_mismatch",
+    "missing_token",
+    "request_budget_exhausted",
+    "request_too_large"
+  ],
+  "unknown_code": "unrecognized_plan_error"
+}
