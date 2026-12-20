@@ -46,6 +46,7 @@ type profileStore interface {
 // argument list. ForkImage opts in to recovery support in a locally built image.
 type Launcher struct {
 	ConfigDir, Profile, ForkImage, Volume string
+	LocalTerminalPort                     int
 	Profiles                              profileStore
 	Provider                              modelAPI
 	Stdout, Stderr                        io.Writer
@@ -173,6 +174,9 @@ func (l *Launcher) image() (string, error) {
 }
 
 func (l *Launcher) baseOptions() ([]string, error) {
+	if l.LocalTerminalPort < 0 || l.LocalTerminalPort > 65535 || l.LocalTerminalPort == relayPort {
+		return nil, errors.New("choose a local terminal port from 1 through 65535 other than the model relay port 18427")
+	}
 	if !volumeName.MatchString(l.Volume) {
 		return nil, errors.New("invalid Podman volume name")
 	}
@@ -271,10 +275,30 @@ func (l *Launcher) configured(ctx context.Context, args, options []string, image
 	return l.withModel(ctx, args, options, image, dir, cfg)
 }
 
+// A loopback-only controller needs its own pasta TCP mapping. Keep this
+// explicit so a TOML file alone cannot expose host services to a container.
+func (l *Launcher) network(options []string, command string, port int) []string {
+	var mappings []string
+	if port != 0 {
+		mappings = append(mappings, fmt.Sprintf("-T,%d:%d", relayPort, port))
+	}
+	if p := l.LocalTerminalPort; p != 0 {
+		options = append(options, "--env", fmt.Sprintf("NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:%d", p))
+		mappings = append(mappings, fmt.Sprintf("-T,%d:%d", p, p))
+	}
+	if command == "config" {
+		return append(options, "--network=none")
+	}
+	if len(mappings) > 0 {
+		return append(options, "--network=pasta:"+strings.Join(mappings, ","))
+	}
+	return options
+}
+
 func (l *Launcher) withModel(ctx context.Context, args, options []string, image, dir string, cfg config) error {
 	id, key := "offline", "offline"
-	switch args[0] {
-	case "run", "resume":
+	relayHostPort := 0
+	if args[0] == "run" || args[0] == "resume" {
 		model := cfg.Models["default"]["model"].(string)
 		profile, complete, err := l.bind(ctx, model)
 		if err != nil {
@@ -289,10 +313,9 @@ func (l *Launcher) withModel(ctx context.Context, args, options []string, image,
 		}
 		defer closeRelay()
 		key = r.key
-		options = append(options, fmt.Sprintf("--network=pasta:-T,%d:%d", relayPort, port))
-	case "config":
-		options = append(options, "--network=none")
+		relayHostPort = port
 	}
+	options = l.network(options, args[0], relayHostPort)
 	file := filepath.Join(dir, "model-key")
 	if err := os.WriteFile(file, []byte(key), 0600); err != nil {
 		return err

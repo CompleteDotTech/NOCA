@@ -27,7 +27,7 @@ const help = `Use your ChatGPT plan with the standalone NOCA agent.
   noca-chatgpt status
   noca-chatgpt models
   noca-chatgpt check --live --model SLUG
-  noca-chatgpt agent [--fork-image DIGEST] [--volume NAME] -- COMMAND [ARGS...]
+  noca-chatgpt agent [--fork-image DIGEST] [--volume NAME] [--local-terminal-port PORT] -- COMMAND [ARGS...]
   noca-chatgpt logout
 
 Every command accepts --profile NAME (default "default") after its name.
@@ -65,7 +65,7 @@ func report(err error, stderr io.Writer) int {
 
 type options struct {
 	profile, volume, forkImage, model string
-	port                              int
+	port, terminalPort                int
 	live                              bool
 }
 
@@ -82,6 +82,7 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 	case "agent":
 		flags.StringVar(&o.forkImage, "fork-image", "", "pinned fork image with resumable plan errors")
 		flags.StringVar(&o.volume, "volume", "noca-agent-state", "Podman volume for persistent task data")
+		flags.IntVar(&o.terminalPort, "local-terminal-port", 0, "use an HTTPS terminal controller on this host's loopback port")
 	case "status", "models", "logout":
 	default:
 		return nil, errors.New("unknown command. Run noca-chatgpt --help")
@@ -113,7 +114,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	store := session.New(filepath.Join(dir, "chatgpt"))
 	client := responses.New()
 	launcher := chatgpt.Launcher{ConfigDir: dir, Profile: opt.profile, ForkImage: opt.forkImage, Volume: opt.volume,
-		Profiles: store, Provider: client, Stdout: stdout, Stderr: stderr}
+		LocalTerminalPort: opt.terminalPort, Profiles: store, Provider: client, Stdout: stdout, Stderr: stderr}
 	switch args[0] {
 	case "agent":
 		return launcher.Agent(ctx, child)

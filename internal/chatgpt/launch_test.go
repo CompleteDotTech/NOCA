@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -171,6 +172,34 @@ func verifyArguments(t *testing.T, args, image string) {
 	file, _, _ := strings.Cut(tail, ",")
 	if _, err := os.Stat(filepath.Dir(file)); !os.IsNotExist(err) {
 		t.Fatal("snapshot still present")
+	}
+}
+
+func TestLocalTerminalRequiresExplicitPort(t *testing.T) {
+	for _, bad := range []int{-1, 65536, relayPort} {
+		l := Launcher{Volume: "state", LocalTerminalPort: bad}
+		if _, err := l.baseOptions(); err == nil {
+			t.Errorf("accepted port %d", bad)
+		}
+	}
+	l := Launcher{Volume: "state"}
+	if got := l.network(nil, "run", 35211); !slices.Equal(got, []string{"--network=pasta:-T,18427:35211"}) {
+		t.Fatal("unexpected forwarding by default")
+	}
+	l.LocalTerminalPort = 18543
+	for _, tc := range []struct {
+		command string
+		relay   int
+		want    string
+	}{
+		{"config", 0, "--network=none"},
+		{"run", 35211, "--network=pasta:-T,18427:35211,-T,18543:18543"},
+		{"lite-request", 0, "--network=pasta:-T,18543:18543"},
+	} {
+		got := l.network(nil, tc.command, tc.relay)
+		if !slices.Equal(got, []string{"--env", "NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:18543", tc.want}) {
+			t.Errorf("%s: %v", tc.command, got)
+		}
 	}
 }
 
