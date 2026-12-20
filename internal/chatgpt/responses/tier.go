@@ -41,6 +41,12 @@ func (t ServiceTier) Name() string {
 	}
 }
 
+// Accepts allows the wire ID or speed alias for an explicit tier.
+// Standard requests leave the choice to the provider.
+func (t ServiceTier) Accepts(id string) bool {
+	return t == Standard || id == string(t) || id == t.Name()
+}
+
 // Prefer the account's explicit service_tiers list, even when empty. Older
 // catalogs describe the same options by their user-facing speed names.
 func (m Model) Supports(tier ServiceTier) bool {
@@ -54,6 +60,6 @@ func (m Model) Supports(tier ServiceTier) bool {
 		return slices.Contains(m.AdditionalSpeedTiers, tier.Name())
 	}
 	return slices.ContainsFunc(m.ServiceTiers, func(entry CatalogTier) bool {
-		return entry.ID == string(tier) || entry.ID == tier.Name()
+		return tier.Accepts(entry.ID)
 	})
 }

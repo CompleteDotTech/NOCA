@@ -225,7 +225,7 @@ func (l *Launcher) LiveCheck(ctx context.Context, model string) error {
 	if err != nil {
 		return err
 	}
-	return Check(ctx, model, complete)
+	return Check(ctx, model, tier, complete)
 }
 
 var pinnedImage = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._:/-]*@)?sha256:[0-9a-f]{64}$`)

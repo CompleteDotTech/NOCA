@@ -57,7 +57,7 @@ noca-chatgpt status --profile lab
 noca-chatgpt models --profile lab
 ```
 
-Copy a slug from the first column into your configuration. To test the model before connecting a desktop, set `MODEL_SLUG` to that slug and run the optional check. **This consumes plan usage** for up to two requests. It tests required function calls, tool history and a synthetic blue image without accessing a desktop.
+Copy a slug from the first column into your configuration. The third column lists the speeds advertised for each model on this profile. To test the model before connecting a desktop, set `MODEL_SLUG` to that slug and run the optional check. **This consumes plan usage** for up to two requests. It tests required function calls, tool history and a synthetic blue image without accessing a desktop.
 
 ```sh
 noca-chatgpt check --live --profile lab --model "$MODEL_SLUG"
@@ -73,6 +73,7 @@ Save the following as `~/.config/noca-agent/chatgpt.toml`. If `XDG_CONFIG_HOME` 
 [models.default]
 api = "responses"
 model = "<slug from models>"
+# service_tier = "fast"  # Optional. Choose standard, fast or ultrafast.
 
 [services]
 base_host = "desktop.example"
@@ -90,6 +91,19 @@ The launcher reads two `NOCA_AGENT_*` settings from the host environment, `NOCA_
 - For an HTTPS terminal controller bound to the Podman host's loopback address, add `--local-terminal-port 18543` before `--`, replacing 18543 with its actual decimal port. This overrides only the terminal URL and maps that port with pasta. Omit the flag to use the configured target. Zero is invalid and port 18427 is reserved for the model relay. The certificate must cover `127.0.0.1`. The controller still needs authentication. Offline config checks never open a port.
 - All roles use the same model. The helper provides its relay URL and key file. Omit role overrides, provider credentials, sampling parameters and output token limits. See [agent settings](../agent/docs/configuration.md) for the remaining controls.
 - Without explicit limits the launcher sets a 64-request budget and the agent defaults to a 60-second request timeout. Set `NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS` to a positive integer to override the TOML budget for both the agent and the relay. The relay counts retries per launch and uses a shorter upstream deadline. The agent reserves a prediction before summarizing long histories so it can recover after a crash. If summarization is interrupted, that reservation still counts. A request count does not cap the number of tokens used.
+
+## Choose a speed
+
+Leave `service_tier` out for Standard. To opt in to [Fast or Ultrafast](https://learn.chatgpt.com/docs/agent-configuration/speed), set `service_tier = "fast"` or `service_tier = "ultrafast"` under `[models.default]`. Keep the same model slug. **Faster speeds can use more of your ChatGPT allowance or credits.** Reasoning effort is independent of speed.
+
+Use `--service-tier` before `--` to override the file for one invocation. For example, preview the setting offline with the first command below. The second command tests Ultrafast with real plan usage. The standalone check defaults to Standard and reads the model and speed from its flags.
+
+```sh
+noca-chatgpt agent --profile lab --service-tier fast -- config --check
+noca-chatgpt check --live --profile lab --model "$MODEL_SLUG" --service-tier ultrafast
+```
+
+The host reports the configured speed on stderr. It removes this host-only setting from the container's configuration, so both images work without a rebuild. For `run`, `resume` and the live check, the host checks the current model catalog before inference. It sends [`priority` for Fast](https://developers.openai.com/api/docs/guides/fast-mode) and [`ultrafast` for Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode). The relay never retries at a different speed. An accelerated live check passes only when both completed responses confirm the requested speed.
 
 ## Run and inspect a task
 
@@ -110,7 +124,7 @@ noca-chatgpt agent --profile lab -- respond --task-id desktop-1 \
 noca-chatgpt agent --profile lab -- resume --task-id desktop-1
 ```
 
-For approvals, inspect the proposed actions and use the agent's `--decision` option. Keep the same model, profile, image, controller configuration and volume across resumes. The default state volume is `noca-agent-state`. To isolate a pilot, pass `--volume noca-pilot` before `--` on every agent command.
+For approvals, inspect the proposed actions and use the agent's `--decision` option. Keep the same model, speed, profile, image, controller configuration and volume across resumes. If you used a speed override for `run`, repeat it for `resume`. The default state volume is `noca-agent-state`. To isolate a pilot, pass `--volume noca-pilot` before `--` on every agent command.
 
 ## Handle an interruption
 
@@ -169,9 +183,9 @@ go test -race ./cmd/noca-chatgpt ./internal/chatgpt/...
 NOCA_TEST_PODMAN=1 go test -v -count=1 -run '^TestPodmanSignedAgent$' ./internal/chatgpt/responses
 ```
 
-The second command requires the local signed image. It creates and removes a test volume and runs `run`, `respond` and `resume` through the real relay with a simulated OpenAI transport.
+The second command requires the local signed image. It creates and removes a test volume and runs `run`, `respond` and `resume` through the real relay with a simulated OpenAI transport. It checks Fast on both model requests.
 
-To check pause and resume after an injected plan limit, use a local fork image ID from the build above.
+To check that an Ultrafast override survives pause and resume after an injected plan limit, use a local fork image ID from the build above.
 
 ```sh
 NOCA_TEST_FORK_IMAGE="${image_id:?build the fork image first}" \
