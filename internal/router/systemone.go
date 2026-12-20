@@ -19,7 +19,7 @@ const (
 	systemOneURL           = "https://api.typesafe.ai/v1/systemone"
 	systemOneModel         = "jev-1.16.0"
 	imagesHeader           = "TypeSafe-Danger-Zone-Images"
-	systemOneResponseLimit = 2 << 20
+	systemOneResponseLimit = 1 << 20
 )
 
 func (p *Proxy) handleSystemOne(w http.ResponseWriter, r *http.Request) {
@@ -123,7 +123,7 @@ func validSystemOneQuestions(questions map[string]any, images bool) bool {
 			return false
 		}
 		kind, ok := question["type"].(string)
-		if !ok || (kind == "box" && !images) {
+		if !ok || (kind != "choice" && kind != "noul" && !(kind == "box" && images)) {
 			return false
 		}
 	}

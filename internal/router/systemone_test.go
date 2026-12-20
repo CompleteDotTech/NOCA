@@ -33,6 +33,7 @@ func TestSystemOneRoutingAndImages(t *testing.T) {
 		{"images no header", imageSystemOne, "", true, true, false, 400, 0},
 		{"images enabled", imageSystemOne, "true", true, true, false, 200, 1},
 		{"wrong model", strings.Replace(textSystemOne, "jev-1.16.0", "other", 1), "", true, false, false, 400, 0},
+		{"unsupported decision", strings.Replace(textSystemOne, "noul", "unknown", 1), "", true, false, false, 400, 0},
 		{"box without image", strings.Replace(textSystemOne, "noul", "box", 1), "", true, true, false, 400, 0},
 		{"bad type", strings.Replace(textSystemOne, `"jev-1.16.0"`, `[]`, 1), "", true, true, false, 400, 0},
 	}
