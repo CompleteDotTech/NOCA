@@ -11,6 +11,7 @@ import json
 import mimetypes
 from pathlib import Path
 import re
+import time
 from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Callable, Literal
 
@@ -185,15 +186,34 @@ def repair_plan_arguments(args):
     return fields, sorted(set(lost) - set(fields))
 
 
+class _PlanningInterrupted(Exception):
+    """Yield to a queued control without consuming it or starting another request."""
+
+
 class _PlanningRequests(AuditHooks):
-    def __init__(self, limit: int | None, on_request=None, audit=None, retry=None):
+    def __init__(self, limit: int | None, on_request=None, audit=None, retry=None, control_pending=None):
         super().__init__(audit, retry=retry)
         self.limit = limit
         self.on_request = on_request
+        self.control_pending = control_pending
         self.rejection = None
+
+    def check_controls(self):
+        if self.control_pending is not None and self.control_pending():
+            raise _PlanningInterrupted()
+
+    async def pause(self, seconds):
+        if self.control_pending is None:
+            return await super().pause(seconds)
+        deadline = time.monotonic() + seconds
+        while seconds > 0:
+            self.check_controls()
+            await super().pause(min(seconds, 0.1))
+            seconds = deadline - time.monotonic()
 
     def reserve_retry(self):
         # Count attempted requests too, including provider failures and retries.
+        self.check_controls()
         if not self.has_request_budget():
             raise UsageLimitExceeded("Planning allocation exhausted")
         if self.on_request is not None:
@@ -308,7 +328,7 @@ async def create_plan(
     model: Model | None = None,
     context: dict | None = None,
     review: Callable[[Plan], str | None] | None = None,
-    on_request=None, audit=None,
+    on_request=None, audit=None, control_pending=None,
 ) -> PlanningResult:
     """Generate a proposal; the optional request callback persists usage only.
 
@@ -322,13 +342,13 @@ async def create_plan(
         query, settings=settings, request_budget=request_budget, model=model,
         output_types=[ToolOutput(Plan, name="propose_plan"), ToolOutput(Clarification, name="clarify")],
         instructions=INSTRUCTIONS + "\nFor replacements, retain all user requirements. To reuse a completed step, give its id with reuse=true; its recorded description, profile and skills are kept. Use new IDs for changed work. Never repeat the same failed action without an actionable correction. Ask a concrete question when information is missing.",
-        context=context or {}, review=review, on_request=on_request, audit=audit,
+        context=context or {}, review=review, on_request=on_request, audit=audit, control_pending=control_pending,
     )
 
 
 async def assess_task(query: str, *, settings: Settings, request_budget: int | None,
                       context: dict, model: Model | None = None, on_request=None, audit=None,
-                      images=()) -> PlanningResult:
+                      images=(), control_pending=None) -> PlanningResult:
     """images: (label, path, media_type) evidence, or legacy (label, path) pairs."""
     return await _propose(
         query, settings=settings, request_budget=request_budget, model=model,
@@ -401,7 +421,7 @@ condition; and nothing that should have stayed as it was was changed. A requirem
 that fails any of these checks is unmet; cite the observation that shows it.
 You cannot execute tools or declare the task successful. Ask a concrete question
 only when an answer is needed to resolve ambiguity.""",
-        context=context, on_request=on_request, audit=audit, images=images,
+        context=context, on_request=on_request, audit=audit, images=images, control_pending=control_pending,
     )
 
 
@@ -443,13 +463,13 @@ TRUNCATION_RETRY_EFFORTS = {"max": ("xhigh", "high"), "xhigh": ("high",)}
 
 
 async def _propose(query, *, settings, request_budget, model, output_types, instructions, context, review=None,
-                   on_request=None, audit=None, images=()):
+                   on_request=None, audit=None, images=(), control_pending=None):
     if not query.strip() or (request_budget is not None and (type(request_budget) is not int or request_budget < 0)):
         raise ValueError("A nonblank query and nonnegative integer budget or None are required")
     limit = min((n for n in (request_budget, settings.limits.max_model_requests) if n is not None), default=None)
     if limit == 0:
         return PlanningResult(None, "model_request_budget_exhausted", 0)
-    hooks = _PlanningRequests(limit, on_request, audit, ModelRetryPolicy.from_limits(settings.limits))
+    hooks = _PlanningRequests(limit, on_request, audit, ModelRetryPolicy.from_limits(settings.limits), control_pending)
 
     async def run(selected: Model, note: str = "", effort: str | None = None) -> PlanningResult:
         agent = Agent(
@@ -512,6 +532,8 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
             settings.model_for("planner"), settings.limits.request_timeout_seconds
         ) as selected:
             return await run_recovering_truncation(selected)
+    except _PlanningInterrupted:
+        return PlanningResult(None, "planning_interrupted", hooks.requests)
     except ChatGPTPlanError as exc:
         error = exc.code
     except UsageLimitExceeded:

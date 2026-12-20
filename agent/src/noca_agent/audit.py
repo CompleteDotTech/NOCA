@@ -133,15 +133,19 @@ class AuditHooks(Hooks):
         self.retry_policy = retry
         self._pause = pause
         self._budget = budget
+        self.retry_available = None
         self.limit: int | None = None
         self.requests = 0
         self.turn = 0
         self.request_id = None
 
     def has_request_budget(self):
-        """Vision and summary calls share their executor's allocation."""
+        return self.limit is None or self.requests < self.limit
+
+    def has_retry_budget(self):
+        """Vision and summary calls share their executor's local and task limits."""
         budget = self._budget if self._budget is not None else self
-        return budget.limit is None or budget.requests < budget.limit
+        return budget.has_request_budget() and (budget.retry_available is None or budget.retry_available())
 
     async def pause(self, seconds):
         """Wait before a retry; callers can supply cancellation-aware waiting."""
@@ -240,7 +244,7 @@ class _RetryModel(WrapperModel):
                     raise
                 # Skip a futile wait. Other executors can still use the shared
                 # task budget during backoff, so reserve only after the wait.
-                if isinstance(error, ChatGPTPlanError) and not self.hooks.has_request_budget():
+                if isinstance(error, ChatGPTPlanError) and not self.hooks.has_retry_budget():
                     raise
                 self.hooks.emit("model_error", error=type(error).__name__)
                 await self.hooks.pause(delay)

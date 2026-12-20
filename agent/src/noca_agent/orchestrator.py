@@ -558,9 +558,13 @@ class Orchestrator:
     def _remaining(self):
         return None if self.request_limit is None else max(0, self.request_limit - self._state()["used_requests"])
 
+    def _executor_retry_available(self):
+        # A sibling may have spent the last executor request. Leave one for assessment.
+        remaining = self._remaining()
+        return remaining is None or remaining > 1
+
     def _controls(self):
-        return [r for r in self._state()["requests"]
-                if r["kind"] != "input" and r["status"] == "pending"]
+        return self.store.pending_controls(self.task_id)
 
     def _save(self, status, reason, **kwargs):
         # A concurrent CLI writer can advance the revision. Retrying the atomic
@@ -843,7 +847,8 @@ class Orchestrator:
                 proposal = await create_plan(query, settings=self.settings,
                                              request_budget=self._remaining(), model=self.planner_model,
                                              context=self._context(), review=self._review_replacement,
-                                             on_request=self._reserve_request, audit=self._audit("planner"))
+                                             on_request=self._reserve_request, audit=self._audit("planner"),
+                                             control_pending=self._controls)
                 if proposal.error in CHATGPT_PLAN_ERRORS:
                     self.chatgpt_error = proposal.error
                 self._save("planning", "planning_returned", model_requests=proposal.model_requests)
@@ -951,7 +956,7 @@ class Orchestrator:
             assessment = await assess_task(query, settings=self.settings,
                                            request_budget=self._remaining(), context=context,
                                            model=self.planner_model, on_request=self._reserve_request, audit=self._audit("assessment"),
-                                           images=self._evidence_images())
+                                           images=self._evidence_images(), control_pending=self._controls)
             if assessment.error in CHATGPT_PLAN_ERRORS:
                 self.chatgpt_error = assessment.error
             self._save("running", "completion_assessed", model_requests=assessment.model_requests)
@@ -1057,6 +1062,7 @@ class Orchestrator:
             request_budget=allocation, cancel=cancel, model=self.executor_model,
             on_request=lambda: self._reserve_request(executor=True),
             on_substep=lambda step_id=step.id: self._reserve_request(step_id),
+            retry_available=self._executor_retry_available,
             substep_limit=self.substep_limit, audit=self._audit("executor", step.id),
             before_prediction=(lambda step_id=step.id: self.before_prediction(step_id)) if self.before_prediction else None,
             budget_notice=self._budget_notice if self.action_budget else None,

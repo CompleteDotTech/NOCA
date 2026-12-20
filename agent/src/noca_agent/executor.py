@@ -736,6 +736,7 @@ async def execute_step(
     approval_decisions: dict[str, bool] | None = None,
     on_request=None,
     on_substep=None,
+    retry_available: Callable[[], bool] | None = None,
     substeps: int | None = None,
     substep_limit: int | None = None,
     audit=None,
@@ -796,6 +797,7 @@ async def execute_step(
     hooks = _RunHooks(limit, workspace.resolve() / "artifacts", clients, cancel, approval_required,
                       on_request, on_substep, substeps, substep_limit, audit, before_prediction, retry,
                       budget_notice)
+    hooks.retry_available = retry_available
     hooks.observations = list(observations or [])
     hooks.operation_ids = set(operation_ids or [])
     clients.operation_ids.update(hooks.operation_ids)
