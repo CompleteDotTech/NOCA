@@ -28,7 +28,7 @@ def run(handler, state, questions, *, images=None, reserve=lambda: None):
 
 
 def response(answers, usage=None):
-    return httpx2.Response(200, json={"answers": answers, "usage": usage or
+    return httpx2.Response(200, json={"model": "jev-1.16.0", "answers": answers, "usage": usage or
                                       {"input_tokens": 9, "output_tokens": 3}})
 
 
@@ -65,14 +65,16 @@ def test_choice_and_box_and_missing_image_header():
                "loc": {"type": "box", "confidence": 0.9,
                        "box": {"left": 0.1, "right": 0.8, "top": 0.2, "bottom": 0.7}}}
     def handler(request):
-        assert "TypeSafe-Danger-Zone-Images" not in request.headers
+        assert request.headers["TypeSafe-Danger-Zone-Images"] == "true"
         return response(answers)
-    assert run(handler, {}, questions) == (answers, 9, 3)
+    images = {"screen": image()}
+    assert run(handler, {}, questions) == (None, 0, 0)
+    assert run(handler, {}, questions, images=images) == (answers, 9, 3)
     answers["loc"]["box"]["right"] = 0.05
-    assert run(handler, {}, questions) == (None, 9, 3)
+    assert run(handler, {}, questions, images=images) == (None, 9, 3)
     answers["loc"]["box"]["right"] = 0.8
     answers["kind"]["probabilities"]["b"] = True
-    assert run(handler, {}, questions) == (None, 9, 3)
+    assert run(handler, {}, questions, images=images) == (None, 9, 3)
 
 
 def test_bad_image_and_collisions_do_not_reserve():

@@ -69,6 +69,8 @@ class ServiceClients:
         self.operation_ids: set[str] = set()
         from .interaction import ComputerInteraction
         self.interaction = ComputerInteraction(self)
+        self._transport = transport
+        self._jev_http: httpx2.AsyncClient | None = None
         headers = {}
         if settings.services.auth_token:
             headers[settings.services.auth_header] = (
@@ -94,11 +96,26 @@ class ServiceClients:
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
 
+    @property
+    def jev_http(self) -> httpx2.AsyncClient:
+        # Never send the controller token, parser credentials or ambient proxy
+        # settings to the router. One connection pool per task, created on demand.
+        if self._jev_http is None:
+            self._jev_http = httpx2.AsyncClient(
+                transport=self._transport, timeout=self.settings.jev.timeout_seconds,
+                trust_env=False, follow_redirects=False,
+            )
+        return self._jev_http
+
     async def aclose(self) -> None:
         try:
             await self.http.aclose()
         finally:
-            await self.parser_http.aclose()
+            try:
+                await self.parser_http.aclose()
+            finally:
+                if self._jev_http is not None:
+                    await self._jev_http.aclose()
 
     async def request(
         self,

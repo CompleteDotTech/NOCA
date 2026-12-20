@@ -159,6 +159,13 @@ class ParserSettings(SettingsModel):
     _credential_ref = field_validator("api_key_ref")(nonblank_string)
 
 
+class JevSettings(SettingsModel):
+    """Jev decisions travel only through the fixed NOCA router."""
+    router_host: Literal["host.openshell.internal", "127.0.0.1"] = "host.openshell.internal"
+    timeout_seconds: float = Field(default=10, gt=0, le=60, allow_inf_nan=False)
+    threshold: float = Field(default=0.9, gt=0.5, le=1, allow_inf_nan=False)
+
+
 class TransferSettings(SettingsModel):
     relay_socket: Path = Path("/sandbox/.noca/mcp/relay/socket")
 
@@ -327,6 +334,8 @@ class Settings(SettingsModel):
     models: dict[Literal["default", "planner", "computer_use", "browser_use", "terminal_use", "vision"], ModelSettings] = Field(default_factory=dict)
     services: ServiceSettings = Field(default_factory=ServiceSettings)
     parser: ParserSettings = Field(default_factory=ParserSettings)
+    # Preserve the configuration fingerprints of tasks created before Jev.
+    jev: JevSettings = Field(default_factory=JevSettings, exclude_if=lambda j: not j.model_dump(exclude_defaults=True))
     limits: Limits = Field(default_factory=Limits)
     skills: SkillSettings = Field(default_factory=SkillSettings)
     transfer: TransferSettings = Field(default_factory=TransferSettings)

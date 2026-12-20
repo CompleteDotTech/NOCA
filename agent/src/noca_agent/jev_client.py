@@ -14,14 +14,15 @@ import warnings
 import httpx2
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+MODEL = "jev-1.16.0"
+MAX_IMAGE_BYTES = 16 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
-_MAX_REQUEST_BYTES = 32 * 1024 * 1024
+_MAX_REQUEST_BYTES = 25 * 1024 * 1024  # NOCA router limit
 _MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 def _open_image(raw: bytes) -> Image.Image:
-    if not isinstance(raw, bytes) or not raw or len(raw) > _MAX_IMAGE_BYTES:
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_IMAGE_BYTES:
         raise ValueError("Invalid image size")
     try:
         with warnings.catch_warnings():
@@ -32,7 +33,7 @@ def _open_image(raw: bytes) -> Image.Image:
                 if image.width * image.height > _MAX_PIXELS:
                     raise ValueError("Image has too many pixels")
                 image.load()
-                return ImageOps.exif_transpose(image).copy()
+                return ImageOps.exif_transpose(image)
     except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
         raise ValueError("Invalid image") from exc
@@ -54,12 +55,14 @@ def _prepare_image(raw: bytes) -> bytes:
         size = (min(1568, max(280, round(width * scale))),
                 min(1568, max(280, round(height * scale))))
         resized = image.resize(size, Image.Resampling.LANCZOS) if size != image.size else image
-        with BytesIO() as output:
-            resized.save(output, format="PNG")
+        # Strip embedded metadata and normalize unusual JPEG modes (e.g. CMYK).
+        with resized.convert("RGBA") as pixels, BytesIO() as output:
+            pixels.info.clear()
+            pixels.save(output, format="PNG")
             data = output.getvalue()
         if resized is not image:
             resized.close()
-        if len(data) > _MAX_IMAGE_BYTES:
+        if len(data) > MAX_IMAGE_BYTES:
             raise ValueError("Prepared image is too large")
         return data
 
@@ -111,7 +114,9 @@ async def decide(http: httpx2.AsyncClient, url: str, state: dict, questions: dic
     try:
         if not isinstance(state, dict) or not isinstance(questions, dict) or not questions:
             return None, 0, 0
-        body = {"model": "jev-1.16.0", "state": dict(state), "questions": questions}
+        if not images and any(q.get("type") == "box" for q in questions.values()):
+            return None, 0, 0
+        body = {"model": MODEL, "state": dict(state), "questions": questions}
         if images:
             assets = {}
             for key, raw in images.items():
@@ -142,9 +147,9 @@ async def decide(http: httpx2.AsyncClient, url: str, state: dict, questions: dic
                     return None, 0, 0
                 data.extend(chunk)
         result = json.loads(data)
-    except (httpx2.HTTPError, ValueError, UnicodeDecodeError):
+    except (httpx2.HTTPError, ValueError, RecursionError):
         return None, 0, 0
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or result.get("model") != MODEL:
         return None, 0, 0
     usage = result.get("usage")
     if not isinstance(usage, dict):
