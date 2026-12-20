@@ -160,6 +160,7 @@ a = Analysis(
         "computer_controller.platforms.linux.hyprland",
         "computer_controller.platforms.linux.native",
         "computer_controller.platforms.linux.wayland_tools",
+        "computer_controller.platforms.linux.wayland_devices",
         "computer_controller.platforms.linux.visual",
         "computer_controller.platforms.linux.x11",
         "computer_controller.main",
