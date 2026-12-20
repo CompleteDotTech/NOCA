@@ -529,6 +529,26 @@
       ]
     },
     {
+      "path": "third_party/licenses/go/github.com/coreos/go-oidc/v3@v3.22.0/LICENSE",
+      "sha256": "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14",
+      "sources": [
+        {
+          "inventory": "THIRD_PARTY_DEPENDENCIES.csv",
+          "scope": "Retained notice or declaration; this index records its file hash, not a new source-archive verification."
+        }
+      ]
+    },
+    {
+      "path": "third_party/licenses/go/github.com/coreos/go-oidc/v3@v3.22.0/NOTICE",
+      "sha256": "dccd26c6fd9c296daf44d0bc56bb4efc566edd4880381b3331c9a63e6e471338",
+      "sources": [
+        {
+          "inventory": "THIRD_PARTY_DEPENDENCIES.csv",
+          "scope": "Retained notice or declaration; this index records its file hash, not a new source-archive verification."
+        }
+      ]
+    },
+    {
       "path": "third_party/licenses/go/github.com/dustin/go-humanize@v1.1.0/LICENSE",
       "sha256": "a973b4498c13eb74baa2a8e5c351426a6826f2fcdd909916dbe53ee2e755fd71",
       "sources": [
@@ -551,6 +571,16 @@
     {
       "path": "third_party/licenses/go/github.com/fsnotify/fsnotify@v1.9.0/LICENSE",
       "sha256": "2dfbe6d2b5eb18b55148f3805d88648a09e0d17e38428123259afb08c8996e37",
+      "sources": [
+        {
+          "inventory": "THIRD_PARTY_DEPENDENCIES.csv",
+          "scope": "Retained notice or declaration; this index records its file hash, not a new source-archive verification."
+        }
+      ]
+    },
+    {
+      "path": "third_party/licenses/go/github.com/go-jose/go-jose/v4@v4.1.8/LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "sources": [
         {
           "inventory": "THIRD_PARTY_DEPENDENCIES.csv",
@@ -1007,7 +1037,7 @@
       ]
     },
     {
-      "path": "third_party/licenses/go/golang.org/x/oauth2@v0.35.0/LICENSE",
+      "path": "third_party/licenses/go/golang.org/x/oauth2@v0.36.0/LICENSE",
       "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "sources": [
         {
