@@ -244,7 +244,15 @@ class Orchestrator:
     def _chatgpt_recovery_reason(self, fresh: dict[str, str], active: set[str],
                                  renew: list[ExecutionResult]) -> str | None:
         """Decide whether a ChatGPT pause requires review beyond renewing individual approvals."""
-        if not self.chatgpt_error or not self.plan or (self.target and self.target == fresh):
+        if not self.plan or (self.target and self.target == fresh):
+            return None
+        # Renewing an approval clears the visible pause reason. The interrupted
+        # executor still owns evidence until it resumes or a replan drops it.
+        if not self.chatgpt_error and not any(
+            r.step_id in active and r.step_id not in self.reviewed_interruptions
+            and r.status == "interrupted" and r.error in CHATGPT_PLAN_ERRORS
+            for r in self.results.values()
+        ):
             return None
 
         # A replan can reuse old evidence. Renewing one approval cannot validate

@@ -669,12 +669,12 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resumed["used_requests"], paused["used_requests"])
         self.assertEqual(self.actions, ["echo verified"])
 
-    async def test_chatgpt_pause_renews_approval_when_only_its_target_changed(self):
+    async def _renew_browser_approval(self):
         from unittest.mock import patch
 
         paused = await self._pause_with_sibling_approval()
         old = self.answer(paused, {"decision": "approve"})
-        fresh = {**paused["checkpoint"]["target"], "browser_use": "changed"}
+        fresh = {**paused["checkpoint"]["target"], "browser_use": "changed-browser"}
         with patch.object(Orchestrator, "_target_state", return_value=fresh):
             renewed = await self.invoke(resume=True)
         self.assertEqual(renewed["status"], "awaiting_input")
@@ -684,6 +684,43 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(r["status"] for r in renewed["requests"] if r["id"] == old), "superseded")
         self.assertTrue(any(r["status"] == "pending" and r["payload"].get("approvals") for r in renewed["requests"]))
         self.assertEqual(renewed["used_requests"], paused["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+        return renewed
+
+    async def test_chatgpt_pause_renews_approval_when_only_its_target_changed(self):
+        await self._renew_browser_approval()
+
+    async def test_renewed_approval_rechecks_chatgpt_sibling_after_target_read_failure(self):
+        from unittest.mock import patch
+
+        renewed = await self._renew_browser_approval()
+        old = self.answer(renewed, {"decision": "approve"})
+        self.unavailable = True
+        with self.assertRaisesRegex(StoreError, "target_revalidation_failed"):
+            await self.invoke(resume=True)
+        self.unavailable = False
+        fresh = {**renewed["checkpoint"]["target"], "terminal_use": "changed-terminal"}
+        with patch.object(Orchestrator, "_target_state", return_value=fresh):
+            resumed = await self.invoke(resume=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
+        self.assertEqual(next(r["status"] for r in resumed["requests"] if r["id"] == old), "superseded")
+        self.assertEqual(resumed["used_requests"], renewed["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_replan_after_renewal_rechecks_chatgpt_sibling_target(self):
+        from unittest.mock import patch
+
+        renewed = await self._renew_browser_approval()
+        self.store.queue_control("t", "replan", "replan", {"message": "Verify release B"})
+        fresh = {**renewed["checkpoint"]["target"], "terminal_use": "changed-terminal"}
+        with patch.object(Orchestrator, "_target_state", return_value=fresh):
+            resumed = await self.invoke(resume=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
+        self.assertIn("Verify release B", resumed["checkpoint"]["requirements"])
+        self.assertEqual(resumed["used_requests"], renewed["used_requests"])
+        self.assertEqual(self.plan_calls, 1)
         self.assertEqual(self.actions, ["echo verified"])
 
     async def test_stop_during_chatgpt_pause_takes_precedence(self):
