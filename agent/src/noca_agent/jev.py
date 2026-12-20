@@ -4,9 +4,11 @@
 """Step-scoped access to advisory decisions, without controller credentials."""
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Coroutine
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from pydantic_ai import ModelRetry, RunUsage
@@ -17,6 +19,13 @@ from .visual_tools import select_artifact
 
 if TYPE_CHECKING:
     from .executor import _RunHooks
+
+
+_T = TypeVar("_T")
+
+
+class _PredictionBudgetReserved(Exception):
+    """A pending Jev batch can no longer leave room for a prediction."""
 
 
 class JevContext:
@@ -33,8 +42,29 @@ class JevContext:
         self.check_cancel = hooks.check_cancel
         self.pause = hooks.pause
 
-    def image(self, observation_id: str, artifact_index: int | None = None) -> bytes:
-        """Accept only an executor-created image from the current step."""
+    async def cancellable(self, operation: Coroutine[Any, Any, _T]) -> _T:
+        """Run an operation until it completes or the step is interrupted."""
+        cancel = self.hooks.cancel
+        if cancel is None:
+            return await operation
+        try:
+            self.check_cancel()
+        except BaseException:
+            operation.close()
+            raise
+
+        work = asyncio.create_task(operation)
+        interrupted = asyncio.create_task(cancel.wait())
+        try:
+            await asyncio.wait((work, interrupted), return_when=asyncio.FIRST_COMPLETED)
+            self.check_cancel()
+            return work.result()
+        finally:
+            work.cancel()
+            interrupted.cancel()
+            await asyncio.gather(work, interrupted, return_exceptions=True)
+
+    def _artifact(self, observation_id: str, artifact_index: int | None) -> tuple[int, Path]:
         self.check_cancel()
         observation = next((o for o in self.observations if o.id == observation_id), None)
         if observation is None or observation.tool not in {"computer", "computer_action", "browser"}:
@@ -46,6 +76,16 @@ class JevContext:
         if (image.parent != self.hooks.artifacts or image.stem != f"{observation_id}-{index}"
                 or observation.artifact_media_type(path) not in {"image/png", "image/jpeg"}):
             raise ModelRetry("Select a retained screenshot from this step.")
+        return index, image
+
+    def artifact_index(self, observation_id: str, artifact_index: int | None = None) -> int:
+        """Resolve the index of the chosen screenshot without opening it."""
+        index, _ = self._artifact(observation_id, artifact_index)
+        return index
+
+    def image(self, observation_id: str, artifact_index: int | None = None) -> bytes:
+        """Accept only an executor-created image from the current step."""
+        _, image = self._artifact(observation_id, artifact_index)
         try:
             if image.is_symlink() or not image.is_file():
                 raise ValueError
@@ -60,7 +100,12 @@ class JevContext:
         """One reserved request per batch. Leave room for the next executor turn."""
         self.check_cancel()
         hooks = self.hooks
-        if hooks.limit is not None and hooks.requests + 1 >= hooks.limit:
+
+        def budget_available() -> bool:
+            local = hooks.limit is None or hooks.requests + 1 < hooks.limit
+            return local and (hooks.may_request_jev is None or hooks.may_request_jev())
+
+        if not budget_available():
             hooks.emit("jev_skipped", reason="request_budget")
             return None
 
@@ -69,22 +114,36 @@ class JevContext:
 
         def reserve():
             nonlocal sent
+            if not budget_available():
+                raise _PredictionBudgetReserved()
             hooks.reserve_vision()
             sent = True
             hooks.emit("jev_request", decision_id=request_id, model=MODEL,
                        questions=len(questions), images=len(images or {}))
 
+        answers: dict | None = None
+        inputs = outputs = 0
+
+        async def request() -> None:
+            nonlocal answers, inputs, outputs
+            answers, inputs, outputs = await decide(
+                self.clients.jev_http, f"http://{self.settings.router_host}:8090/v1/systemone",
+                state, questions, images=images, reserve=reserve,
+            )
+
         start = monotonic()
-        answers, inputs, outputs = await decide(
-            self.clients.jev_http, f"http://{self.settings.router_host}:8090/v1/systemone",
-            state, questions, images=images, reserve=reserve,
-        )
-        if sent:
-            self.usage.incr(RunUsage(requests=1, input_tokens=inputs, output_tokens=outputs,
-                                     details={"jev_input_tokens": inputs, "jev_output_tokens": outputs}))
-            hooks.emit("jev_response", decision_id=request_id, model=MODEL, valid=answers is not None,
-                       input_tokens=inputs, output_tokens=outputs, elapsed_ms=round((monotonic() - start) * 1000))
-        else:
+        try:
+            await self.cancellable(request())
+        except _PredictionBudgetReserved:
+            hooks.emit("jev_skipped", reason="request_budget")
+            return None
+        finally:
+            if sent:
+                self.usage.incr(RunUsage(requests=1, input_tokens=inputs, output_tokens=outputs,
+                                         details={"jev_input_tokens": inputs, "jev_output_tokens": outputs}))
+                hooks.emit("jev_response", decision_id=request_id, model=MODEL, valid=answers is not None,
+                           input_tokens=inputs, output_tokens=outputs, elapsed_ms=round((monotonic() - start) * 1000))
+        if not sent:
             hooks.emit("jev_skipped", reason="invalid_payload")
         self.check_cancel()
         return answers
