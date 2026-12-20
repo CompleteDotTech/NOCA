@@ -123,7 +123,7 @@ func assertInterruptedRotation(t *testing.T, body string) {
 	if calls.Load() != 1 {
 		t.Error("replayed refresh after interrupted exchange")
 	}
-	if state, err := s.Status("lab"); err != nil || state.Connected || state.Enabled {
+	if state, err := s.Status(t.Context(), "lab"); err != nil || state.Connected || state.Enabled {
 		t.Errorf("interrupted rotation should require sign-in: %v %v", state, err)
 	}
 }

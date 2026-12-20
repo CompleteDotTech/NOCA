@@ -55,7 +55,7 @@ type account struct {
 	id, token string
 }
 
-func (a *account) Status(string) (session.Status, error) {
+func (a *account) Status(context.Context, string) (session.Status, error) {
 	return session.Status{ID: a.id, Connected: true, Enabled: true}, nil
 }
 

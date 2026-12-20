@@ -36,7 +36,7 @@ type modelAPI interface {
 }
 
 type profileStore interface {
-	Status(string) (session.Status, error)
+	Status(context.Context, string) (session.Status, error)
 	AccessTokenFor(context.Context, string, string) (string, error)
 }
 
@@ -114,7 +114,7 @@ func (c config) validateModel() error {
 // Bind the model and the verified registration once. Refreshes can rotate the
 // session during a long task without switching which account pays for it.
 func (l *Launcher) bind(ctx context.Context, model string) (string, completeFunc, error) {
-	state, err := l.Profiles.Status(l.Profile)
+	state, err := l.Profiles.Status(ctx, l.Profile)
 	if err != nil {
 		return "", nil, err
 	}

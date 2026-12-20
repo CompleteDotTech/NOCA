@@ -51,7 +51,7 @@ func TestProfileBindingsAndHostID(t *testing.T) {
 	}
 	p := savedGrant(t, s, "lab")
 	q := savedGrant(t, s, "second")
-	current, err := s.Status("lab")
+	current, err := s.Status(ctx, "lab")
 	if err != nil || !current.Connected || !current.Enabled || p.ID == q.ID || current.ID != p.ID {
 		t.Fatalf("unexpected profile status %v, error %v", current, err)
 	}
@@ -86,13 +86,44 @@ func TestStatusDuringRotation(t *testing.T) {
 	}
 	other := New(s.root)
 	other.issuer = s.issuer
+	// Interrupt one status call while the rotation still owns the lock.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	interrupted := make(chan error, 1)
+	go func() {
+		_, err := other.Status(ctx, "lab")
+		interrupted <- err
+	}()
+	time.AfterFunc(20*time.Millisecond, cancel)
+	select {
+	case err := <-interrupted:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected status cancellation during rotation, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("status ignored cancellation while waiting for the rotation")
+	}
 	time.AfterFunc(50*time.Millisecond, func() { close(release) })
-	state, err := other.Status("lab")
+	state, err := other.Status(t.Context(), "lab")
 	if refreshErr := <-done; refreshErr != nil {
 		t.Fatal(refreshErr)
 	}
 	if err != nil || state.ID != p.ID || !state.Connected || !state.Enabled {
 		t.Fatalf("live rotation reported as a sign-out: %v %v", state, err)
+	}
+}
+
+func TestLockRespectsCallerDeadline(t *testing.T) {
+	s := New(t.TempDir())
+	unlock, err := s.profileLock(t.Context(), "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := s.AccessToken(ctx, "lab"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected caller deadline while waiting for the profile lock, got %v", err)
 	}
 }
 
@@ -103,7 +134,7 @@ func TestPrivateSessionFiles(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "sessions"))
 	savedGrant(t, s, "work")
 	for _, label := range []string{"", ".", "..", "../lab", "/absolute", "not a profile"} {
-		if _, err := s.Status(label); !errors.Is(err, errInvalidProfile) {
+		if _, err := s.Status(t.Context(), label); !errors.Is(err, errInvalidProfile) {
 			t.Errorf("invalid name accepted: %q", label)
 		}
 	}
@@ -116,13 +147,13 @@ func TestPrivateSessionFiles(t *testing.T) {
 	if err := os.Symlink(path, filepath.Join(s.root, "alias.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Status("alias"); err == nil {
+	if _, err := s.Status(t.Context(), "alias"); err == nil {
 		t.Fatal("symlink followed")
 	}
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Status("work"); err == nil {
+	if _, err := s.Status(t.Context(), "work"); err == nil {
 		t.Fatal("public profile accepted")
 	}
 }

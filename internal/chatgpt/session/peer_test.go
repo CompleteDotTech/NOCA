@@ -126,7 +126,7 @@ func TestLoginViaPeer(t *testing.T) {
 		again.Get("ext_agent_host_id") != first.Get("ext_agent_host_id") {
 		t.Fatal("remote sign-in lost the selected registration or reused state")
 	}
-	if state, err := s.Status("lab"); err != nil || !state.Enabled {
+	if state, err := s.Status(t.Context(), "lab"); err != nil || !state.Enabled {
 		t.Fatal("host did not save the verified session")
 	}
 }

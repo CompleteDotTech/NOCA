@@ -138,7 +138,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "login":
 		return opt.login(ctx, store, stdout, stderr)
 	case "status":
-		return printStatus(store, opt.profile, stdout)
+		return printStatus(ctx, store, opt.profile, stdout)
 	case "models":
 		return listModels(ctx, store, client, opt.profile, stdout)
 	case "check":
@@ -173,8 +173,8 @@ func (o options) login(ctx context.Context, store *session.Store, stdout, stderr
 	return err
 }
 
-func printStatus(store *session.Store, profile string, out io.Writer) error {
-	state, err := store.Status(profile)
+func printStatus(ctx context.Context, store *session.Store, profile string, out io.Writer) error {
+	state, err := store.Status(ctx, profile)
 	if err != nil && !errors.Is(err, session.ErrLoginRequired) {
 		return err
 	}

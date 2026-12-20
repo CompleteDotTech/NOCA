@@ -88,7 +88,7 @@ func (p profileRecord) enabled() bool {
 	return slices.Contains(p.Scopes, planScope) && slices.Contains(p.Scopes, "resource.invoke")
 }
 
-func (s *Store) Status(profile string) (Status, error) {
+func (s *Store) Status(ctx context.Context, profile string) (Status, error) {
 	p, err := s.load(profile)
 	if errors.Is(err, os.ErrNotExist) {
 		return Status{}, ErrLoginRequired
@@ -99,7 +99,7 @@ func (s *Store) Status(profile string) (Status, error) {
 	if p.Refreshing {
 		// A live rotation owns the lock. Only a marker that survives it
 		// indicates an interrupted exchange that requires another login.
-		err = s.lockedProfile(context.Background(), profile, func(current *profileRecord) error {
+		err = s.lockedProfile(ctx, profile, func(current *profileRecord) error {
 			p = *current
 			return nil
 		})
@@ -116,9 +116,12 @@ func (s *Store) lock(ctx context.Context, name string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if ok, err := l.TryLockContext(ctx, 20*time.Millisecond); err != nil || !ok {
+	if ok, err := l.TryLockContext(waitCtx, 20*time.Millisecond); err != nil || !ok {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, credentials.ErrLocked
 	}
 	return func() { _ = l.Unlock() }, nil

@@ -24,7 +24,7 @@ import (
 
 type syntheticProfile struct{}
 
-func (syntheticProfile) Status(string) (session.Status, error) {
+func (syntheticProfile) Status(context.Context, string) (session.Status, error) {
 	return session.Status{ID: "example-registration", Connected: true, Enabled: true}, nil
 }
 func (syntheticProfile) AccessTokenFor(_ context.Context, label, id string) (string, error) {
