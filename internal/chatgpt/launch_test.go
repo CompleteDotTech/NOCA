@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -172,7 +171,11 @@ test -z "${NOCA_AGENT_SERVICES__AUTH_TOKEN-}"
 case "$1" in
 run)
     trap 'exit 130' INT
-    printf 'owned' > "${2#--cidfile=}"
+    for arg do
+        case "$arg" in
+        --cidfile=*) printf 'owned' > "${arg#--cidfile=}" ;;
+        esac
+    done
     printf 'ready'
     while :; do sleep 0.05; done
     ;;
@@ -195,8 +198,9 @@ esac
 	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "fake-service-token")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	l := Launcher{Stdout: cancelOnOutput(cancel), Stderr: io.Discard}
-	err := l.run(ctx, []string{"run"}, "image", dir, []string{"run"})
+	l := Launcher{Volume: "state", Stdout: cancelOnOutput(cancel), Stderr: io.Discard}
+	command := l.podmanCommand("image", []string{"run"}, &podmanSnapshot{dir: dir})
+	err := l.run(ctx, command)
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 130 || ctx.Err() != context.Canceled {
 		t.Fatalf("expected a graceful interrupt, got %v (%v)", err, ctx.Err())
@@ -230,30 +234,29 @@ func verifyArguments(t *testing.T, args, image string) {
 	}
 }
 
-func TestLocalTerminalRequiresExplicitPort(t *testing.T) {
-	for _, bad := range []int{-1, 65536, relayPort} {
-		l := Launcher{Volume: "state", LocalTerminalPort: bad}
-		if _, err := l.baseOptions(); err == nil {
-			t.Errorf("accepted port %d", bad)
+func TestLiteControllerCommandsNeedNoProfile(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux tmpfs mounts")
+	}
+	out := fakePodman(t)
+	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "")
+	l := Launcher{ConfigDir: t.TempDir(), Volume: "state", LocalTerminalPort: 18543, Stdout: out, Stderr: io.Discard}
+	cfg := testConfig + "[services]\nca_file='/config/service-ca.pem'"
+	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.ConfigDir, "service-ca.pem"), []byte("test-ca"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"lite-request", "lite-view"} {
+		out.Reset()
+		if err := l.Agent(t.Context(), []string{command}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	l := Launcher{Volume: "state"}
-	if got := l.network(nil, "run", 35211); !slices.Equal(got, []string{"--network=pasta:-T,18427:35211"}) {
-		t.Fatal("unexpected forwarding by default")
-	}
-	l.LocalTerminalPort = 18543
-	for _, tc := range []struct {
-		command string
-		relay   int
-		want    string
-	}{
-		{"config", 0, "--network=none"},
-		{"run", 35211, "--network=pasta:-T,18427:35211,-T,18543:18543"},
-		{"lite-request", 0, "--network=pasta:-T,18543:18543"},
-	} {
-		got := l.network(nil, tc.command, tc.relay)
-		if !slices.Equal(got, []string{"--env", "NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:18543", tc.want}) {
-			t.Errorf("%s: %v", tc.command, got)
+		args := out.String()
+		if !strings.Contains(args, "--network=pasta:-T,18543:18543\n") || !strings.Contains(args, "/p/offline/v1") ||
+			!strings.Contains(args, "dst=/config/service-ca.pem,readonly") || strings.Contains(args, "service-key") {
+			t.Errorf("%s: unexpected controller or model arguments", command)
 		}
 	}
 }

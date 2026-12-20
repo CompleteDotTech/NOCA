@@ -28,8 +28,6 @@ const (
 	// release index is the same one pinned in 3p_agents/codex/Dockerfile.
 	amd64Release = "ghcr.io/nvidia/noca@sha256:3f37f76646f58482aa8fe30f314cf8a1c969560223164b2560bea908d1f80bdb"
 	releaseIndex = "ghcr.io/nvidia/noca@sha256:3428c54b5bf0eff4ce4fad57e80d9639af73d7c7da2b99664b2e1cd5e2c0354d"
-	relayPort    = 18427
-	modelEnv     = "NOCA_AGENT_MODELS__DEFAULT__"
 )
 
 type modelAPI interface {
@@ -154,7 +152,6 @@ func (l *Launcher) LiveCheck(ctx context.Context, model string) error {
 	return Check(ctx, model, complete)
 }
 
-var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var pinnedImage = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._:/-]*@)?sha256:[0-9a-f]{64}$`)
 
 func (l *Launcher) image() (string, error) {
@@ -173,32 +170,8 @@ func (l *Launcher) image() (string, error) {
 	return releaseIndex, nil
 }
 
-func (l *Launcher) baseOptions() ([]string, error) {
-	if l.LocalTerminalPort < 0 || l.LocalTerminalPort > 65535 || l.LocalTerminalPort == relayPort {
-		return nil, errors.New("choose a local terminal port from 1 through 65535 other than the model relay port 18427")
-	}
-	if !volumeName.MatchString(l.Volume) {
-		return nil, errors.New("invalid Podman volume name")
-	}
-	return []string{
-		"run", "--rm", "--pull=never", "--init", "--read-only", "--http-proxy=false",
-		"--userns=keep-id:uid=10001,gid=10001", "--user", "10001:10001",
-		"--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777", "--cap-drop=all", "--security-opt=no-new-privileges",
-		"--mount", "type=volume,src=" + l.Volume + ",dst=/var/lib/noca",
-	}, nil
-}
-
-func mount(source, dest string) string {
-	// Only relabel per-invocation snapshots, never the operator's originals.
-	return "--mount=type=bind,src=" + source + ",dst=" + dest + ",readonly,relabel=private"
-}
-
-func (l *Launcher) run(ctx context.Context, options []string, image, dir string, args []string) error {
-	cid := "--cidfile=" + filepath.Join(dir, "container.id")
-	if dir != "" {
-		options = append(options, cid)
-	}
-	cmd := exec.CommandContext(ctx, "podman", append(append(options, image), args...)...)
+func (l *Launcher) run(ctx context.Context, command podmanCommand) error {
+	cmd := exec.CommandContext(ctx, "podman", command.run...)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool {
 		return strings.HasPrefix(v, "NOCA_AGENT_SERVICES__AUTH_TOKEN=")
 	})
@@ -208,12 +181,12 @@ func (l *Launcher) run(ctx context.Context, options []string, image, dir string,
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
-	if dir != "" && ctx.Err() != nil {
+	if len(command.stop) != 0 && ctx.Err() != nil {
 		// WaitDelay can kill the Podman client without stopping its container.
 		// --ignore also covers a CID file already removed by --rm.
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		stop := exec.CommandContext(cleanup, "podman", "stop", "--ignore", "--time=2", cid)
+		stop := exec.CommandContext(cleanup, "podman", command.stop...)
 		stop.Env = cmd.Env
 		if stop.Run() != nil {
 			_, _ = fmt.Fprintln(l.Stderr, "Could not confirm that Podman stopped the interrupted container.")
@@ -230,26 +203,25 @@ func (l *Launcher) Agent(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	options, err := l.baseOptions()
-	if err != nil {
+	if err := l.validatePodman(); err != nil {
 		return err
 	}
 	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
-		return l.run(ctx, append(options, "--network=none"), image, "", args)
+		return l.run(ctx, l.podmanCommand(image, args, nil))
 	}
 	switch args[0] {
 	case "list", "status", "result", "events", "respond", "replan", "lite-start", "lite-tools", "lite-status", "lite-terminate":
-		return l.run(ctx, append(options, "--network=none"), image, "", args)
+		return l.run(ctx, l.podmanCommand(image, args, nil))
 	case "run", "resume", "config", "pause", "stop", "lite-request", "lite-view":
 	default:
 		return errors.New("unsupported agent subcommand. Run noca-chatgpt agent -- --help")
 	}
-	return l.configured(ctx, args, options, image)
+	return l.configured(ctx, args, image)
 }
 
 // A private snapshot binds what was validated to what Podman actually
 // mounts, even when a config file is replaced concurrently.
-func (l *Launcher) configured(ctx context.Context, args, options []string, image string) (result error) {
+func (l *Launcher) configured(ctx context.Context, args []string, image string) (result error) {
 	dir, err := os.MkdirTemp("/dev/shm", "noca-chatgpt-")
 	if err != nil {
 		return err
@@ -263,21 +235,19 @@ func (l *Launcher) configured(ctx context.Context, args, options []string, image
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(dir, "agent.toml"), data, 0600); err != nil {
+	if err = os.WriteFile(filepath.Join(dir, agentConfigName), data, 0600); err != nil {
 		return err
 	}
-	options = append(options, mount(filepath.Join(dir, "agent.toml"), "/config/agent.toml"),
-		"--env", "NOCA_AGENT_CONFIG=/config/agent.toml")
+	snapshot := podmanSnapshot{dir: dir, serviceCA: cfg.Services.CA, maxRequests: cfg.Limits.Requests}
 	if token := os.Getenv("NOCA_AGENT_SERVICES__AUTH_TOKEN"); token != "" {
-		file := filepath.Join(dir, "service-key")
+		file := filepath.Join(dir, serviceKeyName)
 		if err := os.WriteFile(file, []byte(token), 0600); err != nil {
 			return err
 		}
-		options = append(options, mount(file, "/run/noca-service-key"),
-			"--env", "NOCA_AGENT_SERVICES__AUTH_TOKEN_FILE=/run/noca-service-key")
+		snapshot.hasServiceKey = true
 	}
 	if cfg.Services.CA != "" {
-		ca := filepath.Join(l.ConfigDir, "service-ca.pem")
+		ca := filepath.Join(l.ConfigDir, serviceCAName)
 		if info, err := os.Lstat(ca); err != nil || !info.Mode().IsRegular() {
 			return errors.New("expected service-ca.pem beside chatgpt.toml")
 		}
@@ -285,46 +255,24 @@ func (l *Launcher) configured(ctx context.Context, args, options []string, image
 		if err != nil {
 			return err
 		}
-		file := filepath.Join(dir, "service-ca.pem")
+		file := filepath.Join(dir, serviceCAName)
 		if err := os.WriteFile(file, pem, 0600); err != nil {
 			return err
 		}
-		options = append(options, mount(file, cfg.Services.CA))
 	}
-	return l.withModel(ctx, args, options, image, dir, cfg)
+	return l.withModel(ctx, args, image, cfg, snapshot)
 }
 
-// A loopback-only controller needs its own pasta TCP mapping. Keep this
-// explicit so a TOML file alone cannot expose host services to a container.
-func (l *Launcher) network(options []string, command string, port int) []string {
-	var mappings []string
-	if port != 0 {
-		mappings = append(mappings, fmt.Sprintf("-T,%d:%d", relayPort, port))
-	}
-	if p := l.LocalTerminalPort; p != 0 {
-		options = append(options, "--env", fmt.Sprintf("NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:%d", p))
-		mappings = append(mappings, fmt.Sprintf("-T,%d:%d", p, p))
-	}
-	if command == "config" {
-		return append(options, "--network=none")
-	}
-	if len(mappings) > 0 {
-		return append(options, "--network=pasta:"+strings.Join(mappings, ","))
-	}
-	return options
-}
-
-func (l *Launcher) withModel(ctx context.Context, args, options []string, image, dir string, cfg config) error {
-	id, key := "offline", "offline"
-	relayHostPort := 0
+func (l *Launcher) withModel(ctx context.Context, args []string, image string, cfg config, snapshot podmanSnapshot) error {
+	snapshot.profileID = "offline"
+	key := "offline"
 	if args[0] == "run" || args[0] == "resume" {
 		model := strings.TrimSpace(cfg.Models["default"]["model"].(string))
 		profile, complete, err := l.bind(ctx, model)
 		if err != nil {
 			return err
 		}
-		id = profile
-		r := &relay{path: "/p/" + id + "/v1/responses", complete: complete, remaining: cfg.Limits.Requests,
+		r := &relay{path: "/p/" + profile + "/v1/responses", complete: complete, remaining: cfg.Limits.Requests,
 			timeout: time.Duration(cfg.Limits.Timeout * 0.95 * float64(time.Second)), diagnostics: l.Stderr}
 		port, closeRelay, err := r.listen(ctx)
 		if err != nil {
@@ -332,21 +280,12 @@ func (l *Launcher) withModel(ctx context.Context, args, options []string, image,
 		}
 		defer closeRelay()
 		key = r.key
-		relayHostPort = port
+		snapshot.profileID = profile
+		snapshot.relayHostPort = port
 	}
-	options = l.network(options, args[0], relayHostPort)
-	file := filepath.Join(dir, "model-key")
+	file := filepath.Join(snapshot.dir, modelKeyName)
 	if err := os.WriteFile(file, []byte(key), 0600); err != nil {
 		return err
 	}
-	options = append(options, mount(file, "/run/noca-model-key"),
-		"--env", fmt.Sprintf("%sBASE_URL=http://127.0.0.1:%d/p/%s/v1", modelEnv, relayPort, id),
-		"--env", modelEnv+"API_KEY_FILE=/run/noca-model-key",
-		"--env", fmt.Sprintf("NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=%d", cfg.Limits.Requests))
-	if l.ForkImage != "" {
-		options = append(options, "--env", modelEnv+"CHATGPT_PLAN=true")
-	} else {
-		options = append(options, "--env", "NOCA_AGENT_LIMITS__MODEL_RETRIES=0")
-	}
-	return l.run(ctx, options, image, dir, args)
+	return l.run(ctx, l.podmanCommand(image, args, &snapshot))
 }
