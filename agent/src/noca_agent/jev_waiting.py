@@ -60,31 +60,69 @@ def _download_source(observation, download_id, session_id):
     if command not in ("downloads", "download_status", "download_progress"):
         return False
     records = payload if isinstance(payload, list) else [payload]
-    return any(isinstance(record, dict)
-               and any(key in record for key in ("id", "download_id"))
-               and all(record[key] == download_id for key in ("id", "download_id") if key in record)
-               for record in records)
+    return any(_matches_download(record, download_id) for record in records)
 
 
-def _screenshot(value):
-    if isinstance(value, dict):
-        encoded = value.get("screenshot")
-        if isinstance(encoded, str):
-            try:
-                raw = base64.b64decode(encoded, validate=True)
-            except ValueError:
-                return None
-            return raw if raw.startswith(b"\x89PNG\r\n\x1a\n") else None
-        for child in value.values():
-            found = _screenshot(child)
-            if found is not None:
-                return found
-    elif isinstance(value, list):
-        for child in value:
-            found = _screenshot(child)
-            if found is not None:
-                return found
+def _matches_download(record, download_id):
+    if not isinstance(record, dict):
+        return False
+    identifiers = [record[key] for key in ("id", "download_id") if key in record]
+    return bool(identifiers) and all(value == download_id for value in identifiers)
+
+
+def _visual_state(capture):
+    if isinstance(capture, dict) and capture.get("ok", True) is True:
+        data = capture.get("data")
+        if isinstance(data, dict) and isinstance(data.get("state"), dict):
+            return data["state"]
     return None
+
+
+def _capture_scope(state):
+    if state is None or "base_state_id" in state or "base_region_capture_px" in state:
+        return None
+    if "header" not in state and "geometry" not in state:
+        return {}  # Older direct, unscoped screenshots carry no geometry.
+    header, geometry = state.get("header"), state.get("geometry")
+    if not isinstance(header, dict) or not isinstance(geometry, dict):
+        return None
+    if header.get("lane", "visual") != "visual":
+        return None
+    scope = {key: header[key] for key in ("root_id", "root_generation", "service_instance_id", "resource_key")
+             if key in header}
+    if "display_id" in geometry:
+        scope["display_id"] = geometry["display_id"]
+    if not scope.get("root_id"):
+        return None
+    for key, value in scope.items():
+        if key == "root_generation":
+            if type(value) is not int or value < 1:
+                return None
+        elif not isinstance(value, str) or not value.strip():
+            return None
+    return scope
+
+
+def _source_capture(observation):
+    result = observation.result
+    if observation.tool == "computer":
+        return result
+    if observation.tool == "jev_wait_until" and isinstance(result, dict):
+        return result.get("capture")
+    # Action successors have geometry but omit the root header. Browser screenshots
+    # are also outside the computer controller's capture scope.
+    return None
+
+
+def _screenshot(state):
+    encoded = state.get("screenshot")
+    if not isinstance(encoded, str):
+        return None
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return None
+    return raw if raw.startswith(b"\x89PNG\r\n\x1a\n") else None
 
 
 def tools(ctx) -> list:
@@ -100,10 +138,26 @@ def tools(ctx) -> list:
         a specific visible state, not an action. Each attempt is a read-only capture.
         """
         _limits(attempts, interval_seconds)
-        _observation(ctx, observation_id)
+        observation = _observation(ctx, observation_id)
         if not isinstance(condition, str) or not condition.strip() or len(condition) > 300:
             raise ModelRetry("Describe the visible condition in 1 to 300 characters")
         ctx.image(observation_id)  # Validate the cited source even though each poll is fresh.
+        source = {"source_observation_id": observation_id}
+        state = _visual_state(_source_capture(observation))
+        scope = _capture_scope(state)
+        arguments = observation.arguments or {}
+        if (scope is None or ("root_id" in arguments and "root_id" not in scope)
+                or ("display_id" in arguments and "display_id" not in scope)):
+            return {"status": "unavailable", **source, "polls": 0}
+        params = {}
+        resource_key = scope.get("resource_key", "")
+        # With a display selector, the controller may still assign its desktop
+        # root to the state header. Its geometry is what limits the actual pixels.
+        if ("display_id" in scope and (resource_key.startswith("desktop:")
+                or ("root_id" not in arguments and ("display_id" in arguments or not resource_key)))):
+            params["display_id"] = scope["display_id"]
+        elif "root_id" in scope:
+            params["root_id"] = scope["root_id"]
         previous = None
         capture = None
         polls = 0
@@ -113,15 +167,18 @@ def tools(ctx) -> list:
                 await ctx.pause(interval_seconds)
                 ctx.check_cancel()
             try:
-                capture = await ctx.clients.interaction.computer("screenshot")
+                capture = await ctx.cancellable(ctx.clients.interaction.computer("screenshot", **params))
             except ServiceError:
-                return {"status": "unavailable", "source_observation_id": observation_id,
+                return {"status": "unavailable", **source,
                         "polls": polls, **({"capture": capture} if capture is not None else {})}
+            ctx.check_cancel()
             polls += 1
-            raw = _screenshot(capture)
+            state = _visual_state(capture)
+            if _capture_scope(state) != scope:
+                return {"status": "unavailable", **source, "polls": polls}
+            raw = _screenshot(state)
             if raw is None:
-                return {"status": "unavailable", "source_observation_id": observation_id,
-                        "polls": polls}
+                return {"status": "unavailable", **source, "polls": polls}
             if raw == previous:
                 continue
             previous = raw
@@ -133,17 +190,13 @@ def tools(ctx) -> list:
                 images={"screen": raw},
             )
             if answers is None:
-                return {"status": "unknown", "source_observation_id": observation_id,
-                        "polls": polls, "capture": capture}
+                return {"status": "unknown", **source, "polls": polls, "capture": capture}
             probability = answers["present"]["noul"]
             if probability >= ctx.threshold:
-                return {"status": "condition_observed", "source_observation_id": observation_id,
-                        "polls": polls, "capture": capture}
-            if probability > 1 - ctx.threshold:
-                return {"status": "unknown", "source_observation_id": observation_id,
-                        "polls": polls, "capture": capture}
-        return {"status": "not_observed", "source_observation_id": observation_id,
-                "polls": polls, "capture": capture}
+                return {"status": "condition_observed", **source, "polls": polls, "capture": capture}
+            if 1 - probability < ctx.threshold:
+                return {"status": "unknown", **source, "polls": polls, "capture": capture}
+        return {"status": "not_observed", **source, "polls": polls, "capture": capture}
 
     async def jev_wait_download(
         observation_id: str,
@@ -164,28 +217,35 @@ def tools(ctx) -> list:
             raise ModelRetry("The original browser session is unavailable")
         if not _download_source(observation, download_id, session_id):
             raise ModelRetry("Cite a download ID from this browser session's download observation")
+
+        async def sample_status():
+            # Check inside the cancellable read as well, before the client could
+            # implicitly start a new session.
+            if ctx.clients.browser_session_id != session_id:
+                raise ServiceError("browser_session_changed")
+            return await ctx.clients.browser("download_status", download_id=download_id)
+
+        source = {"source_observation_id": observation_id}
         for index in range(attempts):
             ctx.check_cancel()
             if index:
                 await ctx.pause(interval_seconds)
                 ctx.check_cancel()
             try:
-                response = await ctx.clients.browser("download_status", download_id=download_id)
+                response = await ctx.cancellable(sample_status())
             except ServiceError:
-                return {"status": "unavailable", "source_observation_id": observation_id,
-                        "polls": index}
+                return {"status": "unavailable", **source, "polls": index}
+            ctx.check_cancel()
+            if ctx.clients.browser_session_id != session_id:
+                return {"status": "unavailable", **source, "polls": index + 1}
             record = _decoded_result(response.get("result")) if isinstance(response, dict) else None
             if (not isinstance(response, dict) or response.get("session_id") != session_id
-                    or not isinstance(record, dict)
-                    or any(key in record and record[key] != download_id
-                           for key in ("id", "download_id"))
+                    or not _matches_download(record, download_id)
                     or record.get("status") not in ("started", "in_progress", "completed", "failed")):
-                return {"status": "unknown", "source_observation_id": observation_id,
-                        "polls": index + 1}
+                return {"status": "unknown", **source, "polls": index + 1}
             status = record["status"]
             if status in ("completed", "failed") or index == attempts - 1:
-                result = {"status": status, "source_observation_id": observation_id,
-                          "polls": index + 1}
+                result = {"status": status, **source, "polls": index + 1, "download_id": download_id}
                 if status == "completed":
                     for key in ("path", "file_path", "file_name"):
                         if isinstance(record.get(key), str) and record[key].strip():

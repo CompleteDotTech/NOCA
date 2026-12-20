@@ -19,19 +19,27 @@ def run_async(fn):
     return run
 
 
-def capture(suffix):
-    return {"data": {"state": {"screenshot": base64.b64encode(
-        b"\x89PNG\r\n\x1a\n" + suffix).decode()}}}
+def capture(suffix, *, root=None, display=None, generation=1, instance="svc_test", resource_key=None):
+    state = {"screenshot": base64.b64encode(b"\x89PNG\r\n\x1a\n" + suffix).decode()}
+    if root is not None:
+        state["header"] = {"lane": "visual", "root_id": root, "root_generation": generation,
+                           "service_instance_id": instance, "resource_key": resource_key or "desktop:test"}
+        state["geometry"] = {} if display is None else {"display_id": display}
+    return {"data": {"state": state}}
 
 
 def context():
-    source = SimpleNamespace(id="obs-screen", tool="computer", result={})
+    async def cancellable(request):
+        return await request
+
+    source = SimpleNamespace(id="obs-screen", tool="computer", result=capture(b"source"),
+                             arguments={"action": "screenshot"})
     download = SimpleNamespace(id="obs-download", tool="browser",
                                result={"session_id": "session", "result": [{"id": "d1"}]},
                                arguments={"command": "downloads"})
     return SimpleNamespace(
         observations=[source, download], threshold=0.9, image=Mock(return_value=b"source"),
-        check_cancel=Mock(), pause=AsyncMock(), ask=AsyncMock(),
+        check_cancel=Mock(), pause=AsyncMock(), ask=AsyncMock(), cancellable=AsyncMock(side_effect=cancellable),
         clients=SimpleNamespace(interaction=SimpleNamespace(computer=AsyncMock()),
                                 browser=AsyncMock(), browser_session_id="session"),
     )
@@ -49,6 +57,7 @@ async def test_wait_uses_new_screenshots_and_skips_unchanged_inference():
                       "polls": 3, "capture": two}
     assert ctx.ask.await_count == 2
     assert ctx.pause.await_count == 2
+    assert ctx.cancellable.await_count == 3
     assert ctx.clients.interaction.computer.await_args_list[0].args == ("screenshot",)
 
 
@@ -70,7 +79,7 @@ async def test_wait_uncertainty_and_capture_failure():
 async def test_wait_is_bounded_and_cancellable():
     ctx = context()
     ctx.clients.interaction.computer.return_value = capture(b"one")
-    ctx.ask.return_value = {"present": {"noul": 0.01}}
+    ctx.ask.return_value = {"present": {"noul": 0.10}}
     wait, _ = tools(ctx)
     result = await wait("obs-screen", "Ready", attempts=3)
     assert result["status"] == "not_observed"
@@ -85,6 +94,73 @@ async def test_wait_is_bounded_and_cancellable():
 
 
 @run_async
+async def test_wait_uses_controller_scope_instead_of_redacted_arguments():
+    wait_cases = [
+        ({"root_id": "[redacted]"}, {"root": "root_window", "resource_key": "window:test:1:1"},
+         {"root_id": "root_window"}),
+        ({"display_id": "[redacted]"}, {"root": "root_desktop", "display": "HDMI-1"},
+         {"display_id": "HDMI-1"}),
+        ({"root_id": "[redacted]", "display_id": "[redacted]"}, {"root": "root_desktop", "display": "HDMI-1"},
+         {"display_id": "HDMI-1"}),
+        ({"root_id": "[redacted]"}, {"root": "root_display", "display": "HDMI-1", "resource_key": "display:test"},
+         {"root_id": "root_display"}),
+        ({}, {"root": "root_desktop"}, {"root_id": "root_desktop"}),
+    ]
+    for arguments, metadata, selector in wait_cases:
+        ctx = context()
+        source = ctx.observations[0]
+        source.arguments.update(arguments)
+        source.result = capture(b"source", **metadata)
+        ctx.clients.interaction.computer.return_value = capture(b"new", **metadata)
+        ctx.ask.return_value = {"present": {"noul": 0.99}}
+        wait, _ = tools(ctx)
+        result = await wait("obs-screen", "Ready")
+        assert result["status"] == "condition_observed"
+        ctx.clients.interaction.computer.assert_awaited_once_with("screenshot", **selector)
+        assert ctx.ask.await_args.kwargs["images"] == {"screen": b"\x89PNG\r\n\x1a\nnew"}
+
+        source.tool, source.arguments, source.result = "jev_wait_until", {}, result
+        assert (await wait("obs-screen", "Ready"))["status"] == "condition_observed"
+        ctx.clients.interaction.computer.assert_awaited_with("screenshot", **selector)
+
+
+@run_async
+async def test_wait_stops_with_no_inference_when_capture_scope_changes():
+    ctx = context()
+    source = ctx.observations[0]
+    source.result = capture(b"source", root="root_desktop", display="HDMI-1")
+    wait, _ = tools(ctx)
+    for refreshed in [
+        capture(b"desktop", root="root_desktop"),
+        capture(b"unattributed"),
+        capture(b"wrong display", root="root_desktop", display="HDMI-2"),
+        capture(b"wrong root", root="root_other", display="HDMI-1"),
+        capture(b"replaced root", root="root_desktop", display="HDMI-1", generation=2),
+        capture(b"new service", root="root_desktop", display="HDMI-1", instance="svc_other"),
+    ]:
+        ctx.clients.interaction.computer.return_value = refreshed
+        assert await wait("obs-screen", "Ready") == {
+            "status": "unavailable", "source_observation_id": "obs-screen", "polls": 1}
+    ctx.ask.assert_not_awaited()
+    assert all(call.kwargs == {"display_id": "HDMI-1"}
+               for call in ctx.clients.interaction.computer.await_args_list)
+
+
+@run_async
+async def test_wait_does_not_capture_without_recoverable_source_scope():
+    ctx = context()
+    source = ctx.observations[0]
+    wait, _ = tools(ctx)
+    source.arguments["root_id"] = "[redacted]"
+    assert (await wait("obs-screen", "Ready"))["polls"] == 0
+    for tool in ("browser", "computer_action"):
+        source.tool, source.arguments = tool, {}
+        assert (await wait("obs-screen", "Ready"))["polls"] == 0
+    ctx.clients.interaction.computer.assert_not_awaited()
+    ctx.ask.assert_not_awaited()
+
+
+@run_async
 async def test_download_status_uses_existing_session_and_no_jev():
     ctx = context()
     ctx.clients.browser.side_effect = [
@@ -94,8 +170,9 @@ async def test_download_status_uses_existing_session_and_no_jev():
     _, wait = tools(ctx)
     result = await wait("obs-download", "d1")
     assert result == {"status": "completed", "source_observation_id": "obs-download",
-                      "polls": 2, "path": "/downloads/report"}
+                      "polls": 2, "download_id": "d1", "path": "/downloads/report"}
     ctx.clients.browser.assert_awaited_with("download_status", download_id="d1")
+    assert ctx.cancellable.await_count == 2
     ctx.ask.assert_not_awaited()
 
 
@@ -105,7 +182,7 @@ async def test_download_unknown_failed_and_input_validation():
     _, wait = tools(ctx)
     ctx.clients.browser.return_value = {"session_id": "session", "result": {"status": "mystery"}}
     assert (await wait("obs-download", "d1"))["status"] == "unknown"
-    ctx.clients.browser.return_value = {"session_id": "session", "result": {"status": "failed"}}
+    ctx.clients.browser.return_value = {"session_id": "session", "result": {"id": "d1", "status": "failed"}}
     assert (await wait("obs-download", "d1"))["status"] == "failed"
     ctx.clients.browser.side_effect = ServiceError("missing")
     assert (await wait("obs-download", "d1"))["status"] == "unavailable"
@@ -145,13 +222,41 @@ async def test_download_rejects_conflicting_returned_identity_and_only_reports_c
     _, wait = tools(ctx)
     for response in [
         {"session_id": "other", "result": {"status": "completed"}},
+        {"session_id": "session", "result": {"status": "completed", "path": "/unbound"}},
         {"session_id": "session", "result": {"status": "completed", "id": "other"}},
         {"session_id": "session", "result": {"status": "completed", "download_id": "other"}},
+        {"session_id": "session", "result": {"status": "completed", "id": "d1", "download_id": "other"}},
     ]:
         ctx.clients.browser.return_value = response
-        assert (await wait("obs-download", "d1"))["status"] == "unknown"
-    ctx.clients.browser.return_value = {"session_id": "session", "result": {"status": "failed", "path": "/old"}}
-    assert "path" not in await wait("obs-download", "d1")
+        assert await wait("obs-download", "d1") == {
+            "status": "unknown", "source_observation_id": "obs-download", "polls": 1}
+    ctx.clients.browser.return_value = {
+        "session_id": "session", "result": {"download_id": "d1", "status": "failed", "path": "/old"}}
+    assert await wait("obs-download", "d1") == {
+        "status": "failed", "source_observation_id": "obs-download", "polls": 1, "download_id": "d1"}
+
+
+@run_async
+async def test_download_stops_if_session_changes_during_wait_or_read():
+    ctx = context()
+    _, wait = tools(ctx)
+
+    async def close_session(_):
+        ctx.clients.browser_session_id = None
+
+    ctx.clients.browser.return_value = {"session_id": "session", "result": {"status": "in_progress", "id": "d1"}}
+    ctx.pause.side_effect = close_session
+    assert (await wait("obs-download", "d1"))["status"] == "unavailable"
+    ctx.clients.browser.assert_awaited_once()
+
+    async def finish_in_closed_session(*args, **kwargs):
+        await close_session(None)
+        return {"session_id": "session", "result": {"status": "completed", "id": "d1", "path": "/old"}}
+
+    ctx.clients.browser_session_id = "session"
+    ctx.clients.browser.side_effect = finish_in_closed_session
+    assert await wait("obs-download", "d1") == {
+        "status": "unavailable", "source_observation_id": "obs-download", "polls": 1}
 
 
 def test_profile_and_approval_registration():
