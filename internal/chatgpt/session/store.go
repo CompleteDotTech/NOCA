@@ -96,7 +96,18 @@ func (s *Store) Status(profile string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	connected := !p.Refreshing && p.Subject != "" && (p.ExpiresAt > s.now().Unix() || p.RefreshToken != "")
+	if p.Refreshing {
+		// A live rotation owns the lock. Only a marker that survives it
+		// indicates an interrupted exchange that requires another login.
+		err = s.lockedProfile(context.Background(), profile, func(current *profileRecord) error {
+			p = *current
+			return nil
+		})
+		if err != nil {
+			return Status{}, err
+		}
+	}
+	connected := !p.Refreshing && p.Subject != "" && p.AccessToken != "" && (p.ExpiresAt > s.now().Unix() || p.RefreshToken != "")
 	return Status{ID: p.ID, Connected: connected, Enabled: connected && p.enabled()}, nil
 }
 

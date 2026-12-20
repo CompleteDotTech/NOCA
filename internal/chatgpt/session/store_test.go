@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,6 +64,35 @@ func TestProfileBindingsAndHostID(t *testing.T) {
 	}
 	if err = s.pending(ctx, "lab", &q, "client-second"); !errors.Is(err, errProfileChanged) {
 		t.Errorf("label reassigned: %v", err)
+	}
+}
+
+func TestStatusDuringRotation(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	s, p := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_, _ = w.Write([]byte(rotatedJSON))
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.AccessToken(t.Context(), "lab")
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("expected rotation, got %v", err)
+	}
+	other := New(s.root)
+	other.issuer = s.issuer
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	state, err := other.Status("lab")
+	if refreshErr := <-done; refreshErr != nil {
+		t.Fatal(refreshErr)
+	}
+	if err != nil || state.ID != p.ID || !state.Connected || !state.Enabled {
+		t.Fatalf("live rotation reported as a sign-out: %v %v", state, err)
 	}
 }
 

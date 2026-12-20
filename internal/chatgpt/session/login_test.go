@@ -29,6 +29,7 @@ type loginProvider struct {
 	discovery map[string]string
 	claims    map[string]any
 	scope     string
+	refresh   string
 	form      url.Values
 	expired   bool
 }
@@ -54,7 +55,8 @@ func newLoginFixture(t *testing.T) (*Store, *loginProvider) {
 			"iss": loginTestIssuer, "aud": "issued", "sub": "subscriber",
 			"exp": time.Now().Add(time.Hour).Unix(),
 		},
-		scope: "openid profile email offline_access resource.invoke " + planScope,
+		scope:   "openid profile email offline_access resource.invoke " + planScope,
+		refresh: "test-refresh",
 	}
 	s := New(t.TempDir())
 	s.issuer = loginTestIssuer
@@ -89,10 +91,16 @@ func (p *loginProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, err
 		}
-		body = map[string]any{
-			"id_token": token, "scope": p.scope, "expires_in": 3600,
-			"token_type": "Bearer", "access_token": "local-test", "refresh_token": "test-refresh",
+		grant := map[string]any{
+			"id_token": token, "expires_in": 3600, "token_type": "Bearer", "access_token": "local-test",
 		}
+		if p.scope != "" {
+			grant["scope"] = p.scope
+		}
+		if p.refresh != "" {
+			grant["refresh_token"] = p.refresh
+		}
+		body = grant
 	default:
 		return nil, errors.New("unexpected provider request")
 	}
@@ -197,6 +205,7 @@ func TestLoginPendingRegistrationAndConsent(t *testing.T) {
 	}
 	p.expired = false
 	p.scope = "openid email"
+	p.refresh = ""
 	auth, err := p.login(t, s, "")
 	if !errors.Is(err, ErrPlanDisabled) || auth.Get("client_id") != "issued" {
 		t.Fatalf("expected identity-only sign-in using pending registration: %v", err)
@@ -208,6 +217,39 @@ func TestLoginPendingRegistrationAndConsent(t *testing.T) {
 	auth, err = p.login(t, s, "")
 	if err != nil || auth.Get("prompt") != "consent" {
 		t.Fatalf("re-consent failed: %v", err)
+	}
+}
+
+func TestLoginRejectsIncompleteGrant(t *testing.T) {
+	s, p := newLoginFixture(t)
+	fullScope, refresh := p.scope, p.refresh
+	p.refresh = ""
+	if _, err := p.login(t, s, "issued"); !errors.Is(err, errTokenInvalid) {
+		t.Fatalf("expected an incomplete first grant to fail, got %v", err)
+	}
+	pending, err := s.load("lab")
+	if err != nil || pending.ClientID != "issued" || pending.Subject != "" || pending.AccessToken != "" {
+		t.Fatal("incomplete grant should retain only the pending registration")
+	}
+	p.refresh = refresh
+	if _, err := p.login(t, s, ""); err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.load("lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, grant := range []struct{ scope, refresh string }{
+		{"", refresh}, {"  ", refresh}, {fullScope, ""}, {fullScope, " "},
+	} {
+		p.scope, p.refresh = grant.scope, grant.refresh
+		if _, err := p.login(t, s, ""); !errors.Is(err, errTokenInvalid) {
+			t.Fatalf("expected incomplete reauthorization to fail, got %v", err)
+		}
+		record, err := s.load("lab")
+		if err != nil || record.Generation != active.Generation {
+			t.Fatal("incomplete reauthorization replaced a working grant")
+		}
 	}
 }
 

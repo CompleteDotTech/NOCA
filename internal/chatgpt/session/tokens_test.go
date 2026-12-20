@@ -77,7 +77,7 @@ func TestRefreshFailures(t *testing.T) {
 	}{
 		{400, `{"error":"invalid_grant","error_description":"private"}`, ErrLoginRequired, true},
 		{400, `{"error":"refresh_token_reused"}`, ErrLoginRequired, true},
-		{400, `{"error":"invalid_client","error_description":"private"}`, errTokenRejected, false},
+		{400, `{"error":"invalid_client","error_description":"private"}`, ErrLoginRequired, false},
 		{503, "private", ErrUnavailable, false},
 		{200, `{"access_token":"new","refresh_token":"new-r","token_type":"bearer","expires_in":3600,"scope":"openid profile"}`, ErrPlanDisabled, false},
 	} {
@@ -99,10 +99,20 @@ func TestRefreshFailures(t *testing.T) {
 }
 
 func TestInterruptedRotationDoesNotReplayToken(t *testing.T) {
+	for name, body := range map[string]string{
+		"truncated response": `{"access_token":"unfinished"`,
+		"blank replacement":  `{"access_token":"new","refresh_token":" ","token_type":"Bearer","expires_in":3600}`,
+	} {
+		t.Run(name, func(t *testing.T) { assertInterruptedRotation(t, body) })
+	}
+}
+
+func assertInterruptedRotation(t *testing.T, body string) {
+	t.Helper()
 	var calls atomic.Int32
 	s, _ := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		_, _ = w.Write([]byte(`{"access_token":"unfinished"`))
+		_, _ = w.Write([]byte(body))
 	})
 	if _, err := s.AccessToken(t.Context(), "lab"); !errors.Is(err, errTokenInvalid) {
 		t.Fatal(err)
@@ -118,6 +128,28 @@ func TestInterruptedRotationDoesNotReplayToken(t *testing.T) {
 	}
 }
 
+func TestFailedVerificationAfterRotationRequiresLogin(t *testing.T) {
+	var calls atomic.Int32
+	s, _ := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"access_token":"new","refresh_token":"replacement","id_token":"id","token_type":"Bearer","expires_in":3600}`))
+	})
+	restarted := New(s.root)
+	restarted.issuer = s.issuer
+	for _, store := range []*Store{s, restarted} {
+		if token, err := store.AccessToken(t.Context(), "lab"); token != "" || !errors.Is(err, ErrLoginRequired) {
+			t.Fatalf("verification failed after rotation, expected immediate reauthorization, got %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatal("interrupted token rotation was retried after restart")
+	}
+}
+
 func TestHonorRefreshWindow(t *testing.T) {
 	s, p := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("premature refresh")
@@ -129,6 +161,56 @@ func TestHonorRefreshWindow(t *testing.T) {
 	}
 	if token, err := s.AccessToken(t.Context(), "lab"); err != nil || token != "old-access" {
 		t.Fatalf("early rotation: %v", err)
+	}
+}
+
+func TestExpiredTokenWaitsForRefreshWindow(t *testing.T) {
+	var calls atomic.Int32
+	s, p := tokenFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(rotatedJSON))
+	})
+	now := s.now()
+	s.now = func() time.Time { return now }
+	p.RefreshAfter = now.Add(time.Minute).Unix()
+	if err := s.save("lab", &p); err != nil {
+		t.Fatal(err)
+	}
+	if token, err := s.AccessToken(t.Context(), "lab"); token != "" || !errors.Is(err, ErrUnavailable) || calls.Load() != 0 {
+		t.Fatalf("expected temporary unavailability before the window, got %v, requests %d", err, calls.Load())
+	}
+	now = time.Unix(p.RefreshAfter, 0)
+	if token, err := s.AccessToken(t.Context(), "lab"); token != "new-access" || err != nil || calls.Load() != 1 {
+		t.Fatalf("expected one successful refresh at the window, got %v, requests %d", err, calls.Load())
+	}
+}
+
+type delayedDiscovery struct {
+	http.RoundTripper
+	advance func()
+}
+
+func (d delayedDiscovery) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/.well-known/openid-configuration" {
+		d.advance()
+	}
+	return d.RoundTripper.RoundTrip(req)
+}
+
+func TestTokenExpiresDuringIdentityVerification(t *testing.T) {
+	s, provider := newLoginFixture(t)
+	p := savedGrant(t, s, "lab")
+	now := s.now()
+	provider.claims["aud"], provider.claims["sub"] = p.ClientID, p.Subject
+	provider.claims["exp"] = now.Add(2 * time.Hour).Unix()
+	s.now = func() time.Time { return now }
+	s.http.Transport = delayedDiscovery{provider, func() { now = now.Add(time.Hour) }}
+	if token, err := s.AccessToken(t.Context(), "lab"); token != "" || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected temporary unavailability after access token expired during verification, got %v", err)
+	}
+	after, err := s.load("lab")
+	if err != nil || after.ExpiresAt != now.Unix() || after.Refreshing || after.RefreshToken != provider.refresh {
+		t.Fatalf("did not persist the replacement and original expiration: %v", err)
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 
 var (
 	errTokenRejected  = errors.New("ChatGPT rejected the token request")
+	errClientRejected = fmt.Errorf("ChatGPT rejected the registered client, %w", ErrLoginRequired)
 	errTokenInvalid   = fmt.Errorf("invalid ChatGPT token response, %w", ErrLoginRequired)
 	errTokenUncertain = fmt.Errorf("ChatGPT token exchange interrupted, %w", ErrLoginRequired)
 )
@@ -87,6 +88,8 @@ func tokenFailure(body []byte) error {
 		return errTokenRejected
 	}
 	switch rejection.Error {
+	case "invalid_client":
+		return errClientRejected
 	case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
 		"refresh_token_invalidated", "refresh_token_reused":
 		return ErrLoginRequired
@@ -115,6 +118,8 @@ func earliestRefresh(raw json.RawMessage) (int64, error) {
 // A refresh may omit the scope and ID token when they remain unchanged.
 // An authorization code exchange always starts with an empty token set.
 func (s *Store) credentials(ctx context.Context, p *profileRecord, data tokenResponse, nonce string) error {
+	// Discovery and key retrieval can take time out of the access token's lifetime.
+	expiresAt := s.now().Unix() + data.ExpiresIn
 	if data.IDToken != "" {
 		sub, err := s.verifyIdentity(ctx, data.IDToken, p.ClientID, nonce)
 		if err != nil {
@@ -133,7 +138,7 @@ func (s *Store) credentials(ctx context.Context, p *profileRecord, data tokenRes
 		return err
 	}
 	p.AccessToken, p.RefreshToken = data.AccessToken, data.RefreshToken
-	p.ExpiresAt, p.RefreshAfter = s.now().Unix()+data.ExpiresIn, earliest
+	p.ExpiresAt, p.RefreshAfter = expiresAt, earliest
 	p.Refreshing = false
 	return nil
 }
@@ -154,6 +159,9 @@ func (s *Store) authorize(ctx context.Context, profile string, before profileRec
 		}
 		if data.IDToken == "" || nonce == "" {
 			return errTokenInvalid
+		}
+		if err := validateGrant(data); err != nil {
+			return err
 		}
 		p.tokenSet = tokenSet{}
 		if err = s.credentials(ctx, p, data, nonce); err != nil {
@@ -211,7 +219,12 @@ func (s *Store) accessToken(ctx context.Context, profile, id string) (string, er
 				return err
 			}
 		}
-		if p.ExpiresAt <= now {
+		if p.ExpiresAt <= s.now().Unix() {
+			// The refresh window may not have opened yet, or a short-lived
+			// token may already have expired during identity verification.
+			if p.RefreshToken != "" {
+				return ErrUnavailable
+			}
 			return ErrLoginRequired
 		}
 		access = p.AccessToken
@@ -234,20 +247,28 @@ func (s *Store) refresh(ctx context.Context, profile string, p *profileRecord) e
 	if err != nil {
 		return s.refreshFailure(profile, p, err)
 	}
-	if data.RefreshToken == "" {
+	if strings.TrimSpace(data.RefreshToken) == "" {
 		return errTokenInvalid
 	}
 	if err = s.credentials(ctx, p, data, ""); err != nil {
-		return err
+		// Even a transient discovery failure occurs after rotation. The
+		// interrupted marker prevents replay, so prompt for sign-in now.
+		if errors.Is(err, ErrLoginRequired) {
+			return err
+		}
+		return errTokenUncertain
 	}
-	return s.commitGrant(profile, p)
+	if err = s.commitGrant(profile, p); err != nil && !errors.Is(err, ErrPlanDisabled) {
+		return fmt.Errorf("%w (%w)", errTokenUncertain, err)
+	}
+	return err
 }
 
 func (s *Store) refreshFailure(profile string, p *profileRecord, failure error) error {
 	switch failure {
 	case ErrLoginRequired:
 		p.tokenSet = tokenSet{}
-	case ErrUnavailable, errTokenRejected:
+	case ErrUnavailable, errTokenRejected, errClientRejected:
 		// A definite rejection has not consumed the refresh token.
 		p.Refreshing = false
 	default:

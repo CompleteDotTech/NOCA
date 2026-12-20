@@ -8,7 +8,9 @@ import (
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -99,4 +101,16 @@ func (c *loginCallback) authorization(record profileRecord, hostID, verifier, no
 		}
 	}
 	return config.AuthCodeURL(c.state, options...)
+}
+
+// A code exchange must describe the new grant before it can replace a
+// profile. Identity-only consent need not include offline access.
+func validateGrant(data tokenResponse) error {
+	if data.Scope == nil || strings.TrimSpace(*data.Scope) == "" {
+		return errTokenInvalid
+	}
+	if slices.Contains(strings.Fields(*data.Scope), "offline_access") && strings.TrimSpace(data.RefreshToken) == "" {
+		return errTokenInvalid
+	}
+	return nil
 }

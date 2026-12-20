@@ -18,9 +18,14 @@ import (
 
 const callbackPath = "/auth/callback"
 
+var (
+	errAuthorizationDenied = errors.New("ChatGPT authorization was declined or cancelled")
+	errAuthorizationFailed = errors.New("ChatGPT authorization failed")
+)
+
 type loginReply struct {
 	code, clientID string
-	denied         bool
+	err            error
 }
 
 type loginCallback struct {
@@ -69,10 +74,7 @@ func (c *loginCallback) wait(ctx context.Context, listener net.Listener, show fu
 	case <-stopped:
 		return loginReply{}, errors.New("ChatGPT callback listener stopped")
 	case reply := <-c.replies:
-		if reply.denied {
-			return loginReply{}, errors.New("ChatGPT authorization was declined or cancelled")
-		}
-		return reply, nil
+		return reply, reply.err
 	}
 }
 
@@ -116,7 +118,8 @@ func (c *loginCallback) parseReply(rawQuery string) (loginReply, bool) {
 		return loginReply{}, false
 	}
 	if values.Has("error") {
-		return loginReply{denied: true}, values.Get("error") != "" && !values.Has("code")
+		code := values.Get("error")
+		return loginReply{err: authorizationFailure(code)}, code != "" && !values.Has("code")
 	}
 	id := values.Get("client_id")
 	if values.Has("client_id") && strings.TrimSpace(id) == "" {
@@ -124,4 +127,16 @@ func (c *loginCallback) parseReply(rawQuery string) (loginReply, bool) {
 	}
 	code := values.Get("code")
 	return loginReply{code: code, clientID: id}, strings.TrimSpace(code) != ""
+}
+
+// Never echo the provider's error code or description into the terminal.
+func authorizationFailure(code string) error {
+	switch code {
+	case "access_denied":
+		return errAuthorizationDenied
+	case "server_error", "temporarily_unavailable":
+		return ErrUnavailable
+	default:
+		return errAuthorizationFailed
+	}
 }

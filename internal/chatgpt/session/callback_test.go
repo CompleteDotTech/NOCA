@@ -44,27 +44,37 @@ func TestLoginCallbackIsSingleUse(t *testing.T) {
 	get(good, http.StatusBadRequest)
 }
 
-func TestLoginDenialAndCancellation(t *testing.T) {
+func TestLoginAuthorizationErrors(t *testing.T) {
 	s, p := newLoginFixture(t)
-	err := s.Login(t.Context(), "lab", 0, func(start string) error {
-		page := loginPage(t, start, http.StatusFound)
-		location, err := page.Location()
-		if err != nil {
-			t.Fatal(err)
+	for code, want := range map[string]error{
+		"access_denied":           errAuthorizationDenied,
+		"temporarily_unavailable": ErrUnavailable,
+		"server_error":            ErrUnavailable,
+		"unknown-private-code":    errAuthorizationFailed,
+	} {
+		err := s.Login(t.Context(), "lab", 0, func(start string) error {
+			location, err := loginPage(t, start, http.StatusFound).Location()
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := location.Query()
+			reply := url.Values{
+				"state": {q.Get("state")}, "error": {code}, "error_description": {"sensitive-text"},
+			}
+			loginPage(t, q.Get("redirect_uri")+"?"+reply.Encode(), http.StatusOK)
+			return nil
+		})
+		if err != want || p.form != nil {
+			t.Errorf("%s should return a sanitized error without a token request", code)
 		}
-		q := location.Query()
-		reply := url.Values{
-			"state": {q.Get("state")}, "error": {"access_denied"}, "error_description": {"sensitive-text"},
-		}
-		loginPage(t, q.Get("redirect_uri")+"?"+reply.Encode(), http.StatusOK)
-		return nil
-	})
-	if err == nil || strings.Contains(err.Error(), "sensitive-text") || p.form != nil {
-		t.Fatal("expected a private denial without a token request")
 	}
+}
+
+func TestLoginCancellation(t *testing.T) {
+	s, _ := newLoginFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	err = s.Login(ctx, "lab", 0, func(string) error { cancel(); return nil })
+	err := s.Login(ctx, "lab", 0, func(string) error { cancel(); return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled sign-in, got %v", err)
 	}
