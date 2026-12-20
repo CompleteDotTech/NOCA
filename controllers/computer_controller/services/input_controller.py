@@ -2627,7 +2627,17 @@ class HyprlandInputExecutor:
             if time.monotonic() >= end:
                 return
 
-    def _move(self, sequence, generation, end, *, duration_ms=0, steps=1, force=False):
+    @staticmethod
+    def _drag_waypoints(start, end, steps):
+        return tuple(
+            tuple(
+                round_coordinate(a + (b - a) * i / steps, RoundingRule.NEAREST_HALF_AWAY_FROM_ZERO)
+                for a, b in zip(start, end)
+            )
+            for i in range(1, steps)
+        )
+
+    def _move(self, sequence, generation, end, *, duration_ms=0, waypoints=(), force=False):
         backend, trace = sequence.backend, sequence.trace
         deadline = backend.deadline
         origin = self._cursor(deadline, generation, for_motion=True)
@@ -2635,13 +2645,10 @@ class HyprlandInputExecutor:
             self._verify_cursor(trace, backend.position, origin)
         start = time.monotonic()
         previous = origin
-        for index in range(1, steps + 1):
+        steps = len(waypoints) + 1
+        for index, target in enumerate((*waypoints, end), 1):
             if index > 1 or duration_ms:
                 self._wait_pointer(sequence, generation, previous, start + duration_ms * index / (1000 * steps))
-            target = tuple(
-                round_coordinate(a + (b - a) * index / steps, RoundingRule.NEAREST_HALF_AWAY_FROM_ZERO)
-                for a, b in zip(origin, end)
-            )
             if previous != target or (force and index == 1):
                 dx, dy = target[0] - previous[0], target[1] - previous[1]
                 trace.final_cursor_position = None
@@ -2657,6 +2664,7 @@ class HyprlandInputExecutor:
         self, session: PhysicalInputSession, request: AdapterPointerRequest,
         trace: InputExecutionTrace,
     ) -> None:
+        from computer_controller.platforms.linux.hyprland import COMBINED_DISPLAY
         from computer_controller.platforms.linux.wayland_devices import VirtualPointer
 
         context, operation = request.context, request.operation
@@ -2698,6 +2706,22 @@ class HyprlandInputExecutor:
             self._native.check_target(
                 deadline, point=point, display_id=display_id, expected_provider_generation=generation,
             )
+        waypoints = ()
+        if operation == PointerOperation.DRAG:
+            waypoints = self._drag_waypoints(points[0], end, request.steps)
+        if display_id == COMBINED_DISPLAY:
+            # Validate the actual path before the first press. A button held
+            # by a preceding action also travels to this action's first point.
+            if pointer is not None:
+                self._native.check_path(
+                    deadline, display_id=display_id, start=pointer.position,
+                    end=points[0], expected_provider_generation=generation,
+                )
+            if operation == PointerOperation.DRAG:
+                self._native.check_path(
+                    deadline, display_id=display_id, start=points[0], end=end,
+                    expected_provider_generation=generation, waypoints=waypoints,
+                )
         if pointer is None:
             pointer = _WaylandGesture(
                 self.pointer_backend, VirtualPointer(self._native.env, deadline), context, scope,
@@ -2726,7 +2750,7 @@ class HyprlandInputExecutor:
                     sequence.button_down(request.button)
                     if operation == PointerOperation.DRAG:
                         self._move(sequence, generation, end,
-                                   duration_ms=request.duration_ms, steps=request.steps)
+                                   duration_ms=request.duration_ms, waypoints=waypoints)
                         sequence.button_up(request.button)
                 else:
                     raise ValueError("unsupported Hyprland pointer operation")
