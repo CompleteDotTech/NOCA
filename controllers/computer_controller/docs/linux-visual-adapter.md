@@ -1,4 +1,6 @@
-# Linux visual adapter
+# Linux X11 visual adapter
+
+For Wayland sessions on Hyprland, see the separate [Hyprland guide](hyprland.md).
 
 ## Supported environment
 
@@ -16,8 +18,8 @@ are true:
 
 The adapter copies environment values for capability diagnostics. It never
 sets `DISPLAY`, changes `XAUTHORITY`, invents an X server, or mutates process
-environment. A declared Wayland session fails closed even when XWayland also
-sets `DISPLAY`; no Wayland capture or input behavior is advertised.
+environment. The X11 provider declines a declared Wayland session even when
+XWayland also sets `DISPLAY`.
 
 Readiness requires capture, geometry, cursor, enumeration, visual preflight,
 pointer input, keyboard input, and held-input release together. A missing

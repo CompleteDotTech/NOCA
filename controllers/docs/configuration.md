@@ -24,6 +24,8 @@ Use absolute credential paths. The certificate must cover the hostname/IP used b
 | `COMPUTER_INTERACTION_PORT` | 8000 | Standalone HTTP listener port |
 | `COMPUTER_INTERACTION_HOST` | `0.0.0.0` | Standalone listener address |
 | `COMPUTER_INTERACTION_RELOAD` | false | Source-server reload |
+| `NOCA_HYPRLAND_OUTPUT` | unset | Exact Hyprland output name. Setting either Hyprland variable selects [visual-only Wayland mode](../computer_controller/docs/hyprland.md). Both are required for readiness. |
+| `NOCA_HYPRLAND_WORKSPACE` | unset | Positive numeric ID of the visible workspace on that output. Restart to change the selection. |
 | `PUBLIC_JSON_REQUEST_MAX_BYTES` | 16777216 | JSON admission ceiling |
 | `SEMANTIC_STATE_TTL_MS` | 30000 | Retained semantic snapshot TTL |
 | `VISUAL_STATE_TTL_MS` | 30000 | Retained visual snapshot TTL |
