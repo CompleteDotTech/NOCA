@@ -470,6 +470,42 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.model_requests, 1)
                 self.assertNotIn("private-secret", json.dumps(asdict(result)))
 
+    async def test_chatgpt_relay_errors_precede_provider_retries_and_charge_each_attempt(self):
+        config = self.settings.model_for("planner")
+        config.api = "responses"
+        config.base_url = "http://127.0.0.1:18427/p/profile/v1"
+        quota = "subscription_sharing_usage_limit_exceeded"
+        temporary = "subscription_sharing_usage_unavailable"
+        for opted_in, status, code, retries, expected, attempts in (
+            (True, 429, quota, 2, quota, 1),
+            (True, 401, "chatgpt_login_required", 2, "chatgpt_login_required", 1),
+            (True, 403, "chatgpt_consent_required", 0, "chatgpt_consent_required", 1),
+            (True, 502, "stream_interrupted", 2, "stream_interrupted", 1),
+            (True, 503, temporary, 2, temporary, 3),
+            (True, None, None, 1, "chatgpt_relay_error", 2),
+            (True, 401, "private-secret", 2, "chatgpt_relay_error", 1),
+            (False, 429, quota, 1, "model_http_429", 2),
+        ):
+            with self.subTest(status=status, code=code, opted_in=opted_in):
+                config.chatgpt_plan = opted_in
+                self.settings.limits.model_retries = retries
+                requests, reservations, events = [], [], []
+                def relay(request):
+                    requests.append(request.url.path)
+                    if status is None:
+                        raise httpx2.ConnectError("private-secret", request=request)
+                    return httpx2.Response(status, json={"error": {"type": "chatgpt_plan_error",
+                        "message": "private-secret", "code": code, "param": "private-secret"}})
+                async with configured_model(config, 30, transport=httpx2.MockTransport(relay)) as model:
+                    with patch("noca_agent.audit.asyncio.sleep", new=AsyncMock()):
+                        result = await create_plan("verify", settings=self.settings, model=model,
+                            request_budget=4, on_request=lambda: reservations.append(1), audit=events.append)
+                self.assertEqual(result.error, expected)
+                self.assertEqual(requests, ["/p/profile/v1/responses"] * attempts)
+                self.assertEqual(result.model_requests, attempts)
+                self.assertEqual(len(reservations), attempts)
+                self.assertNotIn("private-secret", str((result, events)))
+
     async def test_second_correction_can_recover_recorded_malformed_arguments(self):
         malformed = unrepairable_leak()
         calls, reservations = [], []

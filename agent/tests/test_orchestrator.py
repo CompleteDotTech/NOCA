@@ -13,6 +13,7 @@ from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart, Us
 from pydantic_ai import RunUsage
 from pydantic_ai.models.function import FunctionModel
 
+from noca_agent.audit import ChatGPTPlanError
 from noca_agent.clients import ServiceClients
 from noca_agent.config import MCPServerSettings, load_settings
 from noca_agent.orchestrator import Orchestrator
@@ -958,6 +959,78 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         final = await runner.resume("t")
         self.assertEqual(final["status"], "succeeded", final["final"])
         self.assertEqual(final["checkpoint"]["attempted"], 2)
+
+    async def test_parallel_chatgpt_pause_preserves_and_revalidates_sibling_approval(self):
+        self.plans = [{"steps": [step("a"), step("b", profile="browser_use")]}]
+        proposed = asyncio.Event()
+        original = self.executing
+        def approve_terminal(tool, args):
+            if tool == "terminal":
+                proposed.set()
+                return True
+            return False
+
+        async def interrupted(messages, info):
+            if "browser" in {t.name for t in info.function_tools}:
+                await proposed.wait()
+                raise ChatGPTPlanError("subscription_sharing_usage_limit_exceeded")
+            return await original(messages, info)
+
+        self.executing = interrupted
+        paused = await self.run_task("parallel", approval_required=approve_terminal)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["checkpoint"]["chatgpt_error"], "subscription_sharing_usage_limit_exceeded")
+        self.assertEqual([r["status"] for r in paused["steps"]], ["awaiting_input", "interrupted"])
+        self.assertFalse(any(r["observations"] for r in paused["steps"]))
+        request = paused["requests"][0]
+        self.assertEqual(request["status"], "pending")
+        self.store.respond("t", request["id"], {"decision": "approve"})
+
+        async def resume():
+            runner = Orchestrator(self.settings, self.store, self.clients, approval_required=approve_terminal,
+                                  planner_model=FunctionModel(self.planning), executor_model=FunctionModel(original))
+            return await runner.resume("t")
+
+        self.cwd = "/changed"
+        renewed = await resume()
+        self.assertEqual(renewed["status"], "awaiting_input")
+        self.assertEqual([r["status"] for r in renewed["requests"]], ["superseded", "pending"])
+        self.assertFalse(any(r["observations"] for r in renewed["steps"]))
+        self.store.respond("t", renewed["requests"][-1]["id"], {"decision": "approve"})
+        final = await resume()
+        self.assertEqual(final["status"], "succeeded", final["final"])
+        self.assertEqual(final["checkpoint"]["attempted"], 2)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual([len(s["observations"]) for s in final["steps"]], [1, 1])
+
+    async def test_parallel_chatgpt_pause_cannot_skip_reconciliation_of_uncertain_action(self):
+        self.plans = [{"steps": [step("a"), step("b", profile="browser_use"), step("later", ["a", "b"])]}]
+        dispatched = asyncio.Event()
+        def service(request):
+            if request.url.path == "/command/execute":
+                dispatched.set()
+                raise httpx2.ReadTimeout("command outcome unknown", request=request)
+            return httpx2.Response(200, json={"working_directory": self.cwd})
+
+        original = self.executing
+        async def interrupted(messages, info):
+            if "browser" in {t.name for t in info.function_tools}:
+                await dispatched.wait()
+                raise ChatGPTPlanError("stream_interrupted")
+            return await original(messages, info)
+
+        self.executing = interrupted
+        async with ServiceClients(self.settings, transport=httpx2.MockTransport(service)) as self.clients:
+            paused = await self.run_task("parallel")
+            self.assertEqual(paused["status"], "paused")
+            self.assertEqual(paused["steps"][0]["uncertain_call_id"], "action-a")
+            runner = Orchestrator(self.settings, self.store, self.clients, approval_required=lambda *args: False,
+                                  planner_model=FunctionModel(self.planning), executor_model=FunctionModel(original))
+            state = await runner.resume("t")
+        self.assertEqual(state["status"], "awaiting_input")
+        self.assertEqual(state["checkpoint"]["recovery"]["steps"], ["a"])
+        self.assertEqual(state["used_requests"], paused["used_requests"])
+        self.assertEqual(self.executed, ["a"])
 
     async def test_completed_parallel_step_is_durable_while_sibling_still_runs(self):
         self.plans = [{"steps": [step("a"), step("b", profile="browser_use")]}]

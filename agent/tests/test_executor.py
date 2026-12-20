@@ -25,6 +25,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
+from noca_agent.audit import ChatGPTPlanError
 from noca_agent.clients import ServiceClients
 from noca_agent.task_command import task_workspace
 from noca_agent.config import load_settings
@@ -786,6 +787,30 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([r.url.path for r in self.requests],
                                  ["/screenshot/", "/actions"] if expected is None else ["/screenshot/"])
 
+    async def test_chatgpt_vision_interruption_keeps_earlier_effect_in_same_turn(self):
+        path = self.root / "retained.png"
+        path.write_bytes(base64.b64decode(PNG))
+        prior = [Observation("retained", "computer", "capture", {}, [str(path)])]
+        def model(messages, info):
+            return ModelResponse(parts=[
+                ToolCallPart("terminal", {"command": "run", "shell_command": "echo once"}, "action"),
+                ToolCallPart("inspect_image", {"observation_id": "retained", "question": "Visible?"}, "vision"),
+                ToolCallPart("terminal", {"command": "run", "shell_command": "echo later"}, "later"),
+            ])
+
+        def vision(messages, info):
+            raise ChatGPTPlanError("chatgpt_login_required")
+
+        result = await self.run_step(model, observations=prior, vision_model=FunctionModel(vision), request_budget=4)
+        self.assertEqual((result.status, result.error), ("interrupted", "chatgpt_login_required"))
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(result.model_requests, 2)
+        returns = {p.tool_call_id: p for m in result.history for p in m.parts if isinstance(p, ToolReturnPart)}
+        self.assertEqual(returns["vision"].outcome, "interrupted")
+        self.assertEqual(returns["later"].outcome, "interrupted")
+        self.assertEqual(returns["action"].content["observation_id"], result.observations[-1].id)
+
     async def test_vision_uses_shared_request_allocation(self):
         calls = 0
 
@@ -1270,10 +1295,11 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.usage.input_tokens, 6)
 
     async def test_responses_reasoning_survives_alias_and_checkpoint_resume(self):
-        for model_name, profile_model in (("gpt-5.6-sol", None),
-                                           ("noca/general", "gpt-5.6-sol"),
-                                           ("noca/planning", "gpt-5.6-sol")):
-            with self.subTest(model=model_name):
+        for model_name, profile_model, chatgpt_plan in (
+            ("gpt-5.6-sol", None, False), ("gpt-5.6-sol", None, True),
+            ("noca/general", "gpt-5.6-sol", False), ("noca/planning", "gpt-5.6-sol", False),
+        ):
+            with self.subTest(model=model_name, chatgpt_plan=chatgpt_plan):
                 self.requests.clear()
                 seen = []
                 def provider(request):
@@ -1291,12 +1317,20 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                              "name": "terminal", "arguments": json.dumps(
                                  {"command": "run", "shell_command": "echo verified"}),
                              "status": "completed"}]
+                        if chatgpt_plan:
+                            output[-1]["namespace"] = "noca"
                     else:
                         reasoning = [p for p in payload["input"] if p.get("type") == "reasoning"]
                         self.assertEqual(len(reasoning), 1)
                         self.assertEqual(reasoning[0]["encrypted_content"], "opaque-encrypted-reasoning")
                         outputs = [p for p in payload["input"] if p.get("type") == "function_call_output"]
                         self.assertEqual(outputs[-1]["call_id"], "call-1")
+                        if chatgpt_plan:
+                            calls = [p for p in payload["input"] if p.get("type") == "function_call"]
+                            self.assertEqual([(c["namespace"], c["call_id"]) for c in calls], [("noca", "call-1")])
+                            if len(seen) == 2:
+                                return httpx2.Response(502, json={"error": {"type": "chatgpt_plan_error",
+                                    "message": "private-secret", "code": "stream_interrupted"}})
                         observation = json.loads(outputs[-1]["output"])["observation_id"]
                         output = [{"type": "function_call", "id": "fc-2", "call_id": "call-2",
                                    "name": "terminate", "arguments": json.dumps({"status": "completed",
@@ -1307,6 +1341,9 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                         "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}})
                 config = self.settings.model_for("terminal_use").model_copy(update={
                     "api": "responses", "model": model_name, "profile_model": profile_model})
+                if chatgpt_plan:
+                    config.chatgpt_plan = True
+                    config.base_url = "http://127.0.0.1:18427/p/profile/v1"
                 args = dict(step_id="reasoning", instructions="Verify output", profile="terminal_use",
                             settings=self.settings, clients=self.clients, workspace=self.root,
                             approval_required=lambda tool, args: tool == "terminal")
@@ -1319,8 +1356,15 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 async with configured_model(config, 60, transport=httpx2.MockTransport(provider)) as model:
                     result = await execute_step(**args, model=model, history=history,
                                                 approval_request=approval, approval_decisions={"call-1": True})
+                if chatgpt_plan:
+                    self.assertEqual((result.status, result.error), ("interrupted", "stream_interrupted"))
+                    self.assertNotIn("private-secret", str(result.history))
+                    history = ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(result.history))
+                    async with configured_model(config, 60, transport=httpx2.MockTransport(provider)) as model:
+                        result = await execute_step(**args, model=model, history=history, observations=result.observations,
+                                                    substeps=result.substeps)
                 self.assertEqual(result.status, "completed", result.error)
-                self.assertEqual(len(seen), 2)
+                self.assertEqual(len(seen), 3 if chatgpt_plan else 2)
                 self.assertEqual(len(self.requests), 1)
 
     def script(self, tool, args):

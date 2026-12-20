@@ -10,6 +10,7 @@ from pydantic_ai.usage import RequestUsage
 
 from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse, UserPromptPart, ToolCallPart, ToolReturnPart, TextPart, ModelMessagesTypeAdapter, ToolSearchReturnPart, ToolAvailabilityDeltaPart
 from noca_agent.compaction import ExecutorCompaction, IMAGE_PLACEHOLDER, MAX_IMAGE_BYTES, MAX_SUMMARY_FAILURES, SUMMARY_PREFIX, image_bytes, archive_lineage, as_plain_conversation, estimated_tokens, read_archive, referenced_archives
+from noca_agent.audit import ChatGPTPlanError
 from noca_agent.config import Limits, ModelSettings, ConfigurationError
 import test_executor as executor
 
@@ -772,6 +773,22 @@ class ExecutorCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final.status, 'completed', final.error)
         self.assertEqual(final.substeps, 10)
         self.assertEqual(len(self.requests), 9)
+
+    async def test_chatgpt_summary_interruption_stops_with_original_history(self):
+        self.compacting()
+        calls = []
+        inner = self.lineage_model(calls, turns=12)
+        def model(messages, info):
+            if 'Summarize the supplied older execution prefix' in (info.instructions or ''):
+                raise ChatGPTPlanError("chatgpt_consent_required")
+            return inner(messages, info)
+
+        result = await self.run_step(model)
+        self.assertEqual((result.status, result.error), ("interrupted", "chatgpt_consent_required"))
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(len(result.observations), len(calls))
+        self.assertEqual(len(result.history), 1 + len(calls) * 2)
+        self.assertFalse(list(self.root.rglob('context-*.json')))
 
     async def test_summary_failure_is_explicit_and_preserves_original_history(self):
         self.settings.limits.context_compaction_tokens = 20000

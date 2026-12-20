@@ -19,7 +19,7 @@ from pydantic_ai import Agent, BinaryContent, ToolOutput, UsageLimits
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.models import Model
 
-from .audit import AuditHooks, ModelRetryPolicy
+from .audit import AuditHooks, ChatGPTPlanError, ModelRetryPolicy
 from .config import ConfigurationError, Settings
 from .mcp import server_summary
 from .executor import Profile, configured_model, output_truncated
@@ -499,6 +499,8 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
             settings.model_for("planner"), settings.limits.request_timeout_seconds
         ) as selected:
             return await run_recovering_truncation(selected)
+    except ChatGPTPlanError as exc:
+        error = exc.code
     except UsageLimitExceeded:
         error = "model_request_budget_exhausted"
     except UnexpectedModelBehavior:

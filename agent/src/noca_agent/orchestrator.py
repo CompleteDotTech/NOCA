@@ -18,7 +18,7 @@ from pydantic import SecretStr
 from pydantic_ai import RunUsage
 from pydantic_ai.exceptions import UsageLimitExceeded
 
-from .audit import redact
+from .audit import CHATGPT_PLAN_ERRORS, redact
 from .clients import ServiceClients, ServiceError, operation_finished
 from .compaction import referenced_archives
 from .ledger import NOTE as LEDGER_NOTE, dependencies, ledger
@@ -43,6 +43,7 @@ MAX_ASSESSMENT_CORRECTIONS = 2
 # Uncertain actions an unattended run may replan past before asking for help.
 MAX_UNATTENDED_RECOVERIES = 3
 UNATTENDED_SERVICE_PAUSE_SECONDS = 15
+CLEAN_INTERRUPTIONS = CHATGPT_PLAN_ERRORS | {"execution_interrupted"}
 
 
 def eligible_evidence(results: dict) -> dict[str, list[str]]:
@@ -364,6 +365,12 @@ class Orchestrator:
                         await self._drive(state["query"], state["mode"])
                     await self._release_browser()
                 return self._state()
+            # After a relay pause, an unavailable snapshot cannot bind the old
+            # observations to the current target. Approval renewal above already
+            # requires the operator to review outstanding actions.
+            if checkpoint.get("chatgpt_error") and not self.needs_plan and not self.target:
+                await self._prepare_recovery("target_snapshot_unavailable", [])
+                return self._state()
             if self.target and changed and not self.needs_plan:
                 await self._prepare_recovery("target_changed", [])
                 return self._state()
@@ -540,6 +547,8 @@ class Orchestrator:
             "assessment_feedback", "assessment_corrections", "evidence_recovery_used", "step_definitions")}
         checkpoint["recovery_version"] = 1
         checkpoint["configuration"] = self._configuration()
+        if status == "paused" and reason in CHATGPT_PLAN_ERRORS:
+            checkpoint["chatgpt_error"] = reason
         checkpoint["browser_session_id"] = self.clients.browser_session_id
         started = kwargs.get("started_steps", ())
         settled = {r.step_id for r in kwargs.get("results", ())}
@@ -577,16 +586,19 @@ class Orchestrator:
         return self._save("failed", reason, final={**final, **details},
                           require_no_controls=True, applied_requests=applied_requests)
 
-    async def _ask(self, question, *, requests=()):
-        self._save("pausing", "human_input_needed")
+    async def _settle_before_pause(self):
         try:
             settled = await _settle_operations(self.clients, self.results.values())
         except (ServiceError, StoreError) as error:
             self._save("interrupted", "operation_reconciliation_required")
             raise StoreError("operation_settlement_failed", retryable=True) from error
         if settled:
-            self._save("pausing", "operations_settled", results=settled)
+            self._save(self._state()["status"], "operations_settled", results=settled)
             self.results.update({r.step_id: r for r in settled})
+
+    async def _ask(self, question, *, requests=()):
+        self._save("pausing", "human_input_needed")
+        await self._settle_before_pause()
         if not requests:
             requests = [{"request_id": "request-" + uuid4().hex, "question": question}]
         await self._remember_target()
@@ -643,14 +655,7 @@ class Orchestrator:
         for kind, state in (("stop", "stopped"), ("pause", "paused")):
             selected = [r["id"] for r in controls if r["kind"] == kind]
             if selected:
-                try:
-                    settled = await _settle_operations(self.clients, self.results.values())
-                except (ServiceError, StoreError) as error:
-                    self._save("interrupted", "operation_reconciliation_required")
-                    raise StoreError("operation_settlement_failed", retryable=True) from error
-                if settled:
-                    self._save(self._state()["status"], "operations_settled", results=settled)
-                    self.results.update({r.step_id: r for r in settled})
+                await self._settle_before_pause()
                 if kind == "pause":
                     self._save("pausing", "pause_requested")
                     await self._remember_target()
@@ -775,17 +780,27 @@ class Orchestrator:
         return None
 
     async def _loop(self, query, mode):
+        chatgpt_error = None
         while True:
             control = await self._handle_controls()
             if control == "exit":
                 return
             self.needs_plan |= control == "replan"
+            if chatgpt_error:
+                # Never issue another prediction in this invocation, even when a
+                # replan or stop races the target snapshot. Pending approvals and
+                # any uncertain effects stay subject to the usual resume checks.
+                await self._settle_before_pause()
+                await self._remember_target()
+                if self._save("paused", chatgpt_error, require_no_controls=True):
+                    return
+                continue
             # A clean interruption (no uncertain call) left out of a new plan is
             # abandoned work, not an unresolved effect.
             active = {s.id for s in self.plan.steps} if self.plan else set()
             unresolved = [r.step_id for r in self.results.values()
                           if (r.uncertain_call_id or (r.status == "interrupted" and r.step_id not in self.continuations
-                                                      and (r.step_id in active or r.error != "execution_interrupted")))
+                                                      and (r.step_id in active or r.error not in CLEAN_INTERRUPTIONS)))
                           and r.step_id not in self.reviewed_interruptions]
             if unresolved:
                 if self.unattended and self.unattended_recoveries < MAX_UNATTENDED_RECOVERIES:
@@ -804,6 +819,9 @@ class Orchestrator:
                                              context=self._context(), review=self._review_replacement,
                                              on_request=self._reserve_request, audit=self._audit("planner"))
                 self._save("planning", "planning_returned", model_requests=proposal.model_requests)
+                if proposal.error in CHATGPT_PLAN_ERRORS:
+                    chatgpt_error = proposal.error
+                    continue
                 if self._controls():
                     continue
                 if proposal.error:
@@ -874,8 +892,8 @@ class Orchestrator:
                 if not self._save("running", "steps_started", started_steps=[s.id for s in batch],
                                   require_no_controls=True):
                     continue
-                await self._execute_batch(batch, available)
-                if self._controls():
+                chatgpt_error = await self._execute_batch(batch, available)
+                if chatgpt_error or self._controls():
                     continue
                 pending_ids = {r["id"] for r in self._state()["requests"] if r["kind"] == "input" and r["status"] in {"pending", "answered"}}
                 humans = [asdict(r.human_request) for r in self.results.values() if r.human_request and r.human_request.request_id in pending_ids]
@@ -910,6 +928,9 @@ class Orchestrator:
                                            model=self.planner_model, on_request=self._reserve_request, audit=self._audit("assessment"),
                                            images=self._evidence_images())
             self._save("running", "completion_assessed", model_requests=assessment.model_requests)
+            if assessment.error in CHATGPT_PLAN_ERRORS:
+                chatgpt_error = assessment.error
+                continue
             if self._controls():
                 continue
             if assessment.error:
@@ -1001,8 +1022,9 @@ class Orchestrator:
                                               for c in result.human_request.approvals})
         return kwargs
 
-    async def _execute_batch(self, batch, allocation):
+    async def _execute_batch(self, batch, allocation) -> str | None:
         cancel = asyncio.Event()
+        chatgpt_error = None
         tasks = [asyncio.create_task(execute_step(
             step_id=step.id, instructions=step.description, profile=step.profile, skills=step.skills,
             settings=self.settings, clients=self.clients,
@@ -1028,7 +1050,9 @@ class Orchestrator:
                         errors.append(result)
                         continue
                     collected.append(result)
-                    if result.human_request or result.uncertain_call_id:
+                    if result.status == "interrupted" and result.error in CHATGPT_PLAN_ERRORS:
+                        chatgpt_error = chatgpt_error or result.error
+                    if chatgpt_error or result.human_request or result.uncertain_call_id:
                         cancel.set()
                 if collected:
                     self._save("running", "steps_settled", results=collected)
@@ -1040,6 +1064,7 @@ class Orchestrator:
                     raise errors[0]
                 if self._controls():
                     cancel.set()
+            return chatgpt_error
         except BaseException:
             cancel.set()
             for task in pending:

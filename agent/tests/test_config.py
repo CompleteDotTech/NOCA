@@ -50,6 +50,18 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             settings.model_for("made-up")
 
+    def test_chatgpt_plan_requires_local_responses_profile_and_supported_settings(self):
+        prefix = "NOCA_AGENT_MODELS__DEFAULT__"
+        env = {prefix + "CHATGPT_PLAN": "true", prefix + "API": "responses",
+               prefix + "BASE_URL": "http://127.0.0.1:18427/p/opaque-1/v1"}
+        settings = load_settings(self.config, environ=env)
+        self.assertTrue(settings.model_for("planner").chatgpt_plan)
+        for field, value in (("API", "chat"), ("BASE_URL", "https://provider.example/p/id/v1"),
+                             ("BASE_URL", "http://127.0.0.1:18427/v1"),
+                             ("TEMPERATURE", "0"), ("MAX_OUTPUT_TOKENS", "1024")):
+            with self.subTest(field=field), self.assertRaisesRegex(ConfigurationError, "chatgpt_plan"):
+                load_settings(self.config, environ={**env, prefix + field: value})
+
     def test_precedence_and_relative_paths(self):
         self.config.write_text(VALID.replace('state_dir = "state"', 'state_dir = "file-state"'))
         settings = load_settings(self.config, environ={})

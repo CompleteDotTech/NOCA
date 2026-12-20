@@ -59,6 +59,8 @@ def nonblank_string(value: str | None) -> str | None:
 
 class ModelSettings(SettingsModel):
     api: Literal["chat", "responses"] = "chat"
+    # Keep existing model dumps and checkpoint fingerprints unchanged by default.
+    chatgpt_plan: bool = Field(default=False, exclude_if=lambda value: not value)
     model: str = Field(min_length=1)
     profile_model: str | None = None
     schema_compatibility: Literal["native", "tagged_unions"] = "native"
@@ -82,6 +84,13 @@ class ModelSettings(SettingsModel):
 
     @model_validator(mode="after")
     def supported_api(self) -> ModelSettings:
+        if self.chatgpt_plan:
+            url = urlsplit(self.base_url)
+            if (self.api != "responses" or url.scheme != "http" or url.hostname != "127.0.0.1"
+                    or not re.fullmatch(r"/p/[A-Za-z0-9_-]+/v1", url.path)):
+                raise ValueError("chatgpt_plan requires api=responses and a local ChatGPT profile relay URL")
+            if self.temperature is not None or self.max_output_tokens is not None:
+                raise ValueError("chatgpt_plan does not support temperature or max_output_tokens")
         if (self.api == "responses" and self.profile_model
                 and self.profile_model.startswith("anthropic:")):
             raise ValueError("Anthropic profiles do not support api=responses; use api=chat")

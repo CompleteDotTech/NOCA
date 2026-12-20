@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx2
-from openai import AsyncOpenAI, APITimeoutError
+from openai import APIConnectionError, AsyncOpenAI, APITimeoutError
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic_ai import (
     Agent,
@@ -54,7 +54,7 @@ from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
-from .audit import AuditHooks, ModelRetryPolicy
+from .audit import AuditHooks, ChatGPTPlanError, ModelRetryPolicy
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
@@ -350,6 +350,19 @@ class StreamingChatModel(OpenAIChatModel):
         return stream.get()
 
 
+class _ChatGPTPlanModel(OpenAIResponsesModel):
+    """Classify relay failures before the shared provider retry policy runs."""
+
+    async def request(self, messages, model_settings, model_request_parameters):
+        try:
+            return await super().request(messages, model_settings, model_request_parameters)
+        except ModelHTTPError as exc:
+            raise ChatGPTPlanError.from_http(exc) from None
+        except (ModelAPIError, TimeoutError) as exc:
+            transport = isinstance(exc, TimeoutError) or isinstance(exc.__cause__, APIConnectionError)
+            raise ChatGPTPlanError("chatgpt_relay_error", retryable=transport) from None
+
+
 @asynccontextmanager
 async def configured_model(settings: ModelSettings, timeout: float, *, transport=None):
     """Own and close the provider transport; SDK retries cannot hide budget usage."""
@@ -360,6 +373,7 @@ async def configured_model(settings: ModelSettings, timeout: float, *, transport
         timeout=timeout,
         transport=transport,
         follow_redirects=False,
+        trust_env=not settings.chatgpt_plan,
     ) as http:
         client = AsyncOpenAI(
             base_url=settings.base_url,
@@ -377,7 +391,7 @@ async def configured_model(settings: ModelSettings, timeout: float, *, transport
             model_settings["temperature"] = settings.temperature
         selected_type = StreamingChatModel if stream_chat else OpenAIChatModel
         if settings.api == "responses":
-            selected_type = OpenAIResponsesModel
+            selected_type = _ChatGPTPlanModel if settings.chatgpt_plan else OpenAIResponsesModel
             # Continuation remains in the local checkpoint, not provider storage.
             model_settings["openai_store"] = False
         profile = backend_model_profile(settings.profile_model)
@@ -533,7 +547,7 @@ class _RunHooks(AuditHooks):
             # The final correction was rejected before dispatch.
             self.in_flight = None
             raise error
-        if isinstance(error, (_Interrupted, UsageLimitExceeded)) or self.in_flight is None:
+        if isinstance(error, (_Interrupted, ChatGPTPlanError, UsageLimitExceeded)) or self.in_flight is None:
             raise error
         if isinstance(error, ServiceError) and error.uncertain:
             # The service reports a possible side effect, e.g. an implicit session start.
@@ -912,7 +926,7 @@ async def execute_step(
                 if summary.response.finish_reason not in (None, "stop"):
                     raise CompactionError("context_compaction_failed")
                 return summary.output
-            except (UsageLimitExceeded, _Interrupted, asyncio.CancelledError):
+            except (UsageLimitExceeded, _Interrupted, ChatGPTPlanError, asyncio.CancelledError):
                 raise
             except Exception:
                 raise CompactionError("context_compaction_failed") from None
@@ -997,8 +1011,11 @@ async def execute_step(
                 else:
                     output = result.output
                     status = output.status
-            except (_Interrupted, asyncio.CancelledError):
-                status, error, uncertain = "interrupted", "execution_interrupted", hooks.uncertain_call()
+            except (_Interrupted, ChatGPTPlanError, asyncio.CancelledError) as exc:
+                status, uncertain = "interrupted", hooks.uncertain_call()
+                error = exc.code if isinstance(exc, ChatGPTPlanError) else "execution_interrupted"
+                if isinstance(exc, ChatGPTPlanError) and cancel is not None:
+                    cancel.set()
                 # Cooperative checks run only before model/tool execution. Without a
                 # possibly mutating call in flight, unresolved proposals never reached
                 # a tool or could not change the target. Close them honestly so a
