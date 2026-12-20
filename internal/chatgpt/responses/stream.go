@@ -140,11 +140,11 @@ func (f *frame) result(tools toolSet, started bool) ([]byte, *Error) {
 }
 
 type outputItem struct {
-	Type, Status, Name, Namespace, Role string
-	CallID                              string `json:"call_id"`
-	Arguments                           *string
-	EncryptedContent                    *string `json:"encrypted_content"`
-	Summary                             []struct {
+	ID, Type, Status, Name, Namespace, Role string
+	CallID                                  string `json:"call_id"`
+	Arguments                               *string
+	EncryptedContent                        *string `json:"encrypted_content"`
+	Summary                                 []struct {
 		Type string
 		Text *string
 	}
@@ -156,6 +156,10 @@ type outputItem struct {
 
 func (item outputItem) validReasoning() bool {
 	if item.Status != "" && item.Status != "completed" {
+		return false
+	}
+	// PydanticAI drops encrypted reasoning on replay without its item ID.
+	if item.EncryptedContent != nil && strings.TrimSpace(item.ID) == "" {
 		return false
 	}
 	for _, part := range item.Summary {
@@ -214,21 +218,38 @@ func (item outputItem) valid(tools toolSet, seen map[string]bool) bool {
 	}
 }
 
+// PydanticAI retries turns containing only reasoning or empty text. These
+// items can accompany a result, but cannot complete a turn on their own.
+func (item outputItem) hasResult() bool {
+	if item.Type != "message" {
+		return item.Type == "function_call"
+	}
+	for _, part := range item.Content {
+		if part.Type == "refusal" || (part.Text != nil && *part.Text != "") {
+			return true
+		}
+	}
+	return false
+}
+
 func (t toolSet) validResponse(raw json.RawMessage) bool {
 	var response struct {
 		ID, Object, Model, Status string
 		Error                     *json.RawMessage
+		IncompleteDetails         *json.RawMessage `json:"incomplete_details"`
 		Output                    []outputItem
 	}
 	if json.Unmarshal(raw, &response) != nil || response.ID == "" || response.Object != "response" || response.Model == "" ||
-		response.Status != "completed" || response.Error != nil || len(response.Output) == 0 {
+		response.Status != "completed" || response.Error != nil || response.IncompleteDetails != nil {
 		return false
 	}
 	seen := make(map[string]bool)
+	hasResult := false
 	for _, item := range response.Output {
 		if !item.valid(t, seen) {
 			return false
 		}
+		hasResult = hasResult || item.hasResult()
 	}
-	return true
+	return hasResult
 }

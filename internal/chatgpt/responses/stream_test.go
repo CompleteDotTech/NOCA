@@ -50,18 +50,63 @@ func TestStreamFailureClassification(t *testing.T) {
 	}
 }
 
+const (
+	message   = `{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}`
+	refusal   = `{"type":"message","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"declined"}]}`
+	reasoning = `{"type":"reasoning","id":"rs1","summary":[],"encrypted_content":"opaque"}`
+)
+
+func checkCompletion(t *testing.T, body string, valid bool) {
+	t.Helper()
+	got, failure := readStream(strings.NewReader(completion(body)), toolSet{"assess": "noca"}, maxStreamBytes)
+	if valid {
+		if failure != nil || string(got) != body {
+			t.Fatalf("expected complete output, got %s, %v", got, failure)
+		}
+	} else if got != nil || failure == nil || failure.Code != "stream_invalid" {
+		t.Fatalf("expected stream_invalid and no calls, got %s, %v", got, failure)
+	}
+}
+
+func TestCompletedResponseRequiresResult(t *testing.T) {
+	const prefix = `{"id":"resp-1","model":"test","object":"response","status":"completed","output":[`
+	empty := strings.Replace(message, `"OK"`, `""`, 1)
+	for _, tc := range []struct {
+		name, output string
+		valid        bool
+	}{
+		{"assistant", message, true},
+		{"refusal", refusal, true},
+		{"reasoning and text", reasoning + "," + message, true},
+		{"reasoning only", reasoning, false},
+		{"empty text", empty, false},
+		{"reasoning and empty text", reasoning + "," + empty, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCompletion(t, prefix+tc.output+"]}", tc.valid)
+		})
+	}
+}
+
+func TestCompletedResponseWithIncompleteDetails(t *testing.T) {
+	const field = `"incomplete_details":`
+	checkCompletion(t, strings.Replace(completed, "{", "{"+field+`null,`, 1), true)
+	checkCompletion(t, strings.Replace(completed, "{", "{"+field+`{"reason":"max_output_tokens"},`, 1), false)
+}
+
 func TestMixedOutputRequiresCompleteItems(t *testing.T) {
 	// A valid tool call at the end must never mask a malformed earlier item.
-	const message = `{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}`
-	const reasoning = `{"type":"reasoning","id":"rs1","summary":[],"encrypted_content":"opaque"}`
 	for _, tc := range []struct {
 		name  string
 		item  string
 		valid bool
 	}{
 		{"assistant", message, true},
-		{"refusal", `{"type":"message","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"declined"}]}`, true},
+		{"empty text before tool", strings.Replace(message, `"OK"`, `""`, 1), true},
+		{"refusal", refusal, true},
 		{"optional reasoning status", reasoning, true},
+		{"missing encrypted reasoning ID", strings.Replace(reasoning, `"id":"rs1",`, "", 1), false},
+		{"empty encrypted reasoning ID", strings.Replace(reasoning, "rs1", "", 1), false},
 		{"reasoning summary", `{"type":"reasoning","id":"rs1","summary":[{"type":"summary_text","text":"done"}]}`, true},
 		{"missing summary text", `{"type":"reasoning","id":"rs1","summary":[{"type":"summary_text"}]}`, false},
 		{"null summary entry", `{"type":"reasoning","id":"rs1","summary":[null]}`, false},
@@ -80,14 +125,7 @@ func TestMixedOutputRequiresCompleteItems(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := strings.Replace(completed, `"output":[`, `"output":[`+tc.item+",", 1)
-			got, failure := readStream(strings.NewReader(completion(body)), toolSet{"assess": "noca"}, maxStreamBytes)
-			if tc.valid {
-				if failure != nil || string(got) != body {
-					t.Fatalf("expected complete mixed output, got %s, %v", got, failure)
-				}
-			} else if got != nil || failure == nil || failure.Code != "stream_invalid" {
-				t.Fatalf("expected stream_invalid and no calls, got %s, %v", got, failure)
-			}
+			checkCompletion(t, body, tc.valid)
 		})
 	}
 }
