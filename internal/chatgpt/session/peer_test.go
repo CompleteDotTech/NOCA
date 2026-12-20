@@ -4,6 +4,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,58 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLoginPeerCancellation(t *testing.T) {
+	for _, stage := range []string{"request", "authorization", "callback"} {
+		t.Run(stage, func(t *testing.T) {
+			s, provider := newLoginFixture(t)
+			client, host := net.Pipe()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = host.Close() }()
+			if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.LoginPeer(ctx, host, host) }()
+			stallPeer(t, client, stage)
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) || provider.form != nil {
+					t.Fatal("cancelled SSH exchange should stop before contacting the provider")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("peer did not stop with the workstation pipe still open")
+			}
+		})
+	}
+}
+
+func stallPeer(t *testing.T, client net.Conn, stage string) {
+	t.Helper()
+	if stage == "request" {
+		if _, err := io.WriteString(client, "{"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := json.NewEncoder(client).Encode(peerRequest{Profile: "lab", Port: 18089}); err != nil {
+		t.Fatal(err)
+	}
+	if stage == "authorization" {
+		// Consume only the first byte so the peer is blocked in Write.
+		if _, err := client.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	var auth string
+	if err := json.NewDecoder(client).Decode(&auth); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func peerAttempt(t *testing.T, s *Store, p *loginProvider, clientID string) url.Values {
 	t.Helper()
