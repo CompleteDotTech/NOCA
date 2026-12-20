@@ -55,6 +55,8 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
+from .jev import JevContext
+from .jev_skills import select_skills
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
@@ -779,6 +781,7 @@ async def execute_step(
     hooks.operation_ids = set(operation_ids or [])
     clients.operation_ids.update(hooks.operation_ids)
     usage = RunUsage()
+    jev = JevContext(hooks, profile, usage)
 
     async def ask_user(question: str) -> HumanRequest:
         """End this run to request missing information or a user decision."""
@@ -945,29 +948,37 @@ async def execute_step(
         # the rest of the profile's catalog stays loadable on demand.
         assigned = list(skills) if settings.skills.enabled else []
         toolsets, search_capabilities = mcp_tools(settings, on_event=hooks.emit)
-        agent = Agent(
-            selected_model,
-            instructions=PROFILE_INSTRUCTIONS[profile] + assigned_instructions(assigned) + server_summary(settings),
-            toolsets=toolsets,
-            tools=[*profile_tools(profile, clients, workspace), inspect_image, step_details,
-                   recall_context,  # Existing archives remain usable when new compaction is disabled.
-                   *(visual_tools(hooks.observations) if profile == "computer_use" else [])],
-            output_type=[
-                ToolOutput(terminate, name="terminate"),
-                ToolOutput(ask_user, name="ask_user"),
-                DeferredToolRequests,
-            ],
-            # Tool corrections are bounded separately from typed-output corrections.
-            retries={"tools": settings.limits.tool_retries, "output": 1},
-            end_strategy="early",
-            capabilities=[hooks, *search_capabilities,
-                          *(deferred_capabilities([s for s in skills_for(profile) if s.name not in assigned])
-                            if settings.skills.enabled else []),
-                          *([FlatActionSchema()] if needs_flat_actions(selected_model.model_name) else [])],
-        )
+        async def build_agent():
+            candidates = [s for s in skills_for(profile) if s.name not in assigned] if settings.skills.enabled else []
+            # Restore the complete catalog on resume. A fresh selection could remove
+            # a skill referenced in saved tool calls or require a new paid request.
+            if settings.jev.skills and candidates and not history:
+                candidates = await select_skills(jev, instructions, candidates)
+            return Agent(
+                selected_model,
+                instructions=PROFILE_INSTRUCTIONS[profile] + assigned_instructions(assigned) + server_summary(settings),
+                toolsets=toolsets,
+                tools=[*profile_tools(profile, clients, workspace), inspect_image, step_details,
+                       recall_context,  # Existing archives remain usable when new compaction is disabled.
+                       *(visual_tools(hooks.observations) if profile == "computer_use" else [])],
+                output_type=[
+                    ToolOutput(terminate, name="terminate"),
+                    ToolOutput(ask_user, name="ask_user"),
+                    DeferredToolRequests,
+                ],
+                # Tool corrections are bounded separately from typed-output corrections.
+                retries={"tools": settings.limits.tool_retries, "output": 1},
+                end_strategy="early",
+                capabilities=[hooks, *search_capabilities,
+                              *deferred_capabilities(candidates),
+                              *([FlatActionSchema()] if needs_flat_actions(selected_model.model_name) else [])],
+            )
+
         status, output, error, human, uncertain = "failed", None, None, None, None
         with capture_run_messages() as messages:
             try:
+                agent = await build_agent()
+
                 async def run_agent(retry_history):
                     if retry_history is not None:
                         return await agent.run(None, message_history=retry_history, usage=usage,

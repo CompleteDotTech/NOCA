@@ -161,6 +161,7 @@ class ParserSettings(SettingsModel):
 
 class JevSettings(SettingsModel):
     """Jev decisions travel only through the fixed NOCA router."""
+    skills: bool = Field(default=False, exclude_if=lambda value: not value)
     router_host: Literal["host.openshell.internal", "127.0.0.1"] = "host.openshell.internal"
     timeout_seconds: float = Field(default=10, gt=0, le=60, allow_inf_nan=False)
     threshold: float = Field(default=0.9, gt=0.5, le=1, allow_inf_nan=False)
