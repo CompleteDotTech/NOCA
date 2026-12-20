@@ -15,14 +15,38 @@ import (
 	"golang.org/x/oauth2"
 )
 
-const registrationClient = "dynamic_agent_client"
+const (
+	registrationClient = "dynamic_agent_client"
+	authorizePath      = "/api/accounts/authorize"
+)
 
 // Login gives the operator a single-use loopback URL. Authorization parameters
 // (including a returning profile's ID token hint) stay out of the terminal.
 func (s *Store) Login(ctx context.Context, profile string, port int, show func(string) error) error {
-	if port < 0 || port > 65535 || show == nil {
-		return errors.New("invalid ChatGPT callback configuration")
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	listener, err := listenCallback(ctx, port, show)
+	if err != nil {
+		return err
 	}
+	defer func() { _ = listener.Close() }()
+	return s.login(ctx, profile, listener.Addr().String(), func(callback *loginCallback) (loginReply, error) {
+		return callback.wait(ctx, listener, show)
+	})
+}
+
+func listenCallback(ctx context.Context, port int, show func(string) error) (net.Listener, error) {
+	if port < 0 || port > 65535 || show == nil {
+		return nil, errors.New("invalid ChatGPT callback configuration")
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		return nil, errors.New("cannot bind ChatGPT callback port")
+	}
+	return listener, nil
+}
+
+func (s *Store) login(ctx context.Context, profile, host string, receive func(*loginCallback) (loginReply, error)) error {
 	record, err := s.load(profile)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -31,16 +55,10 @@ func (s *Store) Login(ctx context.Context, profile string, port int, show func(s
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
-		return errors.New("cannot bind ChatGPT callback port")
-	}
-	callback := newLoginCallback(listener.Addr().String(), s.issuer)
+	callback := newLoginCallback(host, s.issuer)
 	verifier, nonce := oauth2.GenerateVerifier(), rand.Text()
 	callback.authorizeURL = callback.authorization(record, hostID, verifier, nonce)
-	reply, err := callback.wait(ctx, listener, show)
+	reply, err := receive(callback)
 	if err != nil {
 		return err
 	}
@@ -62,7 +80,7 @@ func (c *loginCallback) authorization(record profileRecord, hostID, verifier, no
 	config := oauth2.Config{
 		ClientID:    record.ClientID,
 		RedirectURL: c.redirectURI(),
-		Endpoint:    oauth2.Endpoint{AuthURL: c.issuer + "/api/accounts/authorize"},
+		Endpoint:    oauth2.Endpoint{AuthURL: c.issuer + authorizePath},
 		Scopes:      []string{"openid", "profile", "email", "offline_access", "resource.invoke", planScope},
 	}
 	options := []oauth2.AuthCodeOption{

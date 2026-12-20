@@ -23,7 +23,7 @@ import (
 
 const help = `Use your ChatGPT plan with the standalone NOCA agent.
 
-  noca-chatgpt login [--callback-port PORT]
+  noca-chatgpt login [--ssh HOST] [--callback-port PORT]
   noca-chatgpt status
   noca-chatgpt models
   noca-chatgpt check --live --model SLUG
@@ -65,6 +65,7 @@ func report(err error, stderr io.Writer) int {
 
 type options struct {
 	profile, volume, forkImage, model string
+	sshHost                           string
 	port, terminalPort                int
 	live                              bool
 }
@@ -76,6 +77,7 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 	switch command {
 	case "login":
 		flags.IntVar(&o.port, "callback-port", 0, "loopback port for the browser (0 selects a free port)")
+		flags.StringVar(&o.sshHost, "ssh", "", "authorize the profile on a trusted SSH host using this workstation's browser")
 	case "check":
 		flags.BoolVar(&o.live, "live", false, "use ChatGPT plan usage for two synthetic requests")
 		flags.StringVar(&o.model, "model", "", "slug listed by noca-chatgpt models")
@@ -83,7 +85,7 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 		flags.StringVar(&o.forkImage, "fork-image", "", "pinned fork image with resumable plan errors")
 		flags.StringVar(&o.volume, "volume", "noca-agent-state", "Podman volume for persistent task data")
 		flags.IntVar(&o.terminalPort, "local-terminal-port", 0, "use an HTTPS terminal controller on this host's loopback port")
-	case "status", "models", "logout":
+	case "status", "models", "logout", "login-peer":
 	default:
 		return nil, errors.New("unknown command. Run noca-chatgpt --help")
 	}
@@ -118,14 +120,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "agent":
 		return launcher.Agent(ctx, child)
+	case "login-peer":
+		return serveLogin(ctx, store)
 	case "login":
-		if err := store.Login(ctx, opt.profile, opt.port, func(url string) error {
-			_, err := fmt.Fprintf(stderr, "Continue with ChatGPT in your browser within five minutes\n%s\n", url)
-			return err
-		}); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(stdout, "Profile %s will use your ChatGPT plan. Manage usage at %s\n", opt.profile, chatgpt.UsageURL)
+		return opt.login(ctx, store, stdout, stderr)
 	case "status":
 		return printStatus(store, opt.profile, stdout)
 	case "models":
@@ -145,6 +143,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintf(stdout, "Signed out of %s.\n", opt.profile)
 	}
 	return nil
+}
+
+func (o options) login(ctx context.Context, store *session.Store, stdout, stderr io.Writer) error {
+	login := store.Login
+	if o.sshHost != "" {
+		login = sshLogin(o.sshHost, stderr)
+	}
+	if err := login(ctx, o.profile, o.port, func(url string) error {
+		_, err := fmt.Fprintf(stderr, "Continue with ChatGPT in your browser within five minutes\n%s\n", url)
+		return err
+	}); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(stdout, "Profile %s will use your ChatGPT plan. Manage usage at %s\n", o.profile, chatgpt.UsageURL)
+	return err
 }
 
 func printStatus(store *session.Store, profile string, out io.Writer) error {

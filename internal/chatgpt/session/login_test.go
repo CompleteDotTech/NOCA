@@ -69,12 +69,13 @@ func (p *loginProvider) RoundTrip(req *http.Request) (*http.Response, error) {
 	reply := httptest.NewRecorder()
 	reply.Header().Set("Content-Type", "application/json")
 	var body any
+	issuer := p.discovery["issuer"]
 	switch req.URL.String() {
-	case loginTestIssuer + "/.well-known/openid-configuration":
+	case issuer + "/.well-known/openid-configuration":
 		body = p.discovery
-	case loginTestIssuer + "/keys":
+	case issuer + "/keys":
 		body = p.keys
-	case loginTestIssuer + "/api/accounts/oauth/token":
+	case issuer + "/api/accounts/oauth/token":
 		if err := req.ParseForm(); err != nil {
 			return nil, err
 		}
