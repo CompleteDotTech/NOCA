@@ -36,14 +36,13 @@ func TestConfigOwnership(t *testing.T) {
 		testConfig + "[services]\nca_file='/tmp/cert'",
 		testConfig + "[services]\nauth_token='sensitive'",
 		testConfig + "[limits]\nrequest_timeout_seconds=nan",
-		testConfig + "[limits]\nmax_model_requests=0",
 		testConfig + "[limits]\nmodel_retries=3",
 	} {
-		if _, err := parseConfig([]byte(data), false); err == nil || strings.Contains(err.Error(), "sensitive") {
+		if _, err := parseConfig([]byte(data), false, launchModel); err == nil || strings.Contains(err.Error(), "sensitive") {
 			t.Errorf("accepted unsafe configuration or leaked a value for %q", data)
 		}
 	}
-	cfg, err := parseConfig([]byte(testConfig+"[limits]\nmodel_retries=3"), true)
+	cfg, err := parseConfig([]byte(testConfig+"[limits]\nmodel_retries=3"), true, launchModel)
 	if err != nil || cfg.Limits.Requests != 64 || cfg.Limits.Retries != 3 || cfg.Limits.Timeout != 60 {
 		t.Fatal("expected finite defaults and fork retries")
 	}
@@ -51,15 +50,25 @@ func TestConfigOwnership(t *testing.T) {
 
 func TestRequestBudgetOverride(t *testing.T) {
 	var launcher Launcher
+	t.Setenv(requestLimitEnv, "")
+	if err := os.Unsetenv(requestLimitEnv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := launcher.effectiveConfig([]byte(testConfig+"[limits]\nmax_model_requests=0"), launchModel); err == nil {
+		t.Error("accepted a zero request limit without an override")
+	}
 	for _, bad := range []string{"", "0", "-2", "sensitive"} {
 		t.Setenv(requestLimitEnv, bad)
-		if _, err := launcher.effectiveConfig([]byte(testConfig)); err == nil || strings.Contains(err.Error(), "sensitive") {
+		if _, err := launcher.effectiveConfig([]byte(testConfig), launchModel); err == nil || strings.Contains(err.Error(), "sensitive") {
 			t.Errorf("expected a redacted error for %q", bad)
 		}
 	}
 	t.Setenv(requestLimitEnv, "1")
-	for _, limits := range []string{"", "[limits]\nmax_model_requests=12"} {
-		cfg, err := launcher.effectiveConfig([]byte(testConfig + limits))
+	if _, err := launcher.effectiveConfig([]byte(testConfig+"[limits]\nmax_model_requests='bad'"), launchModel); err == nil {
+		t.Error("ignored an invalid TOML type")
+	}
+	for _, limits := range []string{"", "[limits]\nmax_model_requests=12", "[limits]\nmax_model_requests=0"} {
+		cfg, err := launcher.effectiveConfig([]byte(testConfig+limits), launchModel)
 		if err != nil || cfg.Limits.Requests != 1 {
 			t.Errorf("expected a one-request relay budget, got %d: %v", cfg.Limits.Requests, err)
 		}
@@ -287,6 +296,66 @@ func TestConfigAndControllerCommandsNeedNoProfile(t *testing.T) {
 	}
 }
 
+func TestServicesOnlyCommands(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux tmpfs mounts")
+	}
+	out := fakePodman(t)
+	l := Launcher{ConfigDir: t.TempDir(), Volume: "state", LocalTerminalPort: 18543, Stdout: out, Stderr: io.Discard}
+	t.Setenv(requestLimitEnv, "4")
+	const services = "[services]\nbase_host='desktop.example'\nca_file='/config/service-ca.pem'\n[limits]\nmax_model_requests=0\n"
+	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(services), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.ConfigDir, "service-ca.pem"), []byte("test-ca"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, image := range []string{"", "sha256:" + strings.Repeat("a", 64)} {
+		l.ForkImage = image
+		for _, tc := range []struct{ command, network string }{
+			{"config", "--network=none"},
+			{"lite-request", "--network=pasta:-T,18543:18543"},
+			{"lite-view", "--network=pasta:-T,18543:18543"},
+		} {
+			out.Reset()
+			if err := l.Agent(t.Context(), []string{tc.command}); err != nil {
+				t.Fatal(err)
+			}
+			args := out.String()
+			if !strings.Contains(args, tc.network+"\n") || !strings.Contains(args, "dst=/config/service-ca.pem,readonly") ||
+				!strings.Contains(args, "dst=/run/noca-service-key,readonly") || strings.Contains(args, modelEnv) ||
+				strings.Contains(args, "model-key") || !strings.Contains(args, requestLimitEnv+"=4\n") {
+				t.Errorf("%s: expected only controller configuration", tc.command)
+			}
+		}
+	}
+}
+
+func TestMissingOrInvalidModelRejectedBeforeLaunch(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux tmpfs mounts")
+	}
+	out := fakePodman(t)
+	l := Launcher{ConfigDir: t.TempDir(), Volume: "state", Stdout: out, Stderr: io.Discard}
+	for _, tc := range []struct {
+		config string
+		args   []string
+	}{
+		{"[services]", []string{"run"}},
+		{"[services]", []string{"resume"}},
+		{"[services]", []string{"config", "--check"}},
+		{"[models.default]", []string{"config"}},
+		{testConfig + "base_url='http://other'", []string{"lite-view"}},
+	} {
+		if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(tc.config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Agent(t.Context(), tc.args); err == nil || out.Len() != 0 {
+			t.Errorf("%q: expected model validation before launch", tc.args)
+		}
+	}
+}
+
 func TestOfflineCommandsNeedNeitherConfigNorProfile(t *testing.T) {
 	out := fakePodman(t)
 	l := Launcher{Volume: "state", Stdout: out, Stderr: io.Discard}
@@ -309,6 +378,8 @@ func TestInvalidCommandsDoNotLaunch(t *testing.T) {
 	for _, args := range [][]string{nil, {"unknown"}, {"unknown", "--helpful"}, {"--other", "run"}} {
 		if err := l.Agent(t.Context(), args); err == nil || out.Len() != 0 {
 			t.Errorf("expected %q to be rejected before launch", args)
+		} else if len(args) != 0 && !strings.Contains(err.Error(), "noca-chatgpt agent --help") {
+			t.Errorf("expected a pointer to launcher help, got %v", err)
 		}
 	}
 	l.ForkImage = "localhost/unpinned:latest"

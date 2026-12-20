@@ -66,7 +66,7 @@ type config struct {
 	} `toml:"services"`
 }
 
-func parseConfig(data []byte, fork bool) (config, error) {
+func parseConfig(data []byte, fork bool, mode launchMode) (config, error) {
 	var c config
 	c.Limits.Timeout = 60
 	c.Limits.Requests = 64
@@ -74,11 +74,11 @@ func parseConfig(data []byte, fork bool) (config, error) {
 		// TOML decoder diagnostics can contain credentials.
 		return c, errors.New("invalid chatgpt.toml")
 	}
-	if err := c.validateModel(); err != nil {
+	if err := c.validateModel(mode); err != nil {
 		return c, err
 	}
-	if c.Limits.Requests < 1 || !(c.Limits.Timeout > 0 && c.Limits.Timeout <= 86400) {
-		return c, errors.New("set a positive request budget and a timeout of up to 86400 seconds")
+	if !(c.Limits.Timeout > 0 && c.Limits.Timeout <= 86400) {
+		return c, errors.New("set a positive timeout of up to 86400 seconds")
 	}
 	if !fork && c.Limits.Retries != 0 {
 		return c, errors.New("use model_retries = 0 with the signed release image")
@@ -97,8 +97,8 @@ func parseConfig(data []byte, fork bool) (config, error) {
 
 // Resolve the operator's request cap once for both the relay and the agent.
 // Podman does not inherit NOCA settings from the host automatically.
-func (l *Launcher) effectiveConfig(data []byte) (config, error) {
-	c, err := parseConfig(data, l.ForkImage != "")
+func (l *Launcher) effectiveConfig(data []byte, mode launchMode) (config, error) {
+	c, err := parseConfig(data, l.ForkImage != "", mode)
 	if err != nil {
 		return c, err
 	}
@@ -108,11 +108,16 @@ func (l *Launcher) effectiveConfig(data []byte) (config, error) {
 			return c, fmt.Errorf("%s must be a positive integer", requestLimitEnv)
 		}
 		c.Limits.Requests = limit
+	} else if c.Limits.Requests < 1 {
+		return c, errors.New("set a positive request budget")
 	}
 	return c, nil
 }
 
-func (c config) validateModel() error {
+func (c config) validateModel(mode launchMode) error {
+	if len(c.Models) == 0 && (mode == launchController || mode == launchConfig) {
+		return nil
+	}
 	model := c.Models["default"]
 	slug, _ := model["model"].(string)
 	if len(c.Models) != 1 || strings.TrimSpace(slug) == "" || model["api"] != "responses" {
@@ -216,6 +221,7 @@ const (
 	launchUnsupported launchMode = iota
 	launchOffline
 	launchConfig
+	launchConfigCheck
 	launchController
 	launchModel
 )
@@ -230,6 +236,9 @@ func classifyCommand(args []string) launchMode {
 	case "list", "status", "result", "events", "respond", "replan", "lite-start", "lite-tools", "lite-status", "lite-terminate":
 		return launchOffline
 	case "config":
+		if slices.Contains(args, "--check") {
+			return launchConfigCheck
+		}
 		return launchConfig
 	case "pause", "stop", "lite-request", "lite-view":
 		return launchController
@@ -254,7 +263,7 @@ func (l *Launcher) Agent(ctx context.Context, args []string) error {
 	mode := classifyCommand(args)
 	switch mode {
 	case launchUnsupported:
-		return errors.New("unsupported agent subcommand. Run noca-chatgpt agent -- --help")
+		return errors.New("unsupported agent subcommand. Run noca-chatgpt agent --help")
 	case launchOffline:
 		return l.run(ctx, l.podmanCommand(image, args, nil))
 	}
@@ -273,7 +282,7 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string, 
 	if err != nil {
 		return err
 	}
-	cfg, err := l.effectiveConfig(data)
+	cfg, err := l.effectiveConfig(data, mode)
 	if err != nil {
 		return err
 	}
@@ -306,6 +315,9 @@ func (l *Launcher) configured(ctx context.Context, args []string, image string, 
 }
 
 func (l *Launcher) withModel(ctx context.Context, args []string, image string, cfg config, snapshot podmanSnapshot) error {
+	if len(cfg.Models) == 0 {
+		return l.run(ctx, l.podmanCommand(image, args, &snapshot))
+	}
 	snapshot.profileID = "offline"
 	key := "offline"
 	if snapshot.mode == launchModel {

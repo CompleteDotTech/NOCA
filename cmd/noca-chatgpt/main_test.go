@@ -27,8 +27,14 @@ func TestLocalStatusAndHelp(t *testing.T) {
 		!strings.Contains(out.String(), chatgpt.UsageURL) {
 		t.Error(out.String())
 	}
+	out.Reset()
 	if err := run(t.Context(), []string{"agent", "--help"}, &out, &out); !errors.Is(err, flag.ErrHelp) || report(err, &out) != 0 {
 		t.Fatal("help must succeed without a container")
+	}
+	for _, text := range []string{"run, resume", "lite-request", "--volume", "COMMAND --help", "-local-terminal-port"} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("missing %q in launcher help", text)
+		}
 	}
 }
 

@@ -112,6 +112,24 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 		flags.BoolVar(&o.live, "live", false, "use ChatGPT plan usage for two synthetic requests")
 		flags.StringVar(&o.model, "model", "", "slug listed by noca-chatgpt models")
 	case "agent":
+		flags.Usage = func() {
+			_, _ = fmt.Fprint(flags.Output(), `Usage: noca-chatgpt agent [options] -- COMMAND [ARGS...]
+
+Supported agent commands
+  run, resume                       Use the selected ChatGPT profile
+  config, pause, stop               Inspect settings or control a task
+  list, status, result, events      Inspect saved tasks
+  respond, replan                   Queue task input
+  lite-start, lite-tools, lite-status, lite-terminate
+  lite-request, lite-view           Contact a controller without a model
+
+For command options use noca-chatgpt agent -- COMMAND --help.
+Use --volume to select task storage. Native global flags are unavailable here.
+
+Launcher options
+`)
+			flags.PrintDefaults()
+		}
 		flags.Func("fork-image", "pinned fork image `digest` with resumable plan errors", nonempty(&o.forkImage))
 		flags.StringVar(&o.volume, "volume", "noca-agent-state", "Podman volume for persistent task data")
 		flags.Func("local-terminal-port", "use an HTTPS terminal controller on this host's loopback `port`", decimalPort(&o.terminalPort, false))

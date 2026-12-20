@@ -28,10 +28,10 @@ func TestPodmanCommand(t *testing.T) {
 		"--mount=type=bind,src=/private/service-ca.pem,dst=/config/service-ca.pem,readonly,relabel=private",
 		"--env", "NOCA_AGENT_SERVICES__TERMINAL_USE_URL=https://127.0.0.1:18543",
 		"--network=pasta:-T,18427:35211,-T,18543:18543",
+		"--env", "NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=12",
 		"--mount=type=bind,src=/private/model-key,dst=/run/noca-model-key,readonly,relabel=private",
 		"--env", "NOCA_AGENT_MODELS__DEFAULT__BASE_URL=http://127.0.0.1:18427/p/registration/v1",
 		"--env", "NOCA_AGENT_MODELS__DEFAULT__API_KEY_FILE=/run/noca-model-key",
-		"--env", "NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS=12",
 		"--env", "NOCA_AGENT_LIMITS__MODEL_RETRIES=0",
 		"--cidfile=/private/container.id",
 		"image", "run", "--query", query, "--cidfile=agent-value",
@@ -71,6 +71,7 @@ func TestLocalTerminalRequiresExplicitPort(t *testing.T) {
 		want  string
 	}{
 		{launchConfig, 0, "--network=none"},
+		{launchConfigCheck, 0, "--network=none"},
 		{launchModel, 35211, "--network=pasta:-T,18427:35211,-T,18543:18543"},
 		{launchController, 0, "--network=pasta:-T,18543:18543"},
 		{launchController, 35211, "--network=pasta:-T,18543:18543"},

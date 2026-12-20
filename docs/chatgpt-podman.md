@@ -65,6 +65,8 @@ noca-chatgpt check --live --profile lab --model "$MODEL_SLUG"
 
 ## Configure one model and your target
 
+Run `noca-chatgpt agent --help` for supported commands. To inspect settings with `config` or contact controllers with `lite-request` and `lite-view`, you can use just the `[services]` section below. Those commands require no ChatGPT sign-in. The `run`, `resume` and `config --check` commands require a model.
+
 Save the following as `~/.config/noca-agent/chatgpt.toml`. If `XDG_CONFIG_HOME` is set, use its `noca-agent` directory instead. This file is separate from `agent.toml`. Replace the slug and controller hostname.
 
 ```toml
@@ -80,6 +82,8 @@ max_model_requests = 12
 request_timeout_seconds = 120
 model_retries = 0
 ```
+
+The launcher reads two `NOCA_AGENT_*` settings from the host environment, `NOCA_AGENT_SERVICES__AUTH_TOKEN` and `NOCA_AGENT_LIMITS__MAX_MODEL_REQUESTS`. Set other supported agent options in `chatgpt.toml`.
 
 - With a private CA, put `service-ca.pem` beside the TOML file and add `ca_file = "/config/service-ca.pem"` under `[services]`. The helper mounts a read-only copy. The target must be reachable from the container. Its default HTTPS ports are 8000, 8001 and 8002.
 - For an authenticated target, supply `NOCA_AGENT_SERVICES__AUTH_TOKEN` in the host environment of each command that needs it. The helper passes a private temporary file to Podman. Keep controller secrets out of the TOML and command line.

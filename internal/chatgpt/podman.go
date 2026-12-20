@@ -86,10 +86,15 @@ func (l *Launcher) configuredOptions(options []string, s *podmanSnapshot) []stri
 		options = append(options, s.mount(serviceCAName, s.serviceCA))
 	}
 	options = l.network(options, s.mode, s.relayHostPort)
+	options = append(options, "--env", fmt.Sprintf("%s=%d", requestLimitEnv, s.maxRequests))
+	// Model overrides would create an incomplete default model in a
+	// services-only configuration.
+	if s.profileID == "" {
+		return options
+	}
 	options = append(options, s.mount(modelKeyName, "/run/noca-model-key"),
 		"--env", fmt.Sprintf("%sBASE_URL=http://127.0.0.1:%d/p/%s/v1", modelEnv, relayPort, s.profileID),
-		"--env", modelEnv+"API_KEY_FILE=/run/noca-model-key",
-		"--env", fmt.Sprintf("%s=%d", requestLimitEnv, s.maxRequests))
+		"--env", modelEnv+"API_KEY_FILE=/run/noca-model-key")
 	if l.ForkImage != "" {
 		options = append(options, "--env", modelEnv+"CHATGPT_PLAN=true")
 	} else {
