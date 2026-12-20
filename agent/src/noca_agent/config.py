@@ -12,7 +12,7 @@ import tomllib
 from typing import Literal, Mapping
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, ValidationInfo
 from pydantic import field_validator, model_validator
 
 
@@ -161,10 +161,25 @@ class ParserSettings(SettingsModel):
 
 class JevSettings(SettingsModel):
     """Jev decisions travel only through the fixed NOCA router."""
+    change: bool = Field(default=False, exclude_if=lambda value: not value)
+    waiting: bool = Field(default=False, exclude_if=lambda value: not value)
     browser: bool = Field(default=False, exclude_if=lambda value: not value)
+    alerts: bool = Field(default=False, exclude_if=lambda value: not value)
+    evidence: bool = Field(default=False, exclude_if=lambda value: not value)
+    skills: bool = Field(default=False, exclude_if=lambda value: not value)
+    box: bool = Field(default=False, exclude_if=lambda value: not value)
     router_host: Literal["host.openshell.internal", "127.0.0.1"] = "host.openshell.internal"
     timeout_seconds: float = Field(default=10, gt=0, le=60, allow_inf_nan=False)
     threshold: float = Field(default=0.9, gt=0.5, le=1, allow_inf_nan=False)
+
+    @field_validator("change", "waiting", "browser", "alerts", "evidence", "skills", "box")
+    @classmethod
+    def feature_available(cls, value: bool, info: ValidationInfo) -> bool:
+        if value:
+            from .jev_registry import available
+            if not info.field_name or not available(info.field_name):
+                raise ValueError("Jev feature is unavailable in this build")
+        return value
 
 
 class TransferSettings(SettingsModel):
