@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/NVIDIA/NOCA/internal/credentials"
+)
+
+var (
+	errTokenRejected  = errors.New("ChatGPT rejected the token request")
+	errTokenInvalid   = fmt.Errorf("invalid ChatGPT token response, %w", ErrLoginRequired)
+	errTokenUncertain = fmt.Errorf("ChatGPT token exchange interrupted, %w", ErrLoginRequired)
+)
+
+type tokenResponse struct {
+	AccessToken  string          `json:"access_token"`
+	RefreshToken string          `json:"refresh_token"`
+	IDToken      string          `json:"id_token"`
+	TokenType    string          `json:"token_type"`
+	Scope        *string         `json:"scope"`
+	ExpiresIn    int64           `json:"expires_in"`
+	Earliest     json.RawMessage `json:"earliest_refresh_at"`
+}
+
+func (s *Store) tokenURL() string { return s.issuer + "/api/accounts/oauth/token" }
+
+// Both grants require the OAuth resource parameter, including on refresh.
+// A single form POST avoids automatic retries of a rotating refresh token.
+func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) (tokenResponse, error) {
+	form.Set("client_id", clientID)
+	form.Set("resource", resource)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return tokenResponse{}, errTokenRejected
+	}
+	// Failures before sending headers (for example DNS or TLS errors) leave
+	// the refresh token usable. After sending, the server may have rotated it.
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := s.http.Do(req)
+	if err != nil {
+		if !sent.Load() {
+			return tokenResponse{}, ErrUnavailable
+		}
+		return tokenResponse{}, errTokenUncertain
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return tokenResponse{}, ErrUnavailable
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, credentials.MaxBytes+1))
+	if err != nil || len(body) > credentials.MaxBytes {
+		return tokenResponse{}, errTokenUncertain
+	}
+	if resp.StatusCode != http.StatusOK {
+		return tokenResponse{}, tokenFailure(body)
+	}
+	var result tokenResponse
+	if json.Unmarshal(body, &result) != nil || !strings.EqualFold(result.TokenType, "Bearer") ||
+		result.AccessToken == "" || strings.ContainsAny(result.AccessToken, " \r\n\t") ||
+		result.ExpiresIn <= 0 {
+		return tokenResponse{}, errTokenInvalid
+	}
+	return result, nil
+}
+
+func tokenFailure(body []byte) error {
+	var rejection struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &rejection) != nil {
+		return errTokenRejected
+	}
+	switch rejection.Error {
+	case "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
+		"refresh_token_invalidated", "refresh_token_reused":
+		return ErrLoginRequired
+	case "temporarily_unavailable", "server_error":
+		return ErrUnavailable
+	default:
+		return errTokenRejected
+	}
+}
+
+func earliestRefresh(raw json.RawMessage) (int64, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var t time.Time
+	if json.Unmarshal(raw, &t) == nil {
+		return t.Unix(), nil
+	}
+	n, err := strconv.ParseInt(strings.Trim(string(raw), `"`), 10, 64)
+	if err != nil || n < 0 {
+		return 0, errTokenInvalid
+	}
+	return n, nil
+}
+
+// A refresh may omit the scope and ID token when they remain unchanged.
+// An authorization code exchange always starts with an empty token set.
+func (s *Store) credentials(ctx context.Context, p *profileRecord, data tokenResponse, nonce string) error {
+	if data.IDToken != "" {
+		sub, err := s.verifyIdentity(ctx, data.IDToken, p.ClientID, nonce)
+		if err != nil {
+			return err
+		}
+		if sub == "" || p.Subject != "" && p.Subject != sub {
+			return errProfileChanged
+		}
+		p.Subject, p.IDToken = sub, data.IDToken
+	}
+	if data.Scope != nil {
+		p.Scopes = strings.Fields(*data.Scope)
+	}
+	earliest, err := earliestRefresh(data.Earliest)
+	if err != nil {
+		return err
+	}
+	p.AccessToken, p.RefreshToken = data.AccessToken, data.RefreshToken
+	p.ExpiresAt, p.RefreshAfter = s.now().Unix()+data.ExpiresIn, earliest
+	p.Refreshing = false
+	return nil
+}
+
+func (s *Store) authorize(ctx context.Context, profile string, before profileRecord, code, redirectURI, verifier, nonce string) error {
+	return s.lockedProfile(ctx, profile, func(p *profileRecord) error {
+		if p.ID != before.ID || p.Generation != before.Generation || p.ClientID != before.ClientID {
+			return errProfileChanged
+		}
+		data, err := s.exchange(ctx, p.ClientID, url.Values{
+			"grant_type":    {"authorization_code"},
+			"code":          {code},
+			"redirect_uri":  {redirectURI},
+			"code_verifier": {verifier},
+		})
+		if err != nil {
+			return err
+		}
+		if data.IDToken == "" || nonce == "" {
+			return errTokenInvalid
+		}
+		p.tokenSet = tokenSet{}
+		if err = s.credentials(ctx, p, data, nonce); err != nil {
+			return err
+		}
+		return s.commitGrant(profile, p)
+	})
+}
+
+func (s *Store) commitGrant(profile string, p *profileRecord) error {
+	if err := s.save(profile, p); err != nil {
+		return err
+	}
+	if !p.enabled() {
+		return ErrPlanDisabled
+	}
+	return nil
+}
+
+func (s *Store) AccessToken(ctx context.Context, profile string) (string, error) {
+	return s.accessToken(ctx, profile, "")
+}
+
+// AccessTokenFor binds a running invocation to the registration selected
+// before it started, even if someone replaces a profile under the same label.
+func (s *Store) AccessTokenFor(ctx context.Context, profile, id string) (string, error) {
+	if id == "" {
+		return "", errProfileChanged
+	}
+	return s.accessToken(ctx, profile, id)
+}
+
+func (p *profileRecord) checkGrant(id string) error {
+	if id != "" && p.ID != id {
+		return errProfileChanged
+	}
+	if p.Subject == "" || p.AccessToken == "" || p.Refreshing {
+		return ErrLoginRequired
+	}
+	if !p.enabled() {
+		return ErrPlanDisabled
+	}
+	return nil
+}
+
+func (s *Store) accessToken(ctx context.Context, profile, id string) (string, error) {
+	var access string
+	err := s.lockedProfile(ctx, profile, func(p *profileRecord) error {
+		if err := p.checkGrant(id); err != nil {
+			return err
+		}
+		now := s.now().Unix()
+		if p.ExpiresAt <= now+60 && now >= p.RefreshAfter && p.RefreshToken != "" {
+			if err := s.refresh(ctx, profile, p); err != nil {
+				return err
+			}
+		}
+		if p.ExpiresAt <= now {
+			return ErrLoginRequired
+		}
+		access = p.AccessToken
+		return nil
+	})
+	return access, err
+}
+
+func (s *Store) refresh(ctx context.Context, profile string, p *profileRecord) error {
+	// If the process dies after the provider rotates the refresh token but
+	// before the replacement is durable, another process must not replay it.
+	p.Refreshing = true
+	if err := s.save(profile, p); err != nil {
+		return err
+	}
+	data, err := s.exchange(ctx, p.ClientID, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {p.RefreshToken},
+	})
+	if err != nil {
+		return s.refreshFailure(profile, p, err)
+	}
+	if data.RefreshToken == "" {
+		return errTokenInvalid
+	}
+	if err = s.credentials(ctx, p, data, ""); err != nil {
+		return err
+	}
+	return s.commitGrant(profile, p)
+}
+
+func (s *Store) refreshFailure(profile string, p *profileRecord, failure error) error {
+	switch failure {
+	case ErrLoginRequired:
+		p.tokenSet = tokenSet{}
+	case ErrUnavailable, errTokenRejected:
+		// A definite rejection has not consumed the refresh token.
+		p.Refreshing = false
+	default:
+		return failure
+	}
+	if err := s.save(profile, p); err != nil {
+		return err
+	}
+	return failure
+}
