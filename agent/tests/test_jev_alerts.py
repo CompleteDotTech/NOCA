@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -67,6 +68,15 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['error'], 'detected')
         self.assertEqual(result['dialog'], 'not_detected')
         self.assertEqual(result['unexpected_state'], 'uncertain')
+
+    async def test_custom_thresholds_preserve_exact_negative_boundary(self):
+        for threshold, boundary, above in ((0.67, 0.33, math.nextafter(0.33, 1)), (1.0, 0, 1e-18)):
+            with self.subTest(threshold=threshold):
+                self.ctx.threshold = threshold
+                self.ctx.ask.return_value = {'error': answer(boundary), 'dialog': answer(above)}
+                result = await self.detect('obs-1')
+                self.assertEqual(result['error'], 'not_detected')
+                self.assertEqual(result['dialog'], 'uncertain')
 
     def test_tool_schema_rejects_coerced_artifact_indices(self):
         validator = Tool(self.detect).function_schema.validator

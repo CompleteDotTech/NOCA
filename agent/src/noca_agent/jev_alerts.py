@@ -9,6 +9,8 @@ from typing import Annotated
 from pydantic import Field
 from pydantic_ai import ModelRetry
 
+from .jev_client import confidently_negative
+
 
 def tools(ctx) -> list:
     async def jev_detect_alerts(
@@ -67,7 +69,7 @@ def tools(ctx) -> list:
                 probability = answers[name]['noul']
                 if probability >= ctx.threshold:
                     result[name] = 'detected'
-                elif 1 - probability >= ctx.threshold:
+                elif confidently_negative(probability, ctx.threshold):
                     result[name] = 'not_detected'
         return result
 
