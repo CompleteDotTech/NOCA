@@ -55,6 +55,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
+from .jev import JevContext
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
@@ -118,8 +119,12 @@ def observation_arguments(tool: str, args: dict) -> dict:
 # running one leaves nothing to reconcile, so the model can simply observe again.
 _READ_ONLY_TOOLS = {"computer", "accessibility", "zoom_screenshot", "inspect_image", "recall_context",
                    "step_details", "load_capability", "wait", "search_tools", "transfer_status"}
-# Earlier steps' history and skill instructions are reference material, never this step's evidence.
-NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools"}
+# Jev recommendations refer to earlier observations. Cite the originals instead.
+_JEV_ADVICE = {
+    "jev_screen_change",
+}
+_READ_ONLY_TOOLS.update(_JEV_ADVICE)
+NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools"} | _JEV_ADVICE
 _READ_ONLY_COMMANDS = {
     "browser": {"content", "state", "dropdown_options", "download_status", "download_progress",
                 "downloads", "clipboard_read"},
@@ -779,6 +784,7 @@ async def execute_step(
     hooks.operation_ids = set(operation_ids or [])
     clients.operation_ids.update(hooks.operation_ids)
     usage = RunUsage()
+    jev = JevContext(hooks, profile, usage)
 
     async def ask_user(question: str) -> HumanRequest:
         """End this run to request missing information or a user decision."""
@@ -863,8 +869,8 @@ async def execute_step(
             )
         reference = {o.id for o in hooks.observations if o.tool in NON_EVIDENCE_TOOLS}
         if any(item in reference for item in evidence):
-            raise ModelRetry("step_details and load_capability return history or skill instructions, which are not "
-                             "this step's evidence. Gather a fresh observation of the target and cite that.")
+            raise ModelRetry("History, skill instructions and advice cannot establish this step's result. "
+                             "Cite the original observation or gather fresh evidence.")
         known = {o.id for o in hooks.observations}
         if any(item not in known for item in evidence):
             raise ModelRetry("Evidence must contain exact observation IDs only, without explanations. "
@@ -949,7 +955,7 @@ async def execute_step(
             selected_model,
             instructions=PROFILE_INSTRUCTIONS[profile] + assigned_instructions(assigned) + server_summary(settings),
             toolsets=toolsets,
-            tools=[*profile_tools(profile, clients, workspace), inspect_image, step_details,
+            tools=[*profile_tools(profile, clients, workspace), *jev.tools(), inspect_image, step_details,
                    recall_context,  # Existing archives remain usable when new compaction is disabled.
                    *(visual_tools(hooks.observations) if profile == "computer_use" else [])],
             output_type=[
