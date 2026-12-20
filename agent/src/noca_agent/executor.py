@@ -57,7 +57,7 @@ from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
 from .jev import JevContext
-from .jev_skills import select_skills
+from .jev_registry import available as jev_available
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
@@ -118,6 +118,12 @@ def observation_arguments(tool: str, args: dict) -> dict:
     selector = {"computer": "action", "accessibility": "command", "browser": "command", "terminal": "command",
                 "local_file": "command", "load_capability": "id"}.get(tool)
     redacted = {key: value if key == selector else "[redacted]" for key, value in args.items()}
+    if tool == "computer":
+        # The SDK supplies both optional keys even when a selector is omitted.
+        # Preserve presence alone so a scoped wait never needs the raw arguments.
+        for key in ("root_id", "display_id"):
+            if args.get(key) is None:
+                redacted.pop(key, None)
     if tool == "computer_action" and "actions" in args:
         try:
             actions = _ACTION_ARGUMENTS.validate_python(args["actions"])
@@ -132,8 +138,20 @@ def observation_arguments(tool: str, args: dict) -> dict:
 # running one leaves nothing to reconcile, so the model can simply observe again.
 _READ_ONLY_TOOLS = {"computer", "accessibility", "zoom_screenshot", "inspect_image", "recall_context",
                    "step_details", "load_capability", "wait", "search_tools", "transfer_status"}
-# Earlier steps' history and skill instructions are reference material, never this step's evidence.
-NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools"}
+_JEV_ADVICE = {
+    "jev_screen_change": "change",
+    "jev_choose_element": "browser",
+    "jev_detect_alerts": "alerts",
+    "jev_check_evidence": "evidence",
+    "jev_locate_element": "box",
+}
+# Only grant read-only status to built-ins shipped in this installation.
+_READ_ONLY_TOOLS.update(tool for tool, flag in _JEV_ADVICE.items() if jev_available(flag))
+if jev_available("waiting"):
+    _READ_ONLY_TOOLS.update({"jev_wait_until", "jev_wait_download"})
+
+# Saved advice still refers to earlier observations even if its tool is no longer installed.
+NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools", *_JEV_ADVICE}
 _READ_ONLY_COMMANDS = {
     "browser": {"content", "state", "dropdown_options", "download_status", "download_progress",
                 "downloads", "clipboard_read"},
@@ -151,7 +169,7 @@ def read_only_call(tool: str, args: dict) -> bool:
 def needs_approval(tool: str, args: dict) -> bool:
     """Reads that cannot change the target never need approval. Browser reads still
     do: the first browser call starts a session, which opens a window on the target."""
-    return tool == "browser" or not read_only_call(tool, args)
+    return tool in {"browser", "jev_wait_download"} or not read_only_call(tool, args)
 
 
 OUTPUT_TRUNCATION_RETRIES = 2
@@ -253,6 +271,17 @@ class Observation:
     arguments: dict[str, Any] | None = None
     artifact_media_types: dict[str, str] = field(default_factory=dict)
     artifact_sha256: dict[str, str] = field(default_factory=dict)
+
+    def can_cite(self) -> bool:
+        """Only fresh captures or identified status records support a wait citation."""
+        if self.tool == "jev_wait_until":
+            return bool(self.artifacts)
+        if self.tool == "jev_wait_download":
+            return (isinstance(self.result, dict)
+                    and self.result.get("status") in ("started", "in_progress", "completed", "failed")
+                    and isinstance(self.result.get("download_id"), str)
+                    and bool(self.result["download_id"].strip()))
+        return self.tool not in NON_EVIDENCE_TOOLS
 
     def artifact_media_type(self, path: str) -> str | None:
         # Older saved observations contain paths only; their suffixes retain the type.
@@ -880,11 +909,11 @@ async def execute_step(
             raise ModelRetry(
                 "Check or cancel pending terminal operations before completing the step"
             )
-        reference = {o.id for o in hooks.observations if o.tool in NON_EVIDENCE_TOOLS}
+        reference = {o.id for o in hooks.observations if not o.can_cite()}
         if any(item in reference for item in evidence):
-            raise ModelRetry("step_details and load_capability return history or skill instructions, which are not "
-                             "this step's evidence. Gather a fresh observation of the target and cite that.")
-        known = {o.id for o in hooks.observations}
+            raise ModelRetry("History, instructions, advice and waits without observations are not this step's evidence. "
+                             "Cite an original observation or gather fresh evidence.")
+        known = {o.id for o in hooks.observations} - reference
         if any(item not in known for item in evidence):
             raise ModelRetry("Evidence must contain exact observation IDs only, without explanations. "
                              "Put explanations in conclusion. Valid IDs: " + json.dumps(sorted(known)))
@@ -964,17 +993,19 @@ async def execute_step(
         # the rest of the profile's catalog stays loadable on demand.
         assigned = list(skills) if settings.skills.enabled else []
         toolsets, search_capabilities = mcp_tools(settings, on_event=hooks.emit)
+
         async def build_agent():
             candidates = [s for s in skills_for(profile) if s.name not in assigned] if settings.skills.enabled else []
             # Restore the complete catalog on resume. A fresh selection could remove
             # a skill referenced in saved tool calls or require a new paid request.
             if settings.jev.skills and candidates and history is None and hooks.substeps < hooks.substep_limit:
+                from .jev_skills import select_skills
                 candidates = await select_skills(jev, instructions, candidates)
             return Agent(
                 selected_model,
                 instructions=PROFILE_INSTRUCTIONS[profile] + assigned_instructions(assigned) + server_summary(settings),
                 toolsets=toolsets,
-                tools=[*profile_tools(profile, clients, workspace), inspect_image, step_details,
+                tools=[*profile_tools(profile, clients, workspace), *jev.tools(), inspect_image, step_details,
                        recall_context,  # Existing archives remain usable when new compaction is disabled.
                        *(visual_tools(hooks.observations) if profile == "computer_use" else [])],
                 output_type=[
