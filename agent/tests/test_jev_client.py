@@ -3,13 +3,16 @@
 
 import asyncio
 import base64
+import gzip
 from io import BytesIO
 import json
+from struct import pack
 
 import httpx2
-from PIL import Image
+from PIL import Image, PngImagePlugin
 import pytest
 
+from noca_agent import jev_client
 from noca_agent.jev_client import decide, validate_image
 
 
@@ -19,9 +22,9 @@ def image(size=(400, 300), fmt="PNG"):
     return output.getvalue()
 
 
-def run(handler, state, questions, *, images=None, reserve=lambda: None):
+def run(handler, state, questions, *, images=None, reserve=lambda: None, timeout=5):
     async def call():
-        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler), timeout=timeout) as client:
             return await decide(client, "https://example.test/v1/systemone", state, questions,
                                 images=images, reserve=reserve)
     return asyncio.run(call())
@@ -110,3 +113,86 @@ def test_untrusted_response_and_transport_failures():
     def fail(req):
         raise httpx2.ConnectError("offline", request=req)
     assert run(fail, {}, questions) == (None, 0, 0)
+
+
+def test_invalid_questions_and_oversized_requests_do_not_reserve(monkeypatch):
+    monkeypatch.setattr(jev_client, "_MAX_REQUEST_BYTES", 4096)
+
+    def unexpected(*args):
+        pytest.fail("unexpected reservation or request")
+
+    valid = {"q": {"type": "noul"}}
+    nested = []
+    state = {"nested": nested}
+    for _ in range(1500):
+        child = []
+        nested.append(child)
+        nested = child
+    for request_state, questions in [
+        ({}, {"q": []}),
+        ({}, {"q": {"type": "score"}}),
+        ({}, {"q": {"type": "choice", "criteria": {1: "one", "2": "two"}}}),
+        ({"text": "é" * 2100}, valid),
+        ({"text": "\ud800"}, valid),
+        (state, valid),
+    ]:
+        assert run(unexpected, request_state, questions, reserve=unexpected) == (None, 0, 0)
+
+
+def test_normalization_rejects_apng_and_rotates_exif():
+    animated = BytesIO()
+    # Include a single animation frame, which Pillow reports as one frame.
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add(b"acTL", pack(">II", 1, 0))
+    metadata.add(b"fcTL", pack(">IIIIIHHBB", 0, 400, 300, 0, 0, 1, 10, 0, 0))
+    Image.new("RGB", (400, 300), "red").save(animated, "PNG", pnginfo=metadata)
+    with pytest.raises(ValueError, match="still PNG or JPEG"):
+        validate_image(animated.getvalue())
+
+    raw = BytesIO()
+    orientation = Image.Exif()
+    orientation[0x0112] = 6
+    Image.new("RGB", (400, 300), "red").save(raw, "JPEG", exif=orientation)
+
+    def handler(request):
+        body = json.loads(request.content)
+        asset = body["assets"][body["state"]["screen"]]
+        with Image.open(BytesIO(base64.b64decode(asset["data_base64"]))) as prepared:
+            assert prepared.size == (300, 400)
+            assert not prepared.getexif()
+        return response({"q": {"type": "noul", "noul": 0.95}})
+
+    assert run(handler, {}, {"q": {"type": "noul"}}, images={"screen": raw.getvalue()})[1:] == (9, 3)
+
+
+def test_rejects_compressed_or_ambiguous_responses():
+    questions = {"q": {"type": "noul"}}
+    answer = (b'{"model":"jev-1.16.0","answers":{"q":{"type":"noul","noul":0.2,"noul":0.95}},'
+              b'"usage":{"input_tokens":9,"output_tokens":3}}')
+    assert run(lambda request: httpx2.Response(200, content=answer), {}, questions) == (None, 0, 0)
+
+    def handler(request):
+        assert request.headers["Accept-Encoding"] == "identity"
+        return httpx2.Response(200, content=gzip.compress(answer), headers={"Content-Encoding": "gzip"})
+
+    assert run(handler, {}, questions) == (None, 0, 0)
+
+
+def test_deadline_covers_response_stream_and_charges_once():
+    events = []
+
+    class SlowStream(httpx2.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"model":'
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            events.append("closed")
+
+    def handler(request):
+        events.append("post")
+        return httpx2.Response(200, stream=SlowStream())
+
+    assert run(handler, {}, {"q": {"type": "noul"}}, timeout=0.05,
+               reserve=lambda: events.append("reserve")) == (None, 0, 0)
+    assert events == ["reserve", "post", "closed"]
