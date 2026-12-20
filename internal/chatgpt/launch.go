@@ -189,18 +189,37 @@ func (l *Launcher) baseOptions() ([]string, error) {
 }
 
 func mount(source, dest string) string {
-	return "--mount=type=bind,src=" + source + ",dst=" + dest + ",readonly"
+	// Only relabel per-invocation snapshots, never the operator's originals.
+	return "--mount=type=bind,src=" + source + ",dst=" + dest + ",readonly,relabel=private"
 }
 
-func (l *Launcher) run(ctx context.Context, options []string, image string, args []string) error {
+func (l *Launcher) run(ctx context.Context, options []string, image, dir string, args []string) error {
+	cid := "--cidfile=" + filepath.Join(dir, "container.id")
+	if dir != "" {
+		options = append(options, cid)
+	}
 	cmd := exec.CommandContext(ctx, "podman", append(append(options, image), args...)...)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(v string) bool {
 		return strings.HasPrefix(v, "NOCA_AGENT_SERVICES__AUTH_TOKEN=")
 	})
 	cmd.Stdout, cmd.Stderr = l.Stdout, l.Stderr
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	// Forward Ctrl+C once so the agent can persist interrupted state.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 10 * time.Second
-	return cmd.Run()
+	err := cmd.Run()
+	if dir != "" && ctx.Err() != nil {
+		// WaitDelay can kill the Podman client without stopping its container.
+		// --ignore also covers a CID file already removed by --rm.
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stop := exec.CommandContext(cleanup, "podman", "stop", "--ignore", "--time=2", cid)
+		stop.Env = cmd.Env
+		if stop.Run() != nil {
+			_, _ = fmt.Fprintln(l.Stderr, "Could not confirm that Podman stopped the interrupted container.")
+		}
+	}
+	return err
 }
 
 func (l *Launcher) Agent(ctx context.Context, args []string) error {
@@ -216,12 +235,12 @@ func (l *Launcher) Agent(ctx context.Context, args []string) error {
 		return err
 	}
 	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
-		return l.run(ctx, append(options, "--network=none"), image, args)
+		return l.run(ctx, append(options, "--network=none"), image, "", args)
 	}
 	switch args[0] {
-	case "list", "status", "result", "events", "respond", "replan":
-		return l.run(ctx, append(options, "--network=none"), image, args)
-	case "run", "resume", "config", "pause", "stop", "lite-start", "lite-tools", "lite-request", "lite-view", "lite-status", "lite-terminate":
+	case "list", "status", "result", "events", "respond", "replan", "lite-start", "lite-tools", "lite-status", "lite-terminate":
+		return l.run(ctx, append(options, "--network=none"), image, "", args)
+	case "run", "resume", "config", "pause", "stop", "lite-request", "lite-view":
 	default:
 		return errors.New("unsupported agent subcommand. Run noca-chatgpt agent -- --help")
 	}
@@ -299,7 +318,7 @@ func (l *Launcher) withModel(ctx context.Context, args, options []string, image,
 	id, key := "offline", "offline"
 	relayHostPort := 0
 	if args[0] == "run" || args[0] == "resume" {
-		model := cfg.Models["default"]["model"].(string)
+		model := strings.TrimSpace(cfg.Models["default"]["model"].(string))
 		profile, complete, err := l.bind(ctx, model)
 		if err != nil {
 			return err
@@ -329,5 +348,5 @@ func (l *Launcher) withModel(ctx context.Context, args, options []string, image,
 	} else {
 		options = append(options, "--env", "NOCA_AGENT_LIMITS__MODEL_RETRIES=0")
 	}
-	return l.run(ctx, options, image, args)
+	return l.run(ctx, options, image, dir, args)
 }

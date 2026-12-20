@@ -8,11 +8,13 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
 	"github.com/NVIDIA/NOCA/internal/chatgpt/session"
@@ -110,6 +112,7 @@ test -z "${NOCA_AGENT_SERVICES__AUTH_TOKEN-}" || exit 9
 for arg do
     case "$arg" in
     --mount=type=bind,*)
+        test "${arg%,readonly,relabel=private}" != "$arg"
         source=${arg#*src=}
         source=${source%%,*}
         test -s "$source"
@@ -138,7 +141,9 @@ func TestPodmanArgumentsAndFileLifetime(t *testing.T) {
 	out := fakePodman(t)
 	a := &account{"registration", "fake-host-token"}
 	l := Launcher{ConfigDir: t.TempDir(), Volume: "state", Profile: "lab", Profiles: a, Provider: a, Stdout: out, Stderr: io.Discard}
-	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(testConfig), 0600); err != nil {
+	// NOCA's model validator strips surrounding whitespace before use.
+	cfg := strings.Replace(testConfig, "selected", " selected ", 1)
+	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, image := range []string{"", "sha256:" + strings.Repeat("a", 64)} {
@@ -148,6 +153,56 @@ func TestPodmanArgumentsAndFileLifetime(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyArguments(t, out.String(), image)
+	}
+}
+
+type cancelOnOutput func()
+
+func (cancel cancelOnOutput) Write(p []byte) (int, error) {
+	cancel()
+	return len(p), nil
+}
+
+func TestPodmanCancellation(t *testing.T) {
+	// Simulate an interrupted client exiting before its container. Only the
+	// matching cidfile may be used for the final stop.
+	const script = `#!/bin/sh
+set -eu
+test -z "${NOCA_AGENT_SERVICES__AUTH_TOKEN-}"
+case "$1" in
+run)
+    trap 'exit 130' INT
+    printf 'owned' > "${2#--cidfile=}"
+    printf 'ready'
+    while :; do sleep 0.05; done
+    ;;
+stop)
+    test "$#" = 4
+    test "$2" = --ignore
+    test "$3" = --time=2
+    test "$(cat "${4#--cidfile=}")" = owned
+    printf '%s' "$4" > "$STOP_LOG"
+    ;;
+esac
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "stop")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("STOP_LOG", log)
+	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "fake-service-token")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	l := Launcher{Stdout: cancelOnOutput(cancel), Stderr: io.Discard}
+	err := l.run(ctx, []string{"run"}, "image", dir, []string{"run"})
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 130 || ctx.Err() != context.Canceled {
+		t.Fatalf("expected a graceful interrupt, got %v (%v)", err, ctx.Err())
+	}
+	if got, err := os.ReadFile(log); err != nil || string(got) != "--cidfile="+filepath.Join(dir, "container.id") {
+		t.Fatalf("wrong stop target %q: %v", got, err)
 	}
 }
 
@@ -206,9 +261,13 @@ func TestLocalTerminalRequiresExplicitPort(t *testing.T) {
 func TestOfflineCommandsNeedNeitherConfigNorProfile(t *testing.T) {
 	out := fakePodman(t)
 	l := Launcher{Volume: "state", Stdout: out, Stderr: io.Discard}
-	for _, args := range [][]string{{"status", "--task-id", "one"}, {"respond", "--task-id", "one"}, {"run", "--help"}} {
+	for _, args := range [][]string{
+		{"status", "--task-id", "one"}, {"respond", "--task-id", "one"}, {"run", "--help"},
+		{"lite-start"}, {"lite-tools"}, {"lite-status"}, {"lite-terminate"},
+	} {
 		out.Reset()
-		if err := l.Agent(t.Context(), args); err != nil || !strings.Contains(out.String(), "--network=none") {
+		if err := l.Agent(t.Context(), args); err != nil || !strings.Contains(out.String(), "--network=none") ||
+			strings.Contains(out.String(), "type=bind") {
 			t.Errorf("offline %s: %v", args, err)
 		}
 	}
