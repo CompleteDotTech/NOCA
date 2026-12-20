@@ -41,6 +41,10 @@ threshold = 0.9
 
 Each feature is disabled by default. The threshold must be greater than 0.5 and at most 1. Tune it on representative examples before relying on recommendations. Changing Jev configuration changes the task fingerprint, so start a new task for each comparison.
 
+## Available options
+
+- [Detect dialogs, errors and unexpected states](jev-alerts.md) with `alerts = true`.
+
 ## Assess a rollout
 
 Each submitted batch consumes one model request, including failed requests. The executor reserves its last available request for a normal prediction. No automatic Jev retries run. Missing data or uncertain results leave the executor responsible for verification. The local event log includes `jev_request`, `jev_response` and `jev_skipped` records. Match the first two by `decision_id`. Use the Jev token counts and elapsed milliseconds to compare cost per successful task, total duration, fallback frequency and completion quality with the same tasks on the original agent. Missing provider usage is recorded as zero and can understate billing. [Check current rates](https://typesafe.ai/pricing).

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic_ai import ModelRetry, RunUsage
 
+from . import jev_alerts
 from .jev_client import MAX_IMAGE_BYTES, MODEL, decide, validate_image
 from .visual_tools import select_artifact
 
@@ -87,3 +88,10 @@ class JevContext:
             hooks.emit("jev_skipped", reason="invalid_payload")
         self.check_cancel()
         return answers
+
+    def tools(self) -> list:
+        """Offer only explicitly enabled tools appropriate to this profile."""
+        tools = []
+        if self.settings.alerts and self.profile in ("computer_use", "browser_use"):
+            tools.extend(jev_alerts.tools(self))
+        return tools
