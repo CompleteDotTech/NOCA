@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -34,17 +35,26 @@ func New() *Client {
 			IdleConnTimeout:     90 * time.Second,
 			ForceAttemptHTTP2:   true,
 		},
-		Timeout:       10 * time.Minute,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
 
+// The relay already sets a deadline shorter than its caller's read timeout.
+// Keep a fallback for standalone checks without a deadline.
+func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, 10*time.Minute)
+}
+
 // Error deliberately excludes provider messages, request bodies and credentials.
 type Error struct {
-	Status    int
-	Code      string
-	Param     string
-	RequestID string
+	Status            int
+	Code              string
+	Param             string
+	RequestID         string
+	RetryAfterSeconds int
 }
 
 func (e *Error) Error() string { return e.Code }
@@ -85,9 +95,15 @@ func (e providerError) failure(status int) *Error {
 	return &Error{Status: status, Code: e.Code, Param: e.Param}
 }
 
-func withRequestID(resp *http.Response, err *Error) *Error {
+func withResponseHeaders(resp *http.Response, err *Error) *Error {
 	if id := resp.Header.Get("X-Request-Id"); safeID.MatchString(id) {
 		err.RequestID = id
+	}
+	// Forward only an unambiguous delta in seconds, never a raw header.
+	if values := resp.Header.Values("Retry-After"); resp.StatusCode >= 400 && len(values) == 1 {
+		if seconds, parseErr := strconv.ParseUint(values[0], 10, 31); parseErr == nil {
+			err.RetryAfterSeconds = int(seconds)
+		}
 	}
 	return err
 }
@@ -137,7 +153,7 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 	if status < 400 {
 		status = http.StatusBadGateway
 	}
-	return nil, withRequestID(resp, detail.Error.failure(status))
+	return nil, withResponseHeaders(resp, detail.Error.failure(status))
 }
 
 type Model struct {
@@ -147,6 +163,8 @@ type Model struct {
 
 // Models returns visible entries in the account's own catalog order.
 func (c *Client) Models(ctx context.Context, token string) ([]Model, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
 	resp, err := c.request(ctx, token, nil)
 	if err != nil {
 		return nil, err
@@ -161,10 +179,10 @@ func (c *Client) Models(ctx context.Context, token string) ([]Model, error) {
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, withRequestID(resp, transportFailure(err))
+		return nil, withResponseHeaders(resp, transportFailure(err))
 	}
 	if len(data) > limit || json.Unmarshal(data, &catalog) != nil || catalog.Models == nil {
-		return nil, withRequestID(resp, &Error{Status: http.StatusBadGateway, Code: "invalid_catalog"})
+		return nil, withResponseHeaders(resp, &Error{Status: http.StatusBadGateway, Code: "invalid_catalog"})
 	}
 	models := make([]Model, 0, len(catalog.Models))
 	for _, item := range catalog.Models {
@@ -177,6 +195,8 @@ func (c *Client) Models(ctx context.Context, token string) ([]Model, error) {
 
 // Complete makes one inference attempt. Only a complete final response reaches NOCA.
 func (c *Client) Complete(ctx context.Context, token, model string, body []byte) ([]byte, error) {
+	ctx, cancel := requestContext(ctx)
+	defer cancel()
 	payload, tools, err := translate(body, model)
 	if err != nil {
 		return nil, err
@@ -191,12 +211,12 @@ func (c *Client) Complete(ctx context.Context, token, model string, body []byte)
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		media, _, err := mime.ParseMediaType(contentType)
 		if err != nil || media != "text/event-stream" {
-			return nil, withRequestID(resp, invalidStream())
+			return nil, withResponseHeaders(resp, invalidStream())
 		}
 	}
 	result, streamErr := readStream(resp.Body, tools, maxStreamBytes)
 	if streamErr != nil {
-		return nil, withRequestID(resp, streamErr)
+		return nil, withResponseHeaders(resp, streamErr)
 	}
 	return result, nil
 }

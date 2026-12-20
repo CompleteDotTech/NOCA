@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type mockTransport func(*http.Request) (*http.Response, error)
@@ -180,18 +181,75 @@ func TestSafeProviderFailures(t *testing.T) {
 		body   string
 		want   Error
 	}{
-		{401, `{"detail":"sensitive prompt"}`, Error{401, "upstream_error", "", "req_123"}},
-		{307, "", Error{502, "upstream_error", "", "req_123"}},
-		{400, `{"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"secret"}}`, Error{400, "subscription_sharing_unsupported_capability", "tools[0].type", "req_123"}},
-		{503, `{"error":{"code":"unknown_secret","param":"token=secret"}}`, Error{503, "upstream_error", "", "req_123"}},
-		{200, `data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"secret"}}}` + "\n\n", Error{429, "subscription_sharing_usage_limit_exceeded", "", "req_123"}},
-		{200, `data: {"type":"error","code":"subscription_sharing_usage_unavailable"}` + "\n\n", Error{503, "subscription_sharing_usage_unavailable", "", "req_123"}},
+		{401, `{"detail":"sensitive prompt"}`, Error{Status: 401, Code: "upstream_error"}},
+		{307, "", Error{Status: 502, Code: "upstream_error"}},
+		{400, `{"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"secret"}}`, Error{Status: 400, Code: "subscription_sharing_unsupported_capability", Param: "tools[0].type"}},
+		{503, `{"error":{"code":"unknown_secret","param":"token=secret"}}`, Error{Status: 503, Code: "upstream_error"}},
+		{200, `data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"secret"}}}` + "\n\n", Error{Status: 429, Code: "subscription_sharing_usage_limit_exceeded"}},
+		{200, `data: {"type":"error","code":"subscription_sharing_usage_unavailable"}` + "\n\n", Error{Status: 503, Code: "subscription_sharing_usage_unavailable"}},
 	} {
 		client := testClient(t, tc.status, tc.body, "text/event-stream", nil)
 		got, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
 		var failure *Error
+		tc.want.RequestID = "req_123"
 		if got != nil || !errors.As(err, &failure) || *failure != tc.want {
 			t.Errorf("got result %s, error %#v, want %#v", got, err, tc.want)
+		}
+	}
+}
+
+func TestRetryAfterSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		want   int
+	}{
+		{[]string{"30"}, 30},
+		{[]string{"2147483647"}, 2147483647},
+		{[]string{"2147483648"}, 0},
+		{[]string{"999999999999999999999999"}, 0},
+		{[]string{"0"}, 0},
+		{[]string{"-1"}, 0},
+		{[]string{"+2"}, 0},
+		{[]string{" 2"}, 0},
+		{[]string{"1.5"}, 0},
+		{[]string{"10", "20"}, 0},
+		{[]string{"Wed, 21 Oct 2015 07:28:00 GMT"}, 0},
+	} {
+		client := NewTestClient(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Retry-After": tc.values},
+				Body:       http.NoBody,
+			}, nil
+		})
+		_, err := client.Complete(t.Context(), "synthetic", "test", []byte(requestJSON))
+		var failure *Error
+		if !errors.As(err, &failure) || failure.RetryAfterSeconds != tc.want {
+			t.Errorf("Retry-After %q: got %#v, want %d seconds", tc.values, err, tc.want)
+		}
+	}
+}
+
+func TestRequestDeadline(t *testing.T) {
+	short, cancelShort := context.WithTimeout(t.Context(), time.Minute)
+	defer cancelShort()
+	long, cancelLong := context.WithTimeout(t.Context(), 20*time.Minute)
+	defer cancelLong()
+	for _, ctx := range []context.Context{t.Context(), short, long} {
+		start := time.Now()
+		var deadline time.Time
+		client := testClient(t, 200, completion(completed), "", func(r *http.Request) {
+			deadline, _ = r.Context().Deadline()
+		})
+		if _, err := client.Complete(ctx, "synthetic", "test", []byte(requestJSON)); err != nil {
+			t.Fatal(err)
+		}
+		if want, ok := ctx.Deadline(); ok {
+			if !deadline.Equal(want) {
+				t.Errorf("got deadline %v, want %v", deadline, want)
+			}
+		} else if deadline.Before(start.Add(10*time.Minute)) || deadline.After(time.Now().Add(10*time.Minute)) {
+			t.Errorf("unexpected fallback deadline %v", deadline)
 		}
 	}
 }
@@ -202,6 +260,7 @@ func TestStreamRejectsPartialOrForeignCalls(t *testing.T) {
 	for _, suffix := range []string{
 		"", "data: [DONE]\n\n", "data: {\n\n",
 		`data: {"type":"response.incomplete"}` + "\n\n",
+		strings.Replace(completion(completed), `"response":`, `"error":{"code":"server_error"},"response":`, 1),
 		completion(strings.Replace(completed, "noca", "another", 1)),
 		completion(strings.Replace(completed, "assess", "other", 1)),
 		completion(strings.ReplaceAll(completed, "completed", "in_progress")),

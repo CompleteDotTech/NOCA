@@ -30,6 +30,7 @@ func readStream(r io.Reader, tools toolSet, limit int64) ([]byte, *Error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(nil, maxEventBytes)
 	var event frame
+	started := false
 	for scanner.Scan() {
 		if reader.N == 0 {
 			return nil, invalidStream()
@@ -41,15 +42,18 @@ func readStream(r io.Reader, tools toolSet, limit int64) ([]byte, *Error) {
 			}
 			continue
 		}
-		if len(event.data) > 0 {
-			result, err := event.result(tools)
-			if err != nil || result != nil {
-				return result, err
-			}
+		if len(event.data) == 0 {
+			event = frame{}
+			continue
 		}
+		result, err := event.result(tools, started)
+		if err != nil || result != nil {
+			return result, err
+		}
+		started = true
 		event = frame{}
 	}
-	if errors.Is(scanner.Err(), context.DeadlineExceeded) {
+	if !started && len(event.data) == 0 && errors.Is(scanner.Err(), context.DeadlineExceeded) {
 		return nil, transportFailure(scanner.Err())
 	}
 	return nil, interrupted()
@@ -80,7 +84,20 @@ func (f *frame) add(line []byte) bool {
 	return true
 }
 
-func (f *frame) result(tools toolSet) ([]byte, *Error) {
+// An SSE failure has no HTTP error status. Keep specific terminal plan
+// errors, but only retry known transient errors before any response data.
+func (e providerError) streamFailure(started bool) *Error {
+	detail := e.failure(0)
+	if detail.Status < 500 {
+		return detail
+	}
+	if started || (detail.Code == "upstream_error" && e.Code != "server_error") {
+		return interrupted()
+	}
+	return detail
+}
+
+func (f *frame) result(tools toolSet, started bool) ([]byte, *Error) {
 	if bytes.Equal(bytes.TrimSpace(f.data), []byte("[DONE]")) {
 		return nil, interrupted()
 	}
@@ -95,25 +112,25 @@ func (f *frame) result(tools toolSet) ([]byte, *Error) {
 	}
 	switch event.Type {
 	case "response.completed":
-		if !tools.validResponse(event.Response) {
+		if event.Error != nil || !tools.validResponse(event.Response) {
 			return nil, invalidStream()
 		}
 		return event.Response, nil
 	case "response.failed":
 		var failed struct {
-			Error providerError `json:"error"`
+			Error *providerError `json:"error"`
 		}
-		if json.Unmarshal(event.Response, &failed) != nil {
+		if json.Unmarshal(event.Response, &failed) != nil || failed.Error == nil {
 			return nil, invalidStream()
 		}
-		return nil, failed.Error.failure(0)
+		return nil, failed.Error.streamFailure(started)
 	case "response.incomplete":
 		return nil, &Error{Status: http.StatusBadGateway, Code: "response_incomplete"}
 	case "error":
 		if event.Error != nil {
-			return nil, event.Error.failure(0)
+			return nil, event.Error.streamFailure(started)
 		}
-		return nil, event.failure(0)
+		return nil, event.streamFailure(started)
 	default:
 		if !strings.HasPrefix(event.Type, "response.") {
 			return nil, invalidStream()
@@ -126,10 +143,36 @@ type outputItem struct {
 	Type, Status, Name, Namespace, Role string
 	CallID                              string `json:"call_id"`
 	Arguments                           *string
-	Content                             []struct {
+	EncryptedContent                    *string `json:"encrypted_content"`
+	Summary                             []struct {
+		Type string
+		Text *string
+	}
+	Content []struct {
 		Type          string
 		Text, Refusal *string
 	}
+}
+
+func (item outputItem) validReasoning() bool {
+	if item.Status != "" && item.Status != "completed" {
+		return false
+	}
+	for _, part := range item.Summary {
+		if part.Type != "summary_text" || part.Text == nil {
+			return false
+		}
+	}
+	for _, part := range item.Content {
+		if part.Type != "reasoning_text" || part.Text == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func validArguments(args *string) bool {
+	return args != nil && strings.HasPrefix(strings.TrimSpace(*args), "{") && json.Valid([]byte(*args))
 }
 
 func (item outputItem) validMessage() bool {
@@ -158,9 +201,9 @@ func (item outputItem) valid(tools toolSet, seen map[string]bool) bool {
 	case "message":
 		return item.validMessage()
 	case "reasoning":
-		return item.Status == "" || item.Status == "completed"
+		return item.validReasoning()
 	case "function_call":
-		if item.Status != "completed" || item.Arguments == nil || item.CallID == "" || seen[item.CallID] ||
+		if item.Status != "completed" || !validArguments(item.Arguments) || item.CallID == "" || seen[item.CallID] ||
 			item.Namespace == "" || tools[item.Name] != item.Namespace {
 			return false
 		}
