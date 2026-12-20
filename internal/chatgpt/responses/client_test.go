@@ -15,6 +15,14 @@ import (
 
 type mockTransport func(*http.Request) (*http.Response, error)
 
+// NewTestClient runs the full request and SSE adapters against a synthetic
+// upstream in the external Podman integration test.
+func NewTestClient(send func(*http.Request) (*http.Response, error)) *Client {
+	client := New()
+	client.http.Transport = mockTransport(send)
+	return client
+}
+
 func (m mockTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return m(r)
 }
