@@ -55,6 +55,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.profiles.openai import openai_model_profile
 
 from .audit import AuditHooks, ModelRetryPolicy
+from .jev import JevContext
 from .ledger import step_details as read_step_details
 from .skill_library import assigned_instructions, deferred_capabilities, skills_for
 from .model_compat import FlatActionSchema, needs_flat_actions
@@ -117,7 +118,8 @@ def observation_arguments(tool: str, args: dict) -> dict:
 # Calls that cannot change the target or the agent workspace. A failure while
 # running one leaves nothing to reconcile, so the model can simply observe again.
 _READ_ONLY_TOOLS = {"computer", "accessibility", "zoom_screenshot", "inspect_image", "recall_context",
-                   "step_details", "load_capability", "wait", "search_tools", "transfer_status"}
+                   "step_details", "load_capability", "wait", "search_tools", "transfer_status",
+                   "jev_wait_until", "jev_wait_download"}
 # Earlier steps' history and skill instructions are reference material, never this step's evidence.
 NON_EVIDENCE_TOOLS = {"step_details", "load_capability", "search_tools"}
 _READ_ONLY_COMMANDS = {
@@ -137,7 +139,7 @@ def read_only_call(tool: str, args: dict) -> bool:
 def needs_approval(tool: str, args: dict) -> bool:
     """Reads that cannot change the target never need approval. Browser reads still
     do: the first browser call starts a session, which opens a window on the target."""
-    return tool == "browser" or not read_only_call(tool, args)
+    return tool in {"browser", "jev_wait_download"} or not read_only_call(tool, args)
 
 
 OUTPUT_TRUNCATION_RETRIES = 2
@@ -779,6 +781,7 @@ async def execute_step(
     hooks.operation_ids = set(operation_ids or [])
     clients.operation_ids.update(hooks.operation_ids)
     usage = RunUsage()
+    jev = JevContext(hooks, profile, usage)
 
     async def ask_user(question: str) -> HumanRequest:
         """End this run to request missing information or a user decision."""
@@ -949,7 +952,7 @@ async def execute_step(
             selected_model,
             instructions=PROFILE_INSTRUCTIONS[profile] + assigned_instructions(assigned) + server_summary(settings),
             toolsets=toolsets,
-            tools=[*profile_tools(profile, clients, workspace), inspect_image, step_details,
+            tools=[*profile_tools(profile, clients, workspace), *jev.tools(), inspect_image, step_details,
                    recall_context,  # Existing archives remain usable when new compaction is disabled.
                    *(visual_tools(hooks.observations) if profile == "computer_use" else [])],
             output_type=[

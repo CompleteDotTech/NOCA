@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic_ai import ModelRetry, RunUsage
 
+from . import jev_waiting
 from .jev_client import MAX_IMAGE_BYTES, MODEL, decide, validate_image
 from .visual_tools import select_artifact
 
@@ -36,7 +37,8 @@ class JevContext:
         """Accept only an executor-created image from the current step."""
         self.check_cancel()
         observation = next((o for o in self.observations if o.id == observation_id), None)
-        if observation is None or observation.tool not in {"computer", "computer_action", "browser"}:
+        if observation is None or observation.tool not in {
+                "computer", "computer_action", "browser", "jev_wait_until"}:
             raise ModelRetry("Use an original screenshot observation from this step.")
         if not observation.artifacts:
             raise ModelRetry("The cited observation has no screenshot.")
@@ -87,3 +89,14 @@ class JevContext:
             hooks.emit("jev_skipped", reason="invalid_payload")
         self.check_cancel()
         return answers
+
+    def tools(self) -> list:
+        """Offer only explicitly enabled tools appropriate to this profile."""
+        tools = []
+        if self.settings.waiting:
+            visual, download = jev_waiting.tools(self)
+            if self.profile == "computer_use":
+                tools.append(visual)
+            elif self.profile == "browser_use":
+                tools.append(download)
+        return tools
