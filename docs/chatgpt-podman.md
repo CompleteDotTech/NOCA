@@ -9,7 +9,7 @@
 | Run a desktop task | Both of the above, plus a reachable [target running NOCA controllers](controllers.md), its credentials and trusted certificates |
 | Pause and resume after a plan interruption | The fork-built agent described below |
 
-**Verification status** — The signed amd64 v0.0.1 image has run a synthetic task across three rootless Podman containers. Browser consent, live model compatibility and a complete task against a real target still need operator verification. Sign-in does not change kernel settings or enable terminal sandbox features such as Landlock.
+**Verification status** — Browser sign-in, model discovery and a live planning and vision check passed. A locally built fork wheel on the signed amd64 v0.0.1 base completed a four-request task with a real HTTPS terminal controller. It read a random value from a disposable file and cited the observation. A fresh container confirmed the saved result. This test exercised the terminal controller only. No desktop access or kernel changes were needed. Sign-in does not enable terminal sandbox features such as Landlock.
 
 ## Install the helper
 
@@ -33,14 +33,22 @@ The example uses the amd64 manifest and the project's [Cosign settings](signed-a
 
 ## Connect your account
 
-On a host with a browser, run `noca-chatgpt login --profile lab`. For a remote host, run this from the workstation where you browse, replacing `operator@agent-host`.
+On a host with a browser, run `noca-chatgpt login --profile lab`. For a remote host, install the helper on both machines. Run the following on the workstation where you browse, replacing `operator@agent-host` with your SSH destination or alias.
+
+```sh
+noca-chatgpt login --ssh operator@agent-host --profile lab
+```
+
+This uses a single noninteractive SSH command. The remote host must accept batch SSH authentication and have the helper at `~/.local/bin/noca-chatgpt`. The workstation receives the browser callback and sends the authorization reply over SSH. The remote host checks the identity and retains the tokens. No SSH port forwarding is required.
+
+If you only installed the helper remotely and the SSH server permits port forwarding, you can instead use a loopback tunnel.
 
 ```sh
 ssh -t -o ExitOnForwardFailure=yes -L 127.0.0.1:18425:127.0.0.1:18425 operator@agent-host \
   '~/.local/bin/noca-chatgpt login --profile lab --callback-port 18425'
 ```
 
-Open the printed, single-use loopback link within five minutes. Keep the tunnel open through authorization and check the terminal for the result. Avoid sharing the link or the redirected browser URL. Use a different profile label for each account or workspace. Reuse the same label to renew consent.
+Open the printed, single-use loopback link within five minutes. Keep the command running through authorization and check the terminal for the result. If a forwarded link returns a connection reset, try the two-machine `--ssh` command. Avoid sharing the link or the redirected browser URL. Use a different profile label for each account or workspace. Reuse the same label to renew consent.
 
 Back on the host, check the local record and fetch the current [model catalog](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
 
@@ -75,6 +83,7 @@ model_retries = 0
 
 - With a private CA, put `service-ca.pem` beside the TOML file and add `ca_file = "/config/service-ca.pem"` under `[services]`. The helper mounts a read-only copy. The target must be reachable from the container. Its default HTTPS ports are 8000, 8001 and 8002.
 - For an authenticated target, supply `NOCA_AGENT_SERVICES__AUTH_TOKEN` in the host environment of each command that needs it. The helper passes a private temporary file to Podman. Keep controller secrets out of the TOML and command line.
+- For an HTTPS terminal controller bound to the Podman host's loopback address, add `--local-terminal-port 18543` before `--`, replacing 18543 with its actual port. This overrides only the terminal URL and explicitly maps that port with pasta. The certificate must cover `127.0.0.1`. Reserve 18427 for the model relay. The controller still needs authentication. Offline config checks never open a port.
 - All roles use the same model. The helper provides its relay URL and key file. Omit role overrides, provider credentials, sampling parameters and output token limits. See [agent settings](../agent/docs/configuration.md) for the remaining controls.
 - Without explicit limits the launcher sets a 64-request budget and the agent defaults to a 60-second request timeout. The relay also bounds requests per launch. It counts retries and uses a shorter upstream deadline. A request count does not cap the number of tokens used.
 
@@ -128,4 +137,19 @@ go test -race ./cmd/noca-chatgpt ./internal/chatgpt/...
 NOCA_TEST_PODMAN=1 go test -count=1 -run '^TestPodmanSignedAgent$' ./internal/chatgpt/responses
 ```
 
-The second command requires the local signed image. It creates and removes a test volume and runs `run`, `respond` and `resume` through the real relay with a simulated OpenAI transport. See the [design notes](chatgpt-sign-in.md) for the original probes and protocol details.
+The second command requires the local signed image. It creates and removes a test volume and runs `run`, `respond` and `resume` through the real relay with a simulated OpenAI transport.
+
+To check pause and resume after an injected plan limit, use a local fork image ID from the build above.
+
+```sh
+NOCA_TEST_FORK_IMAGE="$image_id" go test -count=1 -run '^TestPodmanForkPlanRecovery$' ./internal/chatgpt/responses
+```
+
+For an optional controller test, use a disposable HTTPS terminal controller on host loopback. Create a readable `proof.txt` in its working directory containing a unique string such as `noca-` followed by 20 random lowercase hex digits. Set `NOCA_TEST_MARKER` to that string, `NOCA_TEST_CA_FILE` to the trusted PEM file and `NOCA_AGENT_SERVICES__AUTH_TOKEN` to the controller token. Use the controller's port below. The test checks four simulated predictions, the actual read and the assessed value without putting the expected answer in the task prompt.
+
+```sh
+NOCA_TEST_TERMINAL_PORT=18543 NOCA_TEST_FORK_IMAGE="$image_id" \
+  go test -count=1 -run '^TestPodmanTerminalEvidence$' ./internal/chatgpt/responses
+```
+
+See the [design notes](chatgpt-sign-in.md) for the original probes and protocol details.
