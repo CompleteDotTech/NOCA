@@ -404,10 +404,11 @@ class _RunHooks(AuditHooks):
         cancel: asyncio.Event | None,
         approval_required: Callable[[str, dict[str, Any]], bool],
         on_request=None, on_substep=None, substeps=0, substep_limit=400, audit=None, before_prediction=None,
-        retry: ModelRetryPolicy | None = None, budget_notice=None,
+        retry: ModelRetryPolicy | None = None, budget_notice=None, may_request_jev=None,
     ):
         super().__init__(audit, retry=retry)
         self.budget_notice = budget_notice
+        self.may_request_jev = may_request_jev
         self.on_substep = on_substep
         self.substeps = substeps
         self.turn = substeps
@@ -720,6 +721,7 @@ async def execute_step(
     audit=None,
     before_prediction=None,
     budget_notice=None,
+    may_request_jev: Callable[[], bool] | None = None,
 ) -> ExecutionResult:
     """Execute one step. Caller supplies reconciled history and an allocated budget.
 
@@ -774,7 +776,7 @@ async def execute_step(
     retry = ModelRetryPolicy.from_limits(settings.limits)
     hooks = _RunHooks(limit, workspace.resolve() / "artifacts", clients, cancel, approval_required,
                       on_request, on_substep, substeps, substep_limit, audit, before_prediction, retry,
-                      budget_notice)
+                      budget_notice, may_request_jev)
     hooks.observations = list(observations or [])
     hooks.operation_ids = set(operation_ids or [])
     clients.operation_ids.update(hooks.operation_ids)

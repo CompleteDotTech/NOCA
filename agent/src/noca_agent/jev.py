@@ -101,7 +101,8 @@ class JevContext:
         hooks = self.hooks
 
         def budget_available() -> bool:
-            return hooks.limit is None or hooks.requests + 1 < hooks.limit
+            local = hooks.limit is None or hooks.requests + 1 < hooks.limit
+            return local and (hooks.may_request_jev is None or hooks.may_request_jev())
 
         if not budget_available():
             hooks.emit("jev_skipped", reason="request_budget")

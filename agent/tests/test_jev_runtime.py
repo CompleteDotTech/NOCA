@@ -78,6 +78,14 @@ class DecisionRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["event"] for e in self.audit], ["jev_request", "jev_response", "jev_skipped"])
         self.assertNotIn("private", json.dumps(self.audit))
 
+    async def test_sibling_reservations_are_checked_again_before_submission(self):
+        # The other step reserves during the handoff to the cancellable task.
+        availability = iter([True, False])
+        self.hooks.may_request_jev = lambda: next(availability)
+        self.assertIsNone(await self.ctx.ask({}, self.questions))
+        self.assertEqual((self.requests, self.reserved, self.hooks.requests), ([], [], 0))
+        self.assertEqual(self.audit[-1]["reason"], "request_budget")
+
     async def test_abstain_on_wrong_model_and_propagate_cancellation(self):
         self.reply["model"] = "other"
         self.assertIsNone(await self.ctx.ask({}, self.questions))
