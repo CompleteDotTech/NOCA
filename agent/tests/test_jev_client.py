@@ -16,6 +16,17 @@ from noca_agent import jev_client
 from noca_agent.jev_client import decide, validate_image
 
 
+@pytest.mark.parametrize(("probability", "threshold", "expected"), [
+    (0.1, 0.9, True),
+    (0.33, 0.67, True),
+    (0.33000000000000007, 0.67, False),
+    (0, 1.0, True),
+    (1e-18, 1.0, False),
+])
+def test_confidently_negative(probability, threshold, expected):
+    assert jev_client.confidently_negative(probability, threshold) is expected
+
+
 def image(size=(400, 300), fmt="PNG"):
     output = BytesIO()
     Image.new("RGB", size, "red").save(output, fmt)

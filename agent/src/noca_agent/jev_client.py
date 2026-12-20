@@ -6,6 +6,7 @@
 import asyncio
 import base64
 from collections.abc import Callable
+from decimal import Decimal
 from io import BytesIO
 import json
 import math
@@ -20,6 +21,11 @@ MAX_IMAGE_BYTES = 16 * 1024 * 1024
 _MAX_PIXELS = 40_000_000
 _MAX_REQUEST_BYTES = 25 * 1024 * 1024  # NOCA router limit
 _MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def confidently_negative(probability: float, threshold: float) -> bool:
+    """Compare the negative probability inclusively at the configured decimal threshold."""
+    return Decimal(str(probability)) <= 1 - Decimal(str(threshold))
 
 
 def _open_image(raw: bytes) -> Image.Image:
