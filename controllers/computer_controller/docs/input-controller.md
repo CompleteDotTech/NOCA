@@ -123,6 +123,12 @@ capture while cleanup is pending. The release uses the original connection
 even if the display has disappeared. A broken connection is closed and the
 outcome remains uncertain.
 
+For [two-request holds](hyprland.md#release-an-input-in-a-later-http-request),
+the original worker keeps the same physical-input session. A mouse hold pauses
+inside one click. A key hold pauses inside one timed key action. The timeout
+includes waiting for the compositor to acknowledge the press. Cursor or focus
+rechecks run under that deadline. Only the worker can send the release event.
+
 The X11 adapter resolves keyboard input through the active X11 keymap and rejects
 unsupported text before the first event. Pointer coordinates are transformed to
 X11 root coordinates; scroll uses XTest buttons 4/5 and 6/7. Individual calls are

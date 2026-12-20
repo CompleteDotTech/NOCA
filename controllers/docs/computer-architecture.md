@@ -124,11 +124,12 @@ request's typed text.
 
 [api/context.py](../computer_controller/api/context.py) supplies scope checks and
 `RequestCancellation`, whose checkpoints consult a thread event and the original
-monotonic deadline. Public mutation routes create this context and call the
-mutation service synchronously. They do not install a disconnect watcher.
-[services/input_runner.py](../computer_controller/services/input_runner.py) has a
-separate internal disconnect-aware wrapper, but public action routes do not run
-through it. An HTTP client timeout alone is not proof that native input stopped.
+monotonic deadline. Ordinary actions call the mutation service synchronously.
+[Hyprland holds](../computer_controller/services/holds.py) run a single
+transaction in a worker and watch for disconnection while waiting for the press.
+After the start response, an owner release or the bounded timeout ends the hold.
+The worker owns cleanup throughout. An HTTP client timeout alone does not
+establish that native input stopped.
 
 ## Identities, roots, and resource lifetime
 
@@ -253,6 +254,15 @@ Convenience routes first use `canonical_action_transaction()` from
 `services/canonical_adapters.py`. They share execution but retain the originating
 route in idempotency identity.
 
+`/holds/start` reserves one slot per controller, then submits one balanced
+click or timed key action through the same service. A worker-local signal
+lets the Hyprland executor pause between the confirmed down event and the
+release. The response includes a short-lived handle only while the press is
+active. `/holds/release` checks both principal and handle, signals that worker
+and awaits its final result without taking another input lease. Neither route
+accepts an idempotency key. Shutdown cancels and drains the active hold before
+closing the mutation service.
+
 `StrictReconciler.reconcile()` checks the context and hydrates the owned base
 state, then validates active root identity/generation, lane, scope, state
 resource binding, actionability, provider availability, and worker generation.
@@ -313,6 +323,12 @@ its existing transition and rejects a conflicting dispatch state. Possible or
 uncertain mutation advances the epoch; a known pre-dispatch refusal does not.
 Epochs account for this process's mutations, not external human/other-process
 activity, so live preflight remains necessary.
+
+A Hyprland display capture reads both the display epoch and the desktop epoch
+under one lease. The controller keeps the latter in the internal state record
+and validates it on the next action. This prevents an earlier display capture
+from authorizing input after a combined desktop action. A combined capture
+already uses the desktop epoch in its header.
 
 ## Physical input authority and native platforms
 
