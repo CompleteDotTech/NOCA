@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package chatgpt
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
+	"github.com/NVIDIA/NOCA/internal/chatgpt/session"
+)
+
+const testConfig = `[models.default]
+api = "responses"
+model = "selected"
+`
+
+func TestConfigOwnership(t *testing.T) {
+	for _, data := range []string{
+		"[models.default]\nmodel='sensitive'",
+		"[models.default]\napi_key='sensitive",
+		"state_dir='/tmp/other'\n" + testConfig,
+		testConfig + "api_key='sensitive'",
+		testConfig + "base_url='http://other'",
+		testConfig + "temperature=0.1",
+		testConfig + "[models.planner]\nmodel='other'",
+		testConfig + "[services]\nca_file='/tmp/cert'",
+		testConfig + "[services]\nauth_token='sensitive'",
+		testConfig + "[limits]\nrequest_timeout_seconds=nan",
+		testConfig + "[limits]\nmax_model_requests=0",
+		testConfig + "[limits]\nmodel_retries=3",
+	} {
+		if _, err := parseConfig([]byte(data), false); err == nil || strings.Contains(err.Error(), "sensitive") {
+			t.Errorf("accepted unsafe configuration or leaked a value for %q", data)
+		}
+	}
+	cfg, err := parseConfig([]byte(testConfig+"[limits]\nmodel_retries=3"), true)
+	if err != nil || cfg.Limits.Requests != 64 || cfg.Limits.Retries != 3 || cfg.Limits.Timeout != 60 {
+		t.Fatal("expected finite defaults and fork retries")
+	}
+}
+
+// Implement both sides of bind so that the test can rotate the host token
+// or replace the local profile between catalog lookup and the next prediction.
+type account struct {
+	id, token string
+}
+
+func (a *account) Status(string) (session.Status, error) {
+	return session.Status{ID: a.id, Connected: true, Enabled: true}, nil
+}
+
+func (a *account) AccessTokenFor(_ context.Context, label, id string) (string, error) {
+	if label != "lab" || id != a.id {
+		return "", session.ErrLoginRequired
+	}
+	return a.token, nil
+}
+
+func (a *account) Models(_ context.Context, token string) ([]responses.Model, error) {
+	if token != a.token {
+		return nil, errors.New("wrong catalog token")
+	}
+	return []responses.Model{{Slug: "selected"}}, nil
+}
+
+func (a *account) Complete(_ context.Context, token, model string, data []byte) ([]byte, error) {
+	if token != a.token || model != "selected" {
+		return nil, errors.New("wrong model or stale token")
+	}
+	return data, nil
+}
+
+func TestBindingRotatesTokensButPinsRegistrationAndModel(t *testing.T) {
+	a := &account{"original", "first"}
+	l := Launcher{Profile: "lab", Profiles: a, Provider: a, Stderr: io.Discard}
+	if _, _, err := l.bind(t.Context(), "missing"); err == nil {
+		t.Fatal("unavailable model accepted")
+	}
+	id, complete, err := l.bind(t.Context(), "selected")
+	if err != nil || id != "original" {
+		t.Fatal(err)
+	}
+	a.token = "rotated"
+	if _, err := complete(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	a.id = "replaced"
+	if _, err := complete(t.Context(), nil); !errors.Is(err, session.ErrLoginRequired) {
+		t.Fatal("switched accounts")
+	}
+}
+
+func fakePodman(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	dir := t.TempDir()
+	// Do not emit credential contents. The script checks the temporary files
+	// before they are removed, then returns the argument list to the test.
+	const script = `#!/bin/sh
+set -eu
+test -z "${NOCA_AGENT_SERVICES__AUTH_TOKEN-}" || exit 9
+for arg do
+    case "$arg" in
+    --mount=type=bind,*)
+        source=${arg#*src=}
+        source=${source%%,*}
+        test -s "$source"
+        test "$(stat -c '%a' "$source")" = 600
+        case "$source" in
+        */service-key) test "$(cat "$source")" = fake-service-token ;;
+        */model-key) test "$(cat "$source")" != fake-host-token ;;
+        esac
+        ;;
+    esac
+    printf '%s\n' "$arg"
+done
+`
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("NOCA_AGENT_SERVICES__AUTH_TOKEN", "fake-service-token")
+	return new(bytes.Buffer)
+}
+
+func TestPodmanArgumentsAndFileLifetime(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux tmpfs mounts")
+	}
+	out := fakePodman(t)
+	a := &account{"registration", "fake-host-token"}
+	l := Launcher{ConfigDir: t.TempDir(), Volume: "state", Profile: "lab", Profiles: a, Provider: a, Stdout: out, Stderr: io.Discard}
+	if err := os.WriteFile(filepath.Join(l.ConfigDir, "chatgpt.toml"), []byte(testConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, image := range []string{"", "sha256:" + strings.Repeat("a", 64)} {
+		out.Reset()
+		l.ForkImage = image
+		if err := l.Agent(t.Context(), []string{"run", "--query", "one argument"}); err != nil {
+			t.Fatal(err)
+		}
+		verifyArguments(t, out.String(), image)
+	}
+}
+
+func verifyArguments(t *testing.T, args, image string) {
+	t.Helper()
+	if strings.Contains(args, "fake-") {
+		t.Fatal("credential exposed in argv")
+	}
+	expected := []string{"--pull=never", "--network=pasta:-T,18427:", modelEnv + "BASE_URL=http://127.0.0.1:18427/p/registration/v1",
+		"dst=/run/noca-model-key,readonly", "dst=/run/noca-service-key,readonly", "--query\none argument\n"}
+	if image == "" {
+		expected = append(expected, "NOCA_AGENT_LIMITS__MODEL_RETRIES=0")
+	} else {
+		expected = append(expected, modelEnv+"CHATGPT_PLAN=true", image)
+	}
+	for _, key := range expected {
+		if !strings.Contains(args, key) {
+			t.Errorf("missing %s", key)
+		}
+	}
+	_, tail, _ := strings.Cut(args, "--mount=type=bind,src=")
+	file, _, _ := strings.Cut(tail, ",")
+	if _, err := os.Stat(filepath.Dir(file)); !os.IsNotExist(err) {
+		t.Fatal("snapshot still present")
+	}
+}
+
+func TestOfflineCommandsNeedNeitherConfigNorProfile(t *testing.T) {
+	out := fakePodman(t)
+	l := Launcher{Volume: "state", Stdout: out, Stderr: io.Discard}
+	for _, args := range [][]string{{"status", "--task-id", "one"}, {"respond", "--task-id", "one"}, {"run", "--help"}} {
+		out.Reset()
+		if err := l.Agent(t.Context(), args); err != nil || !strings.Contains(out.String(), "--network=none") {
+			t.Errorf("offline %s: %v", args, err)
+		}
+	}
+	l.ForkImage = "localhost/unpinned:latest"
+	if err := l.Agent(t.Context(), []string{"list"}); err == nil {
+		t.Fatal("accepted unpinned image")
+	}
+	l.ForkImage, l.Volume = "", "state,dst=/other"
+	if err := l.Agent(t.Context(), []string{"list"}); err == nil {
+		t.Fatal("accepted invalid volume")
+	}
+}

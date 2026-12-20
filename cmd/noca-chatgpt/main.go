@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Command noca-chatgpt runs the standalone NOCA agent using a ChatGPT plan.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/NVIDIA/NOCA/internal/chatgpt"
+	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
+	"github.com/NVIDIA/NOCA/internal/chatgpt/session"
+)
+
+const help = `Use your ChatGPT plan with the standalone NOCA agent.
+
+  noca-chatgpt login [--callback-port PORT]
+  noca-chatgpt status
+  noca-chatgpt models
+  noca-chatgpt check --live --model SLUG
+  noca-chatgpt agent [--fork-image DIGEST] [--volume NAME] -- COMMAND [ARGS...]
+  noca-chatgpt logout
+
+Every command accepts --profile NAME (default "default") after its name.
+Use "agent -- config --check" for offline validation of chatgpt.toml.
+"check --live" uses your plan for a synthetic planning and vision check.
+`
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	cancel()
+	if err != nil {
+		os.Exit(report(err, os.Stderr))
+	}
+}
+
+func report(err error, stderr io.Writer) int {
+	var exit *exec.ExitError
+	var upstream *responses.Error
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		return 0
+	case errors.As(err, &exit):
+		if exit.ExitCode() < 0 {
+			return 130
+		}
+		return exit.ExitCode()
+	case errors.As(err, &upstream):
+		_, _ = fmt.Fprintln(stderr, chatgpt.Diagnostic(upstream))
+	default:
+		_, _ = fmt.Fprintln(stderr, err)
+	}
+	return 1
+}
+
+type options struct {
+	profile, volume, forkImage, model string
+	port                              int
+	live                              bool
+}
+
+func (o *options) parse(command string, args []string, stderr io.Writer) ([]string, error) {
+	flags := flag.NewFlagSet("noca-chatgpt "+command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.StringVar(&o.profile, "profile", "default", "local label for one ChatGPT registration")
+	switch command {
+	case "login":
+		flags.IntVar(&o.port, "callback-port", 0, "loopback port for the browser (0 selects a free port)")
+	case "check":
+		flags.BoolVar(&o.live, "live", false, "use ChatGPT plan usage for two synthetic requests")
+		flags.StringVar(&o.model, "model", "", "slug listed by noca-chatgpt models")
+	case "agent":
+		flags.StringVar(&o.forkImage, "fork-image", "", "pinned fork image with resumable plan errors")
+		flags.StringVar(&o.volume, "volume", "noca-agent-state", "Podman volume for persistent task data")
+	case "status", "models", "logout":
+	default:
+		return nil, errors.New("unknown command. Run noca-chatgpt --help")
+	}
+	if err := flags.Parse(args); err != nil {
+		return nil, err
+	}
+	if command != "agent" && flags.NArg() != 0 {
+		return nil, errors.New("unexpected arguments")
+	}
+	return flags.Args(), nil
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
+		_, _ = fmt.Fprint(stdout, help)
+		return nil
+	}
+	var opt options
+	child, err := opt.parse(args[0], args[1:], stderr)
+	if err != nil {
+		return err
+	}
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(config, "noca-agent")
+	store := session.New(filepath.Join(dir, "chatgpt"))
+	client := responses.New()
+	launcher := chatgpt.Launcher{ConfigDir: dir, Profile: opt.profile, ForkImage: opt.forkImage, Volume: opt.volume,
+		Profiles: store, Provider: client, Stdout: stdout, Stderr: stderr}
+	switch args[0] {
+	case "agent":
+		return launcher.Agent(ctx, child)
+	case "login":
+		if err := store.Login(ctx, opt.profile, opt.port, func(url string) error {
+			_, err := fmt.Fprintf(stderr, "Continue with ChatGPT in your browser within five minutes\n%s\n", url)
+			return err
+		}); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "Profile %s will use your ChatGPT plan. Manage usage at %s\n", opt.profile, chatgpt.UsageURL)
+	case "status":
+		return printStatus(store, opt.profile, stdout)
+	case "models":
+		return listModels(ctx, store, client, opt.profile, stdout)
+	case "check":
+		if !opt.live || opt.model == "" {
+			return errors.New("check requires --live and --model SLUG")
+		}
+		if err := launcher.LiveCheck(ctx, opt.model); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(stdout, "Synthetic planning, tool history and image assessment passed.")
+	case "logout":
+		if err := store.Logout(ctx, opt.profile); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(stdout, "Signed out of %s.\n", opt.profile)
+	}
+	return nil
+}
+
+func printStatus(store *session.Store, profile string, out io.Writer) error {
+	state, err := store.Status(profile)
+	if err != nil && !errors.Is(err, session.ErrLoginRequired) {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "Profile %s\nSigned in (local record) %t\nChatGPT plan enabled %t\nManage usage at %s\n", profile, state.Connected, state.Enabled, chatgpt.UsageURL)
+	return nil
+}
+
+func listModels(ctx context.Context, store *session.Store, client *responses.Client, profile string, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	token, err := store.AccessToken(ctx, profile)
+	if err != nil {
+		return err
+	}
+	models, err := client.Models(ctx, token)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "ChatGPT plan for %s · Manage usage at %s\n", profile, chatgpt.UsageURL)
+	for _, model := range models {
+		_, _ = fmt.Fprintf(out, "%s\t%s\n", model.Slug, model.DisplayName)
+	}
+	return nil
+}
