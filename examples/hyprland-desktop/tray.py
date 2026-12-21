@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 CompleteDotTech
-# SPDX-FileCopyrightText: 2026 CompleteDotTech
 # SPDX-License-Identifier: Apache-2.0
 """Optional status notifier and request reviewer for the NOCA desktop prompt."""
 
