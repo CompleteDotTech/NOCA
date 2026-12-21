@@ -29,14 +29,16 @@ const help = `Use your ChatGPT plan with the standalone NOCA agent.
   noca-chatgpt status
   noca-chatgpt models
   noca-chatgpt check --live --model SLUG [--service-tier SPEED] [--strict-tier]
+  noca-chatgpt benchmark --live --model SLUG --service-tier fast|ultrafast [--strict-tier]
   noca-chatgpt agent [--service-tier SPEED] [--fork-image DIGEST] [--volume NAME] [--local-terminal-port PORT] -- COMMAND [ARGS...]
   noca-chatgpt logout
 
 Every command accepts --profile NAME (default "default") after its name.
 Speeds are standard, fast and ultrafast. The faster options can use more plan allowance.
 Use "agent -- config --check" for offline validation of chatgpt.toml.
-"check --live" uses up to two synthetic requests for planning and vision.
-Add --strict-tier to require both replies to confirm Fast or Ultrafast.
+"check --live" uses up to two plan requests for synthetic planning and vision.
+"benchmark --live" uses up to four plan requests to compare text speed with Standard.
+Add --strict-tier to require both accelerated replies to confirm Fast or Ultrafast.
 `
 
 func main() {
@@ -112,7 +114,7 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 	flags := flag.NewFlagSet("noca-chatgpt "+command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.StringVar(&o.profile, "profile", "default", "local label for one ChatGPT registration")
-	if command == "agent" || command == "check" {
+	if command == "agent" || command == "check" || command == "benchmark" {
 		flags.Func("service-tier", "request standard, fast or ultrafast `speed` for this invocation", func(value string) error {
 			tier, err := responses.ParseServiceTier(value)
 			if err == nil {
@@ -125,9 +127,13 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 	case "login":
 		flags.Func("callback-port", "loopback `port` for the browser (0 selects a free port)", decimalPort(&o.port, true))
 		flags.Func("ssh", "authorize the profile on a trusted SSH `host` using this workstation's browser", nonempty(&o.sshHost))
-	case "check":
-		flags.BoolVar(&o.live, "live", false, "use ChatGPT plan usage for two synthetic requests")
-		flags.BoolVar(&o.strictTier, "strict-tier", false, "fail if either response does not confirm the requested Fast or Ultrafast speed")
+	case "check", "benchmark":
+		usage := "use up to two ChatGPT plan requests for synthetic planning and vision"
+		if command == "benchmark" {
+			usage = "use up to four ChatGPT plan requests to compare Fast or Ultrafast with Standard"
+		}
+		flags.BoolVar(&o.live, "live", false, usage)
+		flags.BoolVar(&o.strictTier, "strict-tier", false, "require confirmation of both Fast or Ultrafast requests")
 		flags.StringVar(&o.model, "model", "", "slug listed by noca-chatgpt models")
 	case "agent":
 		flags.Usage = func() {
@@ -194,9 +200,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return printStatus(ctx, store, opt.profile, stdout)
 	case "models":
 		return listModels(ctx, store, client, opt.profile, stdout)
-	case "check":
+	case "check", "benchmark":
 		if !opt.live || opt.model == "" {
-			return errors.New("check requires --live and --model SLUG")
+			return fmt.Errorf("%s requires --live and --model SLUG", args[0])
+		}
+		if args[0] == "benchmark" {
+			return launcher.Benchmark(ctx, opt.model, opt.strictTier)
 		}
 		return launcher.LiveCheck(ctx, opt.model, opt.strictTier)
 	case "logout":

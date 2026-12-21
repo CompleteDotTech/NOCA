@@ -68,7 +68,7 @@ func TestExplicitDestinationsCannotBeEmpty(t *testing.T) {
 }
 
 func TestServiceTierFlag(t *testing.T) {
-	for _, cmd := range []string{"agent", "check"} {
+	for _, cmd := range []string{"agent", "check", "benchmark"} {
 		var unset options
 		if _, err := unset.parse(cmd, nil, io.Discard); err != nil || unset.serviceTier != nil {
 			t.Fatal("omission must not override the configured speed")
@@ -88,6 +88,26 @@ func TestServiceTierFlag(t *testing.T) {
 				t.Errorf("%s accepted %q", cmd, invalid)
 			}
 		}
+	}
+}
+
+func TestBenchmarkRequiresExplicitUsage(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"benchmark", "--model", "selected", "--service-tier", "fast"},
+		{"benchmark", "--live", "--service-tier", "fast"},
+		{"benchmark", "--live", "--model", "selected"},
+		{"benchmark", "--live", "--model", "selected", "--service-tier", "standard"},
+	} {
+		err := run(t.Context(), args, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "benchmark requires") {
+			t.Errorf("expected local validation for %q, got %v", args, err)
+		}
+	}
+	var opt options
+	args := []string{"--live", "--model", "selected", "--service-tier", "ultrafast", "--strict-tier"}
+	if _, err := opt.parse("benchmark", args, io.Discard); err != nil || !opt.live || !opt.strictTier || opt.model != "selected" {
+		t.Fatal("expected an explicit strict benchmark")
 	}
 }
 

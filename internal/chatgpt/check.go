@@ -75,7 +75,7 @@ func Check(ctx context.Context, model string, complete completeFunc) error {
 		if err != nil {
 			return checkCall{}, err
 		}
-		return parseCheckCall(reply, name)
+		return parseCheckCall(reply, name, model)
 	}
 	plan, err := call("propose_plan", planSchema)
 	if err != nil {
@@ -123,14 +123,18 @@ type checkCall struct {
 	output    []json.RawMessage
 }
 
-func parseCheckCall(reply []byte, name string) (checkCall, error) {
+func parseCheckCall(reply []byte, name, model string) (checkCall, error) {
 	var response struct {
 		Status string
+		Model  string
 		Output []json.RawMessage
 	}
 	invalid := errors.New("model check expected one completed noca." + name + " call")
 	if json.Unmarshal(reply, &response) != nil || response.Status != "completed" {
 		return checkCall{}, invalid
+	}
+	if !matchesModel(model, response.Model) {
+		return checkCall{}, errors.New("model check returned another model")
 	}
 	call := checkCall{output: response.Output}
 	for _, item := range response.Output {

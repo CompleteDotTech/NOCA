@@ -11,9 +11,10 @@ import (
 // ProbeResult contains the validated completion and the interval between
 // the first and last nonempty text deltas. A single delta has zero span.
 type ProbeResult struct {
-	Response   []byte
-	TextSpan   time.Duration
-	TextDeltas int
+	Response        []byte
+	TextSpan        time.Duration
+	TextBytes       int
+	FirstDeltaBytes int
 }
 
 // Probe checks the outgoing request and times streamed text for a synthetic
@@ -24,7 +25,10 @@ func (c *Client) Probe(ctx context.Context, token, model string, tier ServiceTie
 	if err != nil {
 		return ProbeResult{}, err
 	}
-	return ProbeResult{Response: response, TextSpan: timing.last.Sub(timing.first), TextDeltas: timing.count}, nil
+	return ProbeResult{
+		Response: response, TextSpan: timing.last.Sub(timing.first),
+		TextBytes: timing.totalBytes, FirstDeltaBytes: timing.firstBytes,
+	}, nil
 }
 
 // Check the actual serialized request just before dispatch. Standard must
@@ -48,8 +52,8 @@ func matchesProbe(payload []byte, model string, tier ServiceTier) bool {
 }
 
 type textTiming struct {
-	first, last time.Time
-	count       int
+	first, last            time.Time
+	firstBytes, totalBytes int
 }
 
 func (t *textTiming) observe(data []byte) *Error {
@@ -62,10 +66,11 @@ func (t *textTiming) observe(data []byte) *Error {
 	}
 	if event.Delta != "" {
 		t.last = time.Now()
-		if t.count == 0 {
+		if t.totalBytes == 0 {
 			t.first = t.last
+			t.firstBytes = len(event.Delta)
 		}
-		t.count++
+		t.totalBytes += len(event.Delta)
 	}
 	return nil
 }

@@ -46,7 +46,7 @@ func liveReplies(t *testing.T, want responses.ServiceTier, first, second, color 
 			args = strings.NewReplacer("obs-1", observation, "blue", color).Replace(testAssessment)
 			label = second
 		}
-		reply := checkReply(t, name, args)
+		reply := bytes.Replace(checkReply(t, name, args), []byte(`"model":"test"`), []byte(`"model":"selected"`), 1)
 		if label != "" {
 			reply = append([]byte(`{"service_tier":"`+label+`",`), reply[1:]...)
 		}

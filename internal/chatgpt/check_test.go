@@ -186,3 +186,10 @@ func TestCheckPreservesProviderErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckRejectsUnexpectedModel(t *testing.T) {
+	reply := checkReply(t, "propose_plan", testPlan)
+	if _, err := parseCheckCall(reply, "propose_plan", "another"); err == nil {
+		t.Fatal("accepted a response for another model")
+	}
+}

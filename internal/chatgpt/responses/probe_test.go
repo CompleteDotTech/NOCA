@@ -43,7 +43,7 @@ func TestProbePreservesReportedTier(t *testing.T) {
 			verifyWireTier(t, req, wire)
 		})
 		got, err := client.Probe(t.Context(), "synthetic", "test", tier, []byte(requestJSON))
-		if err != nil || string(got.Response) != reply || got.TextSpan != 0 || got.TextDeltas != 0 {
+		if err != nil || string(got.Response) != reply || got.TextSpan != 0 || got.TextBytes != 0 || got.FirstDeltaBytes != 0 {
 			t.Errorf("unexpected tool response for %q, error %v", tier, err)
 		}
 	}
@@ -70,8 +70,8 @@ func TestProbeTimesTextOnly(t *testing.T) {
 			return &http.Response{StatusCode: 200, Body: reader}, nil
 		})
 		got, err := client.Probe(t.Context(), "synthetic", "test", Fast, []byte(requestJSON))
-		if err != nil || string(got.Response) != reply || got.TextDeltas != 2 || got.TextSpan != 2*time.Second {
-			t.Fatalf("got %d deltas over %v, error %v", got.TextDeltas, got.TextSpan, err)
+		if err != nil || string(got.Response) != reply || got.TextBytes != 3 || got.FirstDeltaBytes != 1 || got.TextSpan != 2*time.Second {
+			t.Fatalf("got %d bytes over %v, error %v", got.TextBytes, got.TextSpan, err)
 		}
 	})
 }
@@ -89,7 +89,7 @@ func TestProbeDiscardsPartialMeasurements(t *testing.T) {
 		if !errors.As(err, &failed) || failed.Code != tc.code || failed.RequestID != "req_123" {
 			t.Errorf("expected sanitized error %s and request ID, got %v", tc.code, err)
 		}
-		if got.Response != nil || got.TextDeltas != 0 || got.TextSpan != 0 {
+		if got.Response != nil || got.TextBytes != 0 || got.FirstDeltaBytes != 0 || got.TextSpan != 0 {
 			t.Error("exposed partial probe")
 		}
 	}

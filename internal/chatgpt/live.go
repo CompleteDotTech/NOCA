@@ -8,11 +8,22 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
 )
 
 type probeFunc func(context.Context, responses.ServiceTier, []byte) (responses.ProbeResult, error)
+
+// A model alias may resolve to a dated snapshot in the completed response.
+func matchesModel(model, returned string) bool {
+	if returned == model {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(returned, model+"-")
+	_, err := time.Parse(time.DateOnly, suffix)
+	return ok && err == nil
+}
 
 // A benchmark can also request Standard on the same verified registration.
 // Both diagnostics use the same request encoder and stream checks as the relay.
@@ -80,6 +91,39 @@ func (l *Launcher) LiveCheck(ctx context.Context, model string, strict bool) err
 		return err
 	}
 	return l.reportSpeed(model, tier, reported, strict)
+}
+
+// Benchmark is a separate opt-in so a live check never spends extra requests.
+func (l *Launcher) Benchmark(ctx context.Context, model string, strict bool) error {
+	if l.ServiceTier == nil || *l.ServiceTier == responses.Standard {
+		return errors.New("benchmark requires --service-tier fast or ultrafast")
+	}
+	tier := *l.ServiceTier
+	probe, err := l.newProbe(ctx, model, tier)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(l.Stderr, "Measuring text throughput using two Standard and two accelerated requests."); err != nil {
+		return err
+	}
+	b, err := benchmark(ctx, model, tier, probe)
+	if err != nil {
+		return err
+	}
+	const rates = `Text throughput by requested speed
+Standard           %.1f tokens/sec
+%-19s%.1f tokens/sec
+Speedup            %.2fx
+Baseline tiers     %s, %s
+`
+	speed := "Fast"
+	if tier == responses.Ultrafast {
+		speed = "Ultrafast"
+	}
+	if _, err := fmt.Fprintf(l.Stdout, rates, b.Standard, speed, b.Requested, b.Requested/b.Standard, b.StandardTiers[0], b.StandardTiers[1]); err != nil {
+		return err
+	}
+	return l.reportSpeed(model, tier, b.RequestedTiers[:], strict)
 }
 
 // Strict mode applies only after both functional checks or both benchmark
