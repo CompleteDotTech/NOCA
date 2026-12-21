@@ -6,6 +6,8 @@ max-toc-depth: 2
 
 NVIDIA-Labs Open Computer Agent (NOCA) provides a CLI, agent runtime, and three target-side controllers for computer-use automation. The `noca` CLI manages agent sandboxes through OpenShell, registers target machines, configures model routing, and starts or inspects tasks. The agent runs in a sandbox; the applications, desktop session, browser, and shell it controls run on the linked target.
 
+For the design and evaluation of NOCA’s security controls, see [NVIDIA-Labs Open Computer Agent (NOCA): Secure, Scalable Computer Use](https://arxiv.org/abs/2612.29645).
+
 The **operator host** runs the CLI and managed services. The **target** can be that same machine, a Multipass VM, another VM, or a physical machine. Registering a target, creating a sandbox, and linking them are separate operations.
 
 **Start here:** [Requirements](/docs/quickstart/requirements) · [Install the CLI](/docs/quickstart/installation) · [Run your first task](/docs/quickstart) · [Use the TUI](/docs/docs/tui)
