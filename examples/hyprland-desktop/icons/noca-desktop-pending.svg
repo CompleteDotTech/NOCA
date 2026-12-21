@@ -1,0 +1,9 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>NOCA needs your input</title>
+  <rect x=".75" y=".75" width="30.5" height="30.5" rx="7" fill="#0d1b2c" stroke="#526a80" stroke-width="1.5"/>
+  <path fill="#b6f65c" d="M5 26V6h5l11 12V8h5v18h-5L10 14v12Z"/>
+  <circle cx="24" cy="8" r="7" fill="#ffbb38" stroke="#0d1b2c" stroke-width="2"/>
+  <path fill="#0d1b2c" d="M22.5 3.5h3L25 9h-2Z"/>
+  <circle cx="24" cy="11.5" r="1.4" fill="#0d1b2c"/>
+</svg>
