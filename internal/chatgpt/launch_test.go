@@ -141,6 +141,10 @@ func (a *account) Complete(_ context.Context, token, model string, tier response
 	return append([]byte(tier), data...), nil
 }
 
+func (a *account) Probe(context.Context, string, string, responses.ServiceTier, []byte) (responses.ProbeResult, error) {
+	return responses.ProbeResult{}, errors.New("unexpected live diagnostic")
+}
+
 func TestBindSpeedToProfileAndResumeRoute(t *testing.T) {
 	a := &account{"original", "first"}
 	var log bytes.Buffer

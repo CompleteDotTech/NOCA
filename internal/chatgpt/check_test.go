@@ -10,8 +10,6 @@ import (
 	"image/png"
 	"strings"
 	"testing"
-
-	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
 )
 
 const testPlan = `{"steps":[{"id":"s1","profile":"computer_use","description":"Read image"}]}`
@@ -76,37 +74,11 @@ func TestCheckRoundTrip(t *testing.T) {
 	}
 }
 
-func TestAcceleratedCheckRequiresServedTier(t *testing.T) {
-	for _, tc := range []struct {
-		requested responses.ServiceTier
-		served    string
-		pass      bool
-	}{
-		{responses.Standard, "", true},
-		{responses.Fast, "priority", true},
-		{responses.Fast, "fast", true},
-		{responses.Ultrafast, "ultrafast", true},
-		{responses.Fast, "", false},
-		{responses.Fast, "default", false},
-		{responses.Ultrafast, "priority", false},
-		{responses.Ultrafast, "private-data", false},
-	} {
-		reply := checkReply(t, "propose_plan", testPlan)
-		if tc.served != "" {
-			reply = append([]byte(`{"service_tier":"`+tc.served+`",`), reply[1:]...)
-		}
-		_, err := parseCheckCall(reply, "propose_plan", tc.requested)
-		if (err == nil) != tc.pass || (err != nil && strings.Contains(err.Error(), "private-data")) {
-			t.Errorf("requested %q, reported %q: %v", tc.requested, tc.served, err)
-		}
-	}
-}
-
 func runCheck(t *testing.T, color, citation string) (string, error) {
 	t.Helper()
 	var observation string
 	calls := 0
-	err := Check(t.Context(), "test", responses.Standard, func(ctx context.Context, body []byte) ([]byte, error) {
+	err := Check(t.Context(), "test", func(ctx context.Context, body []byte) ([]byte, error) {
 		calls++
 		request := verifyCheckRequest(t, ctx, body)
 		tool := request.Tools[0]
@@ -187,7 +159,7 @@ func TestCheckRejectsInvalidResults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			count := 0
-			err := Check(t.Context(), "test", responses.Standard, func(context.Context, []byte) ([]byte, error) {
+			err := Check(t.Context(), "test", func(context.Context, []byte) ([]byte, error) {
 				count++
 				return tc.replies[count-1], nil
 			})
@@ -202,7 +174,7 @@ func TestCheckPreservesProviderErrors(t *testing.T) {
 	failure := errors.New("model unavailable")
 	for _, failAt := range []int{1, 2} {
 		count := 0
-		err := Check(t.Context(), "test", responses.Standard, func(context.Context, []byte) ([]byte, error) {
+		err := Check(t.Context(), "test", func(context.Context, []byte) ([]byte, error) {
 			count++
 			if count == failAt {
 				return nil, failure

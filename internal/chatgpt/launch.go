@@ -33,6 +33,7 @@ const (
 type modelAPI interface {
 	Models(context.Context, string) ([]responses.Model, error)
 	Complete(context.Context, string, string, responses.ServiceTier, []byte) ([]byte, error)
+	Probe(context.Context, string, string, responses.ServiceTier, []byte) (responses.ProbeResult, error)
 }
 
 type profileStore interface {
@@ -171,7 +172,7 @@ func (c config) agentConfig(data []byte) ([]byte, error) {
 
 // Bind the model and the verified registration once. Refreshes can rotate the
 // session during a long task without switching which account pays for it.
-func (l *Launcher) bind(ctx context.Context, model string, tier responses.ServiceTier) (string, completeFunc, error) {
+func (l *Launcher) authorize(ctx context.Context, model string, tier responses.ServiceTier) (string, func(context.Context) (string, error), error) {
 	state, err := l.Profiles.Status(ctx, l.Profile)
 	if err != nil {
 		return "", nil, err
@@ -196,16 +197,25 @@ func (l *Launcher) bind(ctx context.Context, model string, tier responses.Servic
 	if !models[index].Supports(tier) {
 		return "", nil, errors.New("speed unavailable for this model on the selected ChatGPT profile. Run noca-chatgpt models for this profile")
 	}
-	// The agent fingerprints the relay URL on resume. Preserve existing paths
-	// for Standard and never change the registration used for token rotation.
-	route := state.ID
 	notice := ""
 	if tier != responses.Standard {
-		route += "_" + tier.Name()
 		notice = " Requesting " + tier.Name() + " speed, which can use more of your plan."
 	}
 	if _, err := fmt.Fprintf(l.Stderr, "Using ChatGPT plan for profile %s.%s Manage usage at %s\n", l.Profile, notice, UsageURL); err != nil {
 		return "", nil, err
+	}
+	return state.ID, access, nil
+}
+
+func (l *Launcher) bind(ctx context.Context, model string, tier responses.ServiceTier) (string, completeFunc, error) {
+	route, access, err := l.authorize(ctx, model, tier)
+	if err != nil {
+		return "", nil, err
+	}
+	// The agent fingerprints the relay URL on resume. Preserve existing paths
+	// for Standard and never change the registration used for token rotation.
+	if tier != responses.Standard {
+		route += "_" + tier.Name()
 	}
 	return route, func(ctx context.Context, body []byte) ([]byte, error) {
 		current, err := access(ctx)
@@ -214,18 +224,6 @@ func (l *Launcher) bind(ctx context.Context, model string, tier responses.Servic
 		}
 		return l.Provider.Complete(ctx, current, model, tier, body)
 	}, nil
-}
-
-func (l *Launcher) LiveCheck(ctx context.Context, model string) error {
-	tier := responses.Standard
-	if l.ServiceTier != nil {
-		tier = *l.ServiceTier
-	}
-	_, complete, err := l.bind(ctx, model, tier)
-	if err != nil {
-		return err
-	}
-	return Check(ctx, model, tier, complete)
 }
 
 var pinnedImage = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._:/-]*@)?sha256:[0-9a-f]{64}$`)

@@ -28,14 +28,15 @@ const help = `Use your ChatGPT plan with the standalone NOCA agent.
   noca-chatgpt login [--ssh HOST] [--callback-port PORT]
   noca-chatgpt status
   noca-chatgpt models
-  noca-chatgpt check --live --model SLUG [--service-tier SPEED]
+  noca-chatgpt check --live --model SLUG [--service-tier SPEED] [--strict-tier]
   noca-chatgpt agent [--service-tier SPEED] [--fork-image DIGEST] [--volume NAME] [--local-terminal-port PORT] -- COMMAND [ARGS...]
   noca-chatgpt logout
 
 Every command accepts --profile NAME (default "default") after its name.
 Speeds are standard, fast and ultrafast. The faster options can use more plan allowance.
 Use "agent -- config --check" for offline validation of chatgpt.toml.
-"check --live" uses your plan for a synthetic planning and vision check.
+"check --live" uses up to two synthetic requests for planning and vision.
+Add --strict-tier to require both replies to confirm Fast or Ultrafast.
 `
 
 func main() {
@@ -79,7 +80,7 @@ type options struct {
 	serviceTier                       *responses.ServiceTier
 	sshHost                           string
 	port, terminalPort                int
-	live                              bool
+	live, strictTier                  bool
 }
 
 // These flags change the destination of credentials or the agent build.
@@ -126,6 +127,7 @@ func (o *options) parse(command string, args []string, stderr io.Writer) ([]stri
 		flags.Func("ssh", "authorize the profile on a trusted SSH `host` using this workstation's browser", nonempty(&o.sshHost))
 	case "check":
 		flags.BoolVar(&o.live, "live", false, "use ChatGPT plan usage for two synthetic requests")
+		flags.BoolVar(&o.strictTier, "strict-tier", false, "fail if either response does not confirm the requested Fast or Ultrafast speed")
 		flags.StringVar(&o.model, "model", "", "slug listed by noca-chatgpt models")
 	case "agent":
 		flags.Usage = func() {
@@ -196,10 +198,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if !opt.live || opt.model == "" {
 			return errors.New("check requires --live and --model SLUG")
 		}
-		if err := launcher.LiveCheck(ctx, opt.model); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(stdout, "Synthetic planning, tool history and image assessment passed.")
+		return launcher.LiveCheck(ctx, opt.model, opt.strictTier)
 	case "logout":
 		if err := store.Logout(ctx, opt.profile); err != nil {
 			return err

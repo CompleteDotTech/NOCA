@@ -13,8 +13,6 @@ import (
 	"image/color"
 	"image/png"
 	"strings"
-
-	"github.com/NVIDIA/NOCA/internal/chatgpt/responses"
 )
 
 // The check uses narrow, deterministic instances of the planner's Plan and
@@ -58,7 +56,7 @@ const assessmentSchema = `{
 
 // Check exercises required tool calls, stateless continuation and image input
 // in two requests. All input is synthetic. Never print a model's output.
-func Check(ctx context.Context, model string, tier responses.ServiceTier, complete func(context.Context, []byte) ([]byte, error)) error {
+func Check(ctx context.Context, model string, complete completeFunc) error {
 	input := []any{map[string]string{
 		"role": "user", "content": "Propose exactly one computer_use step s1 to identify the color of a test image (requirement r1).",
 	}}
@@ -77,7 +75,7 @@ func Check(ctx context.Context, model string, tier responses.ServiceTier, comple
 		if err != nil {
 			return checkCall{}, err
 		}
-		return parseCheckCall(reply, name, tier)
+		return parseCheckCall(reply, name)
 	}
 	plan, err := call("propose_plan", planSchema)
 	if err != nil {
@@ -125,20 +123,14 @@ type checkCall struct {
 	output    []json.RawMessage
 }
 
-func parseCheckCall(reply []byte, name string, tier responses.ServiceTier) (checkCall, error) {
+func parseCheckCall(reply []byte, name string) (checkCall, error) {
 	var response struct {
 		Status string
 		Output []json.RawMessage
-		Tier   string `json:"service_tier"`
 	}
 	invalid := errors.New("model check expected one completed noca." + name + " call")
 	if json.Unmarshal(reply, &response) != nil || response.Status != "completed" {
 		return checkCall{}, invalid
-	}
-	// A successful response can be served at a different speed. Don't claim
-	// success for an explicit acceleration check without confirmation.
-	if !tier.Accepts(response.Tier) {
-		return checkCall{}, errors.New("OpenAI did not confirm the requested speed in the completed response")
 	}
 	call := checkCall{output: response.Output}
 	for _, item := range response.Output {

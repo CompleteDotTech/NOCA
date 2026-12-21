@@ -91,6 +91,25 @@ func TestServiceTierFlag(t *testing.T) {
 	}
 }
 
+func TestStrictTierRequiresAcceleratedCheck(t *testing.T) {
+	var opt options
+	args := []string{"--live", "--model", "selected", "--service-tier", "fast", "--strict-tier"}
+	if _, err := opt.parse("check", args, io.Discard); err != nil || !opt.strictTier {
+		t.Fatal("strict check flag was lost")
+	}
+	if _, err := opt.parse("agent", []string{"--strict-tier"}, io.Discard); err == nil {
+		t.Fatal("agent should not accept diagnostic flags")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, extra := range [][]string{nil, {"--service-tier", "standard"}} {
+		args := append([]string{"check", "--live", "--model", "selected", "--strict-tier"}, extra...)
+		err := run(t.Context(), args, io.Discard, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--strict-tier requires") {
+			t.Fatalf("expected local strict tier validation, got %v", err)
+		}
+	}
+}
+
 func TestModelSpeedColumn(t *testing.T) {
 	models := []responses.Model{
 		{Slug: "test", DisplayName: "One", ServiceTiers: []responses.CatalogTier{{ID: "ultrafast"}, {ID: "priority"}, {ID: "unsafe\n"}}},
