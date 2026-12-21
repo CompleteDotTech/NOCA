@@ -24,7 +24,7 @@ func interrupted() *Error {
 // and keepalives. Do not forward deltas, even if they appear to form a call.
 const maxEventBytes = 25 << 20
 
-func readStream(r io.Reader, tools toolSet, limit int64) ([]byte, *Error) {
+func readStream(r io.Reader, tools toolSet, limit int64, timing *textTiming) ([]byte, *Error) {
 	reader := &io.LimitedReader{R: r, N: limit + 1}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(nil, maxEventBytes)
@@ -45,7 +45,7 @@ func readStream(r io.Reader, tools toolSet, limit int64) ([]byte, *Error) {
 			event = frame{}
 			continue
 		}
-		result, err := event.result(tools, started)
+		result, err := event.result(tools, started, timing)
 		if err != nil || result != nil {
 			return result, err
 		}
@@ -95,7 +95,7 @@ func (e providerError) streamFailure(started bool) *Error {
 	return detail
 }
 
-func (f *frame) result(tools toolSet, started bool) ([]byte, *Error) {
+func (f *frame) result(tools toolSet, started bool, timing *textTiming) ([]byte, *Error) {
 	if bytes.Equal(bytes.TrimSpace(f.data), []byte("[DONE]")) {
 		return nil, interrupted()
 	}
@@ -109,6 +109,8 @@ func (f *frame) result(tools toolSet, started bool) ([]byte, *Error) {
 		return nil, invalidStream()
 	}
 	switch event.Type {
+	case "response.output_text.delta":
+		return nil, timing.observe(f.data)
 	case "response.completed":
 		if event.Error != nil || !tools.validResponse(event.Response) {
 			return nil, invalidStream()

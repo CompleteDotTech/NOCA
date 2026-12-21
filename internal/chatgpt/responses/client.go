@@ -214,11 +214,18 @@ func (c *Client) Models(ctx context.Context, token string) ([]Model, error) {
 
 // Complete makes one inference attempt. Only a complete final response reaches NOCA.
 func (c *Client) Complete(ctx context.Context, token, model string, tier ServiceTier, body []byte) ([]byte, error) {
+	return c.complete(ctx, token, model, tier, body, nil)
+}
+
+func (c *Client) complete(ctx context.Context, token, model string, tier ServiceTier, body []byte, timing *textTiming) ([]byte, error) {
 	ctx, cancel := requestContext(ctx)
 	defer cancel()
 	payload, tools, err := translate(body, model, tier)
 	if err != nil {
 		return nil, err
+	}
+	if timing != nil && !matchesProbe(payload, model, tier) {
+		return nil, errors.New("outgoing diagnostic request failed verification")
 	}
 	resp, err := c.request(ctx, token, payload)
 	if err != nil {
@@ -233,7 +240,7 @@ func (c *Client) Complete(ctx context.Context, token, model string, tier Service
 			return nil, withResponseHeaders(resp, invalidStream())
 		}
 	}
-	result, streamErr := readStream(resp.Body, tools, maxStreamBytes)
+	result, streamErr := readStream(resp.Body, tools, maxStreamBytes, timing)
 	if streamErr != nil {
 		return nil, withResponseHeaders(resp, streamErr)
 	}

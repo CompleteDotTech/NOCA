@@ -382,13 +382,13 @@ func TestStreamRejectsPartialOrForeignCalls(t *testing.T) {
 		completion(strings.ReplaceAll(completed, "completed", "in_progress")),
 		strings.TrimSpace(completion(completed)),
 	} {
-		got, err := readStream(strings.NewReader(delta+suffix), tools, maxStreamBytes)
+		got, err := readStream(strings.NewReader(delta+suffix), tools, maxStreamBytes, nil)
 		if err == nil || got != nil {
 			t.Errorf("accepted partial stream %q", suffix)
 		}
 	}
 	stream := completion(completed)
-	if _, err := readStream(strings.NewReader(": heartbeat\n\n"+stream), tools, int64(len(stream))); err == nil {
+	if _, err := readStream(strings.NewReader(": heartbeat\n\n"+stream), tools, int64(len(stream)), nil); err == nil {
 		t.Fatal("ignored cumulative byte limit")
 	}
 }

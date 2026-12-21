@@ -14,7 +14,7 @@ func TestStreamTimeoutAfterAcceptance(t *testing.T) {
 	const delta = `data: {"type":"response.function_call_arguments.delta","delta":"{"}`
 	for _, input := range []string{"", ": keepalive\n\n", delta, delta + "\n\n"} {
 		reader := io.MultiReader(strings.NewReader(input), iotest.ErrReader(context.DeadlineExceeded))
-		got, failure := readStream(reader, nil, maxStreamBytes)
+		got, failure := readStream(reader, nil, maxStreamBytes, nil)
 		if got != nil || failure == nil || failure.Code != "stream_interrupted" {
 			t.Errorf("timeout after %q: got %s, %#v, want stream_interrupted", input, got, failure)
 		}
@@ -38,7 +38,7 @@ func TestStreamFailureClassification(t *testing.T) {
 		{delta, `{"type":"response.failed","response":{"error":{"code":"chatpass_v2_scope_not_authorized"}}}`, "chatpass_v2_scope_not_authorized"},
 	} {
 		reader := strings.NewReader(tc.prefix + "data: " + tc.event + "\n\n")
-		got, failure := readStream(reader, nil, maxStreamBytes)
+		got, failure := readStream(reader, nil, maxStreamBytes, nil)
 		if got != nil || failure == nil || failure.Code != tc.want {
 			t.Errorf("event %q after %q: got %s, %#v, want %s", tc.event, tc.prefix, got, failure, tc.want)
 		}
@@ -53,7 +53,7 @@ const (
 
 func checkCompletion(t *testing.T, body string, valid bool) {
 	t.Helper()
-	got, failure := readStream(strings.NewReader(completion(body)), toolSet{"assess": "noca"}, maxStreamBytes)
+	got, failure := readStream(strings.NewReader(completion(body)), toolSet{"assess": "noca"}, maxStreamBytes, nil)
 	if valid {
 		if failure != nil || string(got) != body {
 			t.Fatalf("expected complete output, got %s, %v", got, failure)
