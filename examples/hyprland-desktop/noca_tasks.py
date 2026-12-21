@@ -27,6 +27,8 @@ def invoke(command, task, action, *args):
         reply = json.loads(process.stdout)
     except json.JSONDecodeError:
         raise ValueError(f"No valid response from NOCA (exit {process.returncode}).") from None
+    if not isinstance(reply, dict):
+        raise ValueError("Unexpected response from NOCA.")
     if process.returncode or reply.get("ok") is not True:
         error = reply.get("error") or {}
         raise ValueError(safe(str(error.get("message") or error.get("code") or "Request failed.")))
@@ -53,34 +55,49 @@ def describe_action(action):
     return json.dumps(action, ensure_ascii=True)
 
 
-def describe_calls(data, calls):
-    """Display all proposed arguments. Resolve only the matching saved screenshot."""
+def observed_states(data):
+    """A later action can also use the state returned by an earlier action."""
     states = {}
     for step in data.get("steps", []):
         for obs in step.get("observations", []):
             result = obs.get("result") or {}
             body = result.get("data") if isinstance(result, dict) else None
-            state = body.get("state") if isinstance(body, dict) else None
-            if isinstance(state, dict) and state.get("header", {}).get("state_id"):
-                states[state["header"]["state_id"]] = state
+            if not isinstance(body, dict):
+                continue
+            state = body.get("state")
+            header = state.get("header") if isinstance(state, dict) else None
+            if isinstance(header, dict) and header.get("state_id"):
+                states[header["state_id"]] = state.get("geometry"), header.get("expires_at")
+            successor = body.get("final_successor")
+            if (isinstance(successor, dict) and successor.get("state_id")
+                    and successor["state_id"] == body.get("final_successor_state_id")):
+                states[successor["state_id"]] = (successor.get("visual") or {}).get("geometry"), None
+    return states
+
+
+def describe_calls(data, calls):
+    """Display all proposed arguments. Resolve only the matching saved screenshot."""
+    states = observed_states(data)
     lines, expires = [], []
     for index, call in enumerate(calls, 1):
         if not isinstance(call.get("args"), dict) or not isinstance(call.get("tool"), str) or not call["tool"]:
             raise ValueError("Incomplete approval request. Task left waiting.")
         args = call["args"].copy()
-        state = states.get(args.get("state_id"))
         label = ""
-        if state and call["tool"] == "computer_action":
-            args.pop("state_id")
-            display = state.get("geometry", {}).get("display_id")
-            if display:
-                label = " on " + safe(str(display))
-            value = state["header"].get("expires_at")
+        if call["tool"] == "computer_action":
+            geometry, value = states.get(args.get("state_id"), (None, None))
+            if geometry:
+                args.pop("state_id")
+                label = " on " + safe(str(geometry.get("display_id") or "combined desktop"))
+            else:
+                label = " (display unavailable)"
             if value:
                 moment = datetime.fromisoformat(value)
                 if moment.tzinfo is None:
                     raise ValueError("Cannot verify screenshot expiry.")
                 expires.append(moment.timestamp())
+            else:
+                label += " · Expiry unavailable. The controller checks state on execution."
         if call["tool"] == "computer_action" and args.get("actions"):
             actions = args.pop("actions")
             if not isinstance(actions, list):
@@ -101,13 +118,19 @@ def read_response(channel, approval):
     print("Decision > " if approval else "Answer > ", end="", flush=True)
     if channel is not None:
         ready, _, _ = select.select([sys.stdin, channel], [], [])
-        if channel in ready and sys.stdin not in ready:
+        if channel in ready:
             response = noca_ipc.receive(channel)
             if response is not None:
                 print("Received a reply from the tray.")
                 if not isinstance(response, dict) or set(response) != {field} or not isinstance(response[field], str):
                     raise ValueError("Invalid tray response. Task left waiting.")
-                return response[field].strip()
+                reply = response[field].strip()
+                if sys.stdin in ready and sys.stdin.readline().strip() != reply:
+                    print("Different replies arrived together. No response sent.")
+                    return ""
+                if sys.stdin.isatty():
+                    termios.tcflush(sys.stdin, termios.TCIFLUSH)
+                return reply
             # The tray exited. The same decision is still available in this terminal.
     return sys.stdin.readline().strip()
 
@@ -123,7 +146,9 @@ def review(data, row, can_refresh):
         raise ValueError("Invalid request. Task left waiting.")
     question = safe(json.dumps(payload["question"], ensure_ascii=False))
     details, expires = describe_calls(data, calls)
-    request = dict(task=data["task_id"], question=question, details=details, approval=bool(calls),
+    query = safe(json.dumps(data.get("query", data["task_id"]), ensure_ascii=False))
+    request = dict(task=data["task_id"], question=f"Task  {query}\n\nNOCA asks  {question}",
+                   details=details, approval=bool(calls),
                    expires=expires, refresh=bool(can_refresh and expires is not None))
     print("\nNOCA asks", question)
     if details:
@@ -162,16 +187,22 @@ def review(data, row, can_refresh):
 
 def answer_pending(command, data):
     task = data["task_id"]
-    pending = [r for r in data["requests"] if r["kind"] == "input" and r["status"] == "pending"]
+    inputs = [r for r in data["requests"] if r["kind"] == "input" and r["status"] in ("pending", "answered")]
+    pending = [r for r in inputs if r["status"] == "pending"]
     if not pending:
-        return False
+        raise ValueError("NOCA reported awaiting input without a pending request. Check the saved task.")
     for row in pending:
         if not valid_id(row.get("id")) or row["payload"].get("request_id") != row["id"]:
             raise ValueError("Cannot identify this request. Task left waiting.")
-        response = review(data, row, len(pending) == 1)
+        response = review(data, row, len(inputs) == 1 and not (data.get("checkpoint") or {}).get("recovery"))
         if response is None:
             return False
         if response == ("decision", "refresh"):
+            # Native replan replaces all outstanding inputs, including answered ones.
+            current = invoke(command, task, "result")
+            if (current.get("status") != "awaiting_input" or data.get("revision") is None
+                    or current.get("revision") != data["revision"] or current.get("requests") != data["requests"]):
+                raise ValueError(f"Task changed. No refresh sent. Check /resume {task}")
             receipt = invoke(command, task, "replan", "--message",
                              "The screenshot expired. Check current progress and take a fresh screenshot "
                              "before proposing any new input. Do not repeat completed actions.")
@@ -186,6 +217,19 @@ def answer_pending(command, data):
     return True
 
 
+def ready_to_resume(data):
+    """A response or control can persist even when its subsequent resume failed."""
+    if data["status"] in ("paused", "interrupted"):
+        return True
+    if data["status"] != "awaiting_input":
+        return False
+    rows = data["requests"]
+    if any(r["kind"] == "replan" and r["status"] == "pending" for r in rows):
+        return not (data.get("checkpoint") or {}).get("recovery")
+    inputs = [r["status"] for r in rows if r["kind"] == "input"]
+    return "answered" in inputs and "pending" not in inputs
+
+
 def task_prompt(command, line, *, prefix="Use only computer_use. Discover the available displays before acting. "):
     """command(action) returns the configured argv up to and including the native subcommand."""
     if line == "/resume" or line.startswith("/resume "):
@@ -194,7 +238,12 @@ def task_prompt(command, line, *, prefix="Use only computer_use. Discover the av
             return "Use /resume followed by the NOCA task ID."
         data = invoke(command, task, "result")
         print("Saved task", safe(json.dumps(data.get("query", task), ensure_ascii=False)))
-    elif line.startswith("/") or line.lower() in ("approve", "deny", "later"):
+        if (data.get("checkpoint") or {}).get("approve_tools"):
+            print("This saved task has tool pre-approval. NOCA applies any required recovery review.")
+        if ready_to_resume(data):
+            print("Resuming", task, flush=True)
+            data = invoke(command, task, "resume")
+    elif line.startswith("/") or line.lower() in ("approve", "deny", "later", "refresh"):
         return "Use /resume TASK_ID for a waiting task. Decisions belong at Decision >."
     else:
         task = f"desktop-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(4)}"

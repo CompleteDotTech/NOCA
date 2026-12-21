@@ -18,7 +18,7 @@ def waiting(task, request="req1", *, question=False, expires="2099-01-02T00:00:0
     call = {"tool": "computer_action", "args": {"state_id": "s1", "actions": [click]}}
     payload = {"question": "Which one?" if question else "Review", "request_id": request,
                "approvals": [] if question else [call]}
-    return {"task_id": task, "status": "awaiting_input",
+    return {"task_id": task, "status": "awaiting_input", "revision": 4, "query": "Original query",
             "steps": [{"observations": [{"result": {"data": {"state": state}}}]}],
             "requests": [{"kind": "input", "id": request, "status": "pending", "payload": payload}]}
 
@@ -63,6 +63,7 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(len({c[3] for c in self.calls}), 1)
         self.assertIn("DP-2", self.output.getvalue())
         self.assertIn("Click at (51, 12)", self.output.getvalue())
+        self.assertIn("Original query", self.review.call_args.args[0]["question"])
         self.assertNotIn("--approve-tools", self.calls[0])
 
     def test_only_new_tasks_can_consume_permission(self):
@@ -77,12 +78,63 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(self.calls[-1], ["standalone", "result", "--task-id", "saved"])
 
     def test_expired_requires_explicit_replan(self):
-        self.replies = [lambda t: waiting(t, expires="2000-01-02T00:00:00Z"),
+        old = lambda t: waiting(t, expires="2000-01-02T00:00:00Z")
+        self.replies = [old, old,
                         lambda _: {"kind": "replan", "status": "pending"}, self.done]
         with patch.object(tasks.sys, "stdin", io.StringIO("approve\nrefresh\n")):
             self.assertEqual(self.ask("/resume old"), "Done.")
-        self.assertEqual([c[1] for c in self.calls], ["result", "replan", "resume"])
+        self.assertEqual([c[1] for c in self.calls], ["result", "result", "replan", "resume"])
         self.assertIn("expired", self.output.getvalue())
+
+    def test_refresh_does_not_replace_other_requests(self):
+        self.replies = [lambda t: waiting(t, expires="2000-01-02T00:00:00Z"),
+                        lambda t: dict(waiting(t, "new"), revision=5)]
+        with patch.object(tasks.sys, "stdin", io.StringIO("refresh\n")), self.assertRaisesRegex(ValueError, "changed"):
+            self.ask("/resume saved")
+        saved = waiting("saved", expires="2000-01-02T00:00:00Z")
+        saved["requests"].append({"kind": "input", "status": "answered"})
+        self.replies = [lambda _: saved]
+        with patch.object(tasks.sys, "stdin", io.StringIO("refresh\nlater\n")):
+            self.assertIn("left waiting", self.ask("/resume saved"))
+        self.assertFalse(self.review.call_args.args[0]["refresh"])
+        self.assertEqual([c[1] for c in self.calls], ["result"] * 3)
+
+    def test_interrupted_after_respond_or_replan(self):
+        answered = waiting("saved")
+        answered["requests"][0]["status"] = "answered"
+        replan = waiting("saved")
+        replan["requests"].append({"kind": "replan", "status": "pending"})
+        for state in (answered, replan, dict(waiting("saved"), status="paused"),
+                      dict(waiting("saved"), status="interrupted")):
+            self.replies = [lambda _: state, self.done]
+            self.assertEqual(self.ask("/resume saved"), "Done.")
+            self.assertEqual([c[1] for c in self.calls[-2:]], ["result", "resume"])
+        self.mode.assert_not_called()
+        self.review.assert_not_called()
+
+    def test_successor_unknown_expiry(self):
+        saved = waiting("saved")
+        body = saved["steps"][0]["observations"][0]["result"]["data"]
+        body.clear()
+        body.update(final_successor_state_id="s1",
+                    final_successor={"state_id": "s1", "visual": {"geometry": {"display_id": "HDMI-1"}}})
+        self.replies = [lambda _: saved]
+        self.ask("/resume saved")
+        self.assertIn("on HDMI-1", self.output.getvalue())
+        self.assertIn("Expiry unavailable", self.output.getvalue())
+        self.assertIsNone(self.review.call_args.args[0]["expires"])
+
+    def test_conflicting_simultaneous_replies_do_not_send(self):
+        self.replies = [waiting]
+        reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        terminal = io.StringIO("approve\n")
+        with reader, writer, patch.object(tasks.sys, "stdin", terminal), \
+                patch.object(tasks.select, "select", return_value=([reader, terminal], [], [])):
+            self.review.return_value = reader
+            writer.send(b'{"decision":"deny"}')
+            self.assertIn("left waiting", self.ask("/resume saved"))
+            self.assertEqual(terminal.read(), "")
+        self.assertEqual([c[1] for c in self.calls], ["result"])
 
     def test_expiration_during_review(self):
         self.replies = [waiting]
@@ -124,7 +176,7 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(self.review.call_count, 0)
 
     def test_bare_decisions_never_start_tasks(self):
-        for line in ("approve", "deny", "/resume", "/resume --help", "/resume bogus id"):
+        for line in ("approve", "deny", "refresh", "/resume", "/resume --help", "/resume bogus id"):
             self.ask(line)
         self.assertEqual(self.calls, [])
 
