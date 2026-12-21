@@ -5,7 +5,7 @@
 | What you want to do | What you need |
 | --- | --- |
 | Inspect tasks or validate config | Rootless Podman and a local NOCA image |
-| List eligible models or check tool and image support | Host network access to OpenAI and browser consent |
+| List eligible models, check tool and image support or benchmark speeds | Host network access to OpenAI and browser consent |
 | Run a desktop task | Both of the above, plus a reachable [target running NOCA controllers](controllers.md), its credentials and trusted certificates |
 | Pause and resume after a plan interruption | The fork-built agent described below |
 
@@ -103,7 +103,29 @@ noca-chatgpt agent --profile lab --service-tier fast -- config --check
 noca-chatgpt check --live --profile lab --model "$MODEL_SLUG" --service-tier ultrafast
 ```
 
-The host reports the configured speed on stderr. It removes this host-only setting from the container's configuration, so both images work without a rebuild. For `run`, `resume` and the live check, the host checks the current model catalog before inference. It sends [`priority` for Fast](https://developers.openai.com/api/docs/guides/fast-mode) and [`ultrafast` for Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode). The relay never retries at a different speed. An accelerated live check passes only when both completed responses confirm the requested speed.
+The host reports the configured speed on stderr. It removes this host-only setting from the container's configuration, so both images work without a rebuild. The host checks the current model catalog before inference. It sends [`priority` for Fast](https://developers.openai.com/api/docs/guides/fast-mode) and [`ultrafast` for Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode). The relay never retries at a different speed.
+
+### Verify a requested speed
+
+`check --live` tests planning, tool history and image assessment. It verifies the model and speed in each outgoing request and reports the [service tier](https://developers.openai.com/api/reference/python/resources/responses/methods/create) from each completed response separately. A failed functional check, an unsupported speed or a request error always exits nonzero.
+
+If either reply omits the tier or reports a different one, a successful accelerated check prints `unverified`, warns on stderr and exits 0. **Scripts that require the previous strict behavior should add `--strict-tier`.** This prints the results and exits 1 unless both accelerated replies confirm the selected speed. Fast accepts `fast` or `priority`. Ultrafast requires `ultrafast`.
+
+```sh
+noca-chatgpt check --live --profile lab --model "$MODEL_SLUG" --service-tier ultrafast --strict-tier
+```
+
+### Measure text throughput
+
+The optional benchmark uses **up to four additional plan requests** with synthetic number sequences. It runs only when explicitly invoked. Both `benchmark` and `--strict-tier` require `--service-tier fast` or `--service-tier ultrafast`. The `check` and `benchmark` commands take the model and speed from their flags and never access the desktop.
+
+```sh
+noca-chatgpt benchmark --live --profile lab --model "$MODEL_SLUG" --service-tier ultrafast
+```
+
+Each pair uses one prompt for both speeds. The second pair uses a fresh prompt and reverses the order. Standard leaves the tier unset, allowing the provider to choose. The report shows both baseline tiers and both requested-tier results.
+
+For each speed, the helper divides total output tokens excluding reasoning by the combined time from the first to the last text chunk of each reply. It rejects incomplete sequences, inconsistent models, missing token counts and streams too buffered to measure. The ratio estimates text generation speed and excludes time to first text. It cannot establish routing or billing. Add `--strict-tier` to require both accelerated replies to confirm the speed regardless of the measured ratio.
 
 ## Run and inspect a task
 
