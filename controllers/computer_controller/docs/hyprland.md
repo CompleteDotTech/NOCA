@@ -5,6 +5,10 @@ Hyprland session. Configure which workspace IDs each output may show. The
 controller exposes an output only while a permitted workspace is visible
 on it. Choose a single display or explicitly request a combined desktop.
 
+For a local app menu entry, desktop notifications and a tray menu for the
+standalone agent's tool approvals, see the
+[optional desktop launcher](../../../examples/hyprland-desktop/README.md).
+
 ## Start the controller
 
 Run the computer controller as the desktop user in the intended Hyprland
