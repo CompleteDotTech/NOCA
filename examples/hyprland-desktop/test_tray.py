@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt in only under xvfb-run and dbus-run-session, never on a live desktop."""
 
+import concurrent.futures
+from contextlib import redirect_stdout
+import io
 import os
 import select
 import tempfile
@@ -88,3 +91,38 @@ class TrayTests(unittest.TestCase):
         next(iter(self.app.dialogs.values())).response(self.code.REJECT)
         self.assertEqual(self.ui.noca_ipc.receive(sock), {"decision": "deny"})
         self.assertFalse(self.app.dialogs)
+
+    def test_prompt_and_tray_complete_one_saved_task(self):
+        import noca_tasks
+        from test_tasks import waiting
+
+        self.notes.reset_mock()
+        results = [
+            waiting("saved"),
+            {"id": "req1", "status": "answered", "response": {"decision": "approve"}},
+            waiting("saved", "req2", question=True),
+            {"id": "req2", "status": "answered", "response": {"answer": "option B"}},
+            {"task_id": "saved", "status": "succeeded"},
+        ]
+        reader, writer = os.pipe()
+        with concurrent.futures.ThreadPoolExecutor(1) as worker, os.fdopen(reader) as terminal, \
+                patch.object(noca_tasks.sys, "stdin", terminal), redirect_stdout(io.StringIO()), \
+                patch.object(noca_tasks, "invoke", side_effect=results) as cli, os.fdopen(writer, "w"):
+            future = worker.submit(noca_tasks.task_prompt, None, "/resume saved")
+            self.wait(lambda: self.notes.return_value.show.call_count == 1)
+            self.assertEqual(self.app.icon.get_icon(), "noca-desktop-pending")
+            self.notes.return_value.add_action.call_args.args[2]()
+            self.assertEqual(cli.call_count, 1)
+            next(iter(self.app.dialogs.values())).response(self.code.ACCEPT)
+            self.wait(lambda: self.notes.return_value.show.call_count == 2)
+            next(iter(self.app.pending.values()))[1].activate()
+            dialog = next(iter(self.app.dialogs.values()))
+            entry = next(w for w in dialog.get_content_area() if isinstance(w, self.ui.Gtk.Entry))
+            entry.set_text("option B")
+            dialog.response(self.code.ACCEPT)
+            self.assertEqual(future.result(timeout=2), "succeeded")
+            self.assertEqual([c.args[2] for c in cli.call_args_list], ["result", "respond", "resume", "respond", "resume"])
+            self.assertEqual(cli.call_args_list[1].args[-2:], ("req1", "--decision=approve"))
+            self.assertEqual(cli.call_args_list[3].args[-2:], ("req2", "--answer=option B"))
+            self.assertFalse(self.app.pending)
+            self.assertEqual(self.app.icon.get_icon(), "noca-desktop")
