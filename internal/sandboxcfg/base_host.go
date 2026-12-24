@@ -65,7 +65,15 @@ func BuildParserEnabledRewriteScript(enabled bool) string {
 }
 
 func BuildNativeServicesRewriteScript(host, authHeader, authToken, caFile string) string {
-	const program = `function esc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+	const program = `function esc(s, result, i, c) {
+    result = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\" || c == "\"") result = result "\\"
+        result = result c
+    }
+    return result
+}
 function closed(s, delimiter, i) {
     for (i = 1; i <= length(s); i++) {
         if (delimiter == "\"\"\"" && substr(s, i, 1) == "\\") { i++; continue }

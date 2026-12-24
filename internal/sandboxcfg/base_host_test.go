@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 func TestBuildServicesRewriteScriptAddsAuthFields(t *testing.T) {
@@ -352,5 +354,26 @@ func TestNativeLinkAndUnlinkRewriteOnlyServices(t *testing.T) {
 	_, unlinked := runRewriteScript(t, linked, BuildNativeServicesRewriteScript(DefaultToolServerBaseHost, "", "", ""))
 	if strings.Contains(unlinked, "auth_token") || strings.Contains(unlinked, "ca_file") || !strings.Contains(unlinked, `base_host = "services-vm"`) {
 		t.Fatal(unlinked)
+	}
+}
+
+func TestNativeServicesRewriteEscapesCredentials(t *testing.T) {
+	for _, value := range []string{`\`, `\\`, `ends\`, `"quoted"`, `mixed\\"'\tail\`} {
+		t.Run(value, func(t *testing.T) {
+			_, output := runRewriteScript(t, "[services]\n[parser]\nenabled = false\n", BuildNativeServicesRewriteScript("host", value, value, value))
+			var config struct {
+				Services struct {
+					AuthHeader string `toml:"auth_header"`
+					AuthToken  string `toml:"auth_token"`
+					CAFile     string `toml:"ca_file"`
+				} `toml:"services"`
+			}
+			if err := toml.Unmarshal([]byte(output), &config); err != nil {
+				t.Fatalf("parse rewritten config: %v\n%s", err, output)
+			}
+			if config.Services.AuthHeader != value || config.Services.AuthToken != value || config.Services.CAFile != value {
+				t.Fatalf("rewritten fields = %+v, want %q", config.Services, value)
+			}
+		})
 	}
 }
