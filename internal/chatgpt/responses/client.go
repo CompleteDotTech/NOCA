@@ -151,9 +151,14 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 		return resp, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if payload != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	return nil, withResponseHeaders(resp, requestFailure(resp, method == http.MethodPost))
+}
+
+func requestFailure(resp *http.Response, inference bool) *Error {
+	status := resp.StatusCode
+	if inference && status >= 200 && status < 300 {
 		// An accepted POST without its completion stream is ambiguous too.
-		return nil, withResponseHeaders(resp, interrupted())
+		return interrupted()
 	}
 	var detail struct {
 		Error providerError `json:"error"`
@@ -162,11 +167,16 @@ func (c *Client) request(ctx context.Context, token string, payload []byte) (*ht
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&detail); err != nil {
 		detail.Error = providerError{}
 	}
-	status := resp.StatusCode
+	if _, known := planStatus[detail.Error.Code]; inference && !known &&
+		(status == http.StatusRequestTimeout || status >= 500) {
+		// A gateway timeout or generic server failure does not establish that
+		// inference was rejected before execution. Do not repeat the POST.
+		return interrupted()
+	}
 	if status < 400 {
 		status = http.StatusBadGateway
 	}
-	return nil, withResponseHeaders(resp, detail.Error.failure(status))
+	return detail.Error.failure(status)
 }
 
 type CatalogTier struct {

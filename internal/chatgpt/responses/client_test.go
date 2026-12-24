@@ -256,7 +256,10 @@ func TestSafeProviderFailures(t *testing.T) {
 		{204, "", Error{Status: 502, Code: "stream_interrupted"}},
 		{307, "", Error{Status: 502, Code: "upstream_error"}},
 		{400, `{"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"secret"}}`, Error{Status: 400, Code: "subscription_sharing_unsupported_capability", Param: "tools[0].type"}},
-		{503, `{"error":{"code":"unknown_secret","param":"token=secret"}}`, Error{Status: 503, Code: "upstream_error"}},
+		{503, `{"error":{"code":"unknown_secret","param":"token=secret"}}`, Error{Status: 502, Code: "stream_interrupted"}},
+		{500, `not JSON`, Error{Status: 502, Code: "stream_interrupted"}},
+		{408, `{"error":{"code":"server_error"}}`, Error{Status: 502, Code: "stream_interrupted"}},
+		{503, `{"error":{"code":"subscription_sharing_usage_unavailable"}}`, Error{Status: 503, Code: "subscription_sharing_usage_unavailable"}},
 		{200, `data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"secret"}}}` + "\n\n", Error{Status: 429, Code: "subscription_sharing_usage_limit_exceeded"}},
 		{200, `data: {"type":"error","code":"subscription_sharing_usage_unavailable"}` + "\n\n", Error{Status: 503, Code: "subscription_sharing_usage_unavailable"}},
 	} {
@@ -266,6 +269,17 @@ func TestSafeProviderFailures(t *testing.T) {
 		tc.want.RequestID = "req_123"
 		if got != nil || !errors.As(err, &failure) || *failure != tc.want {
 			t.Errorf("got result %s, error %#v, want %#v", got, err, tc.want)
+		}
+	}
+}
+
+func TestCatalogHTTPFailuresRemainRetryable(t *testing.T) {
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusServiceUnavailable} {
+		client := testClient(t, status, `{"error":{"code":"unknown"}}`, "application/json", nil)
+		_, err := client.Models(t.Context(), "synthetic")
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Status != status || failure.Code != "upstream_error" || failure.RequestID != "req_123" {
+			t.Errorf("catalog status %d: got %#v", status, err)
 		}
 	}
 }
