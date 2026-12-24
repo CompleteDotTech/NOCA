@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Prediction budgets and durable, readable SDK events across lifecycle boundaries."""
+import asyncio
 import json
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from pydantic_ai.messages import ModelResponse, ToolCallPart, ThinkingPart, Text
 import test_controls as controls
 import test_executor as executor
 from noca_agent.audit import redact
-from noca_agent.store import Store, StoreError
+from noca_agent.store import Store, StoreError, encode_result
 
 
 class ExecutorSubstepsTests(unittest.IsolatedAsyncioTestCase):
@@ -207,12 +208,44 @@ class ManagedAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.read_task("t")["used_requests"], 0)
             self.assertEqual(self.store.reserve_model_request("t", token, 10, step_id="a", substep_limit=2), 1)
 
+    async def test_resume_after_interrupted_skill_selection_keeps_first_prediction(self):
+        from test_jev_skills import catalog
+
+        self.settings.jev.skills = True
+        self.settings.limits.max_substeps = 1
+        self.settings.limits.max_model_requests = 5  # Enough to catch a repeated selection on resume.
+        service = self.service
+
+        async def pause_during_selection(request):
+            if request.url.path == "/v1/systemone":
+                self.store.queue_control("t", "pause-selection", "pause")
+                await asyncio.Event().wait()  # Cancelled when the runner observes the pause.
+            return await service(request)
+
+        self.service = pause_during_selection
+        with patch("noca_agent.executor.skills_for", return_value=catalog()):
+            first = await asyncio.wait_for(self.invoke(), timeout=5)
+            self.assertEqual(first["status"], "paused")
+            self.assertEqual(first["used_requests"], 2)  # Plan and submitted selection.
+            saved = self.store.latest_result("t", "a")
+            self.assertEqual((saved.status, saved.substeps, saved.model_requests), ("interrupted", 0, 1))
+            resumed = await self.invoke(resume=True)
+
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["used_requests"], 3)
+        self.assertEqual(resumed["steps"][0]["substeps"], 1)
+        self.assertEqual(len([e for e in self.audits() if e["event"] == "jev_request"]), 1)
+        self.assertFalse(self.actions, "The resumed prediction must still wait for approval")
+
     async def test_legacy_checkpoint_counts_previous_executor_requests(self):
         first = await self.invoke()
         # Reproduce an older persisted step which predates the substeps field.
         with self.store._connection(write=True) as db:
             db.execute("UPDATE steps SET result=json_remove(result, '$.substeps') WHERE task_id='t'")
             db.execute("DELETE FROM events WHERE task_id='t' AND kind='model_request_started'")
+        legacy = self.store.latest_result("t", "a")
+        self.assertIsNone(legacy.substeps)
+        self.assertNotIn("substeps", json.loads(encode_result(legacy)))
         self.answer(first, {"decision": "approve"})
         final = await self.invoke(resume=True)
         self.assertEqual(final["status"], "succeeded")

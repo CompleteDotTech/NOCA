@@ -44,6 +44,8 @@ class StoreError(Exception):
 
 def encode_result(result: ExecutionResult, *, history_dir: Path | None = None) -> str:
     data = asdict(result)
+    if result.substeps is None:
+        del data["substeps"]
     data["usage"] = _usage_adapter.dump_python(result.usage, mode="json")
     data["history"] = json.loads(ModelMessagesTypeAdapter.dump_json(result.history))
     data["output"] = result.output.model_dump(mode="json") if result.output else None
@@ -97,6 +99,7 @@ def decode_result(value: str, *, load_history: bool = True) -> ExecutionResult:
         data["output"] = StepOutput.model_validate(data["output"])
     if data["human_request"] is not None:
         data["human_request"] = HumanRequest(**data["human_request"])
+    data.setdefault("substeps", None)
     return ExecutionResult(**data)
 
 

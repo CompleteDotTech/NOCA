@@ -501,17 +501,20 @@ class Orchestrator:
             self.store.record_audit(self.task_id, self.token, redact(payload, secrets))
         return write
 
+    def _previous_substeps(self, result: ExecutionResult) -> int:
+        if result.substeps is not None:
+            return result.substeps  # A submitted skill selection can precede the first prediction.
+        # Older checkpoints lack a prediction counter. Count all executor requests
+        # conservatively instead of granting a fresh allowance.
+        return sum(r.model_requests for r in self.store.step_history(self.task_id, result.step_id, load_history=False))
+
     def _reserve_request(self, step_id=None, *, executor=False):
         try:
             if step_id is None:
                 return self.store.reserve_model_request(
                     self.task_id, self.token, None if self.request_limit is None else self.request_limit - int(executor))
             previous = self.continuations.get(step_id)
-            seed = previous.substeps if previous else 0
-            if previous and not seed:
-                # Old checkpoints had no prediction counter; include vision/failed
-                # requests conservatively instead of granting a fresh allowance.
-                seed = sum(r.model_requests for r in self.store.step_history(self.task_id, step_id, load_history=False))
+            seed = self._previous_substeps(previous) if previous else 0
             return self.store.reserve_model_request(
                 self.task_id, self.token, None if self.request_limit is None else self.request_limit - 1, step_id=step_id,
                 substep_limit=self.substep_limit, previous_substeps=seed)
@@ -991,8 +994,7 @@ class Orchestrator:
         if result is None:
             return {}
         kwargs = {"history": result.history, "observations": result.observations,
-                  "operation_ids": result.operation_ids, "substeps": result.substeps or
-                  sum(r.model_requests for r in self.store.step_history(self.task_id, step_id, load_history=False))}
+                  "operation_ids": result.operation_ids, "substeps": self._previous_substeps(result)}
         if result.human_request and result.human_request.approvals:
             row = next(r for r in self._state()["requests"] if r["id"] == result.human_request.request_id)
             kwargs.update(approval_request=result.human_request,
