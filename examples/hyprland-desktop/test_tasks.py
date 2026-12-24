@@ -124,6 +124,22 @@ class TestTasks(unittest.TestCase):
         self.assertIn("Expiry unavailable", self.output.getvalue())
         self.assertIsNone(self.review.call_args.args[0]["expires"])
 
+    def test_parser_wrapped_screenshot_keeps_expiry_protection(self):
+        for parser_result in ({"parser": {"data": {"state": {}}}},
+                              {"parser_error": "parser_unavailable"}):
+            with self.subTest(parser_result=parser_result):
+                saved = waiting("saved", expires="2000-01-02T00:00:00Z")
+                observation = saved["steps"][0]["observations"][0]
+                observation["result"] = {"observation": observation["result"], **parser_result}
+                self.replies = [lambda _: saved]
+                with patch.object(tasks.sys, "stdin", io.StringIO("approve\nlater\n")):
+                    self.assertIn("left waiting", self.ask("/resume saved"))
+                request = self.review.call_args.args[0]
+                self.assertIn("DP-2", request["details"])
+                self.assertLess(request["expires"], tasks.time.time())
+                self.assertTrue(request["refresh"])
+                self.assertEqual(self.calls[-1][1], "result")
+
     def test_conflicting_simultaneous_replies_do_not_send(self):
         self.replies = [waiting]
         reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)

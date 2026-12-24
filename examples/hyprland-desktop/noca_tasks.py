@@ -61,6 +61,10 @@ def observed_states(data):
     for step in data.get("steps", []):
         for obs in step.get("observations", []):
             result = obs.get("result") or {}
+            # The optional screenshot parser wraps the controller response; the
+            # parser's own output is not the source of state or expiry data.
+            if isinstance(result, dict) and isinstance(result.get("observation"), dict):
+                result = result["observation"]
             body = result.get("data") if isinstance(result, dict) else None
             if not isinstance(body, dict):
                 continue
