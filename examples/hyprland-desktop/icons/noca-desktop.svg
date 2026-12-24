@@ -1,0 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>NOCA</title>
+  <rect x=".75" y=".75" width="30.5" height="30.5" rx="7" fill="#0d1b2c" stroke="#526a80" stroke-width="1.5"/>
+  <path fill="#b6f65c" d="M5 26V6h5l11 12v-7h-4l6.5-7 6.5 7h-4v15h-5L10 14v12Z"/>
+</svg>

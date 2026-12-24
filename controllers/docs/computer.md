@@ -100,6 +100,11 @@ the default; JPEG is also supported. Its default deadline is 10,000 ms, bounded
 to 100–30,000 ms. `/screenshot/screen` reports virtual-screen and per-display
 geometry in desktop pixels. Multi-display bounds may have negative origins.
 
+On [Hyprland](../computer_controller/docs/hyprland.md#work-across-monitors),
+the first configured output remains the default. Select the desktop root ID
+from `/accessibility/roots` to capture multiple permitted displays and drag
+across connected monitors. Padding between displays cannot receive input.
+
 The returned `data.state` includes image disposition, geometry, backend, cursor
 metadata, and its state header. Small images use base64 inline payloads; larger
 images use a bounded artifact reference. Fetch an artifact through authenticated
@@ -304,8 +309,11 @@ Replace the example point with one grounded in that capture. For semantic work,
 use a retained semantic `state_id` and a node's advertised operation, such as
 `{"action":"press","target":{"ref":"<snapshot-ref>"}}`. A semantic action
 does not become a physical click when the native pattern is unavailable.
-There is no cross-request key/button hold: pairing and cleanup belong to the
-transaction. Use client-side orchestration for waiting between observations.
+For a [bounded Hyprland hold](../computer_controller/docs/hyprland.md#release-an-input-in-a-later-http-request),
+`POST /holds/start` keeps one transaction active while its owner decides when
+to release the button or key. Call `POST /holds/release` with the returned
+handle to finish early. Input and screenshot requests can queue during the
+hold. Ordinary `/actions` requests still require balanced input.
 
 ## Outcomes and retries
 
@@ -448,7 +456,7 @@ Prefer advertised semantic actions when they express the intended operation. A c
 
 ## Supported surface
 
-Observation routes cover health, capabilities, roots/windows, accessibility snapshots and reads, screen geometry, screenshots, and artifact retrieval. Mutations use `/actions`, `/accessibility/action`, mouse click/move/drag/scroll, and keyboard type/keyPress/hotkey/keyDownUp routes. The convenience routes normalize into the same coordinator.
+Observation routes cover health, capabilities, roots/windows, accessibility snapshots and reads, screen geometry, screenshots, and artifact retrieval. Mutations use `/actions`, `/accessibility/action`, mouse and keyboard routes, or bounded Hyprland holds. The convenience routes share the same coordinator.
 
 The schema includes types whose capabilities are not admitted by the running implementation. Browser JavaScript actions, computer clipboard-write-and-paste, `type_text.replace`, zoom-point action targets, expectation-driven verification, and low-confidence requests that require verification are rejected before dispatch. Application launch/termination, window-management mutations, recording, clipboard endpoints, zoom/node-crop endpoints, and semantic wait are not registered on this HTTP surface. Do not infer runtime support from a schema union alone. Use diagnostics and advertised provider capabilities. Browser clipboard routes belong to the separate browser service.
 
@@ -457,6 +465,8 @@ The schema includes types whose capabilities are not admitted by the running imp
 | Method | Route | Purpose |
 | --- | --- | --- |
 | POST | `/actions` | action transaction |
+| POST | `/holds/start` | Start one Hyprland key or mouse button hold for up to five seconds |
+| POST | `/holds/release` | End the caller's active hold and return its transaction results |
 | POST | `/accessibility/action` | accessibility action |
 | POST | `/mouse/click` | mouse click |
 | POST | `/mouse/moveTo` | mouse move to |

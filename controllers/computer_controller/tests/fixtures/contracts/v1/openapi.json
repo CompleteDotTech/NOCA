@@ -1161,6 +1161,40 @@
         "title": "BrowserUrlCondition",
         "type": "object"
       },
+      "ButtonHold": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "mouse_down",
+            "title": "Action",
+            "type": "string"
+          },
+          "button": {
+            "$ref": "#/components/schemas/MouseButton",
+            "default": "left"
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VisualPointTarget"
+              },
+              {
+                "$ref": "#/components/schemas/VisualRegionTarget"
+              },
+              {
+                "$ref": "#/components/schemas/ZoomPointTarget"
+              }
+            ],
+            "title": "Target"
+          }
+        },
+        "required": [
+          "action",
+          "target"
+        ],
+        "title": "ButtonHold",
+        "type": "object"
+      },
       "CapabilityErrorDetails": {
         "additionalProperties": false,
         "properties": {
@@ -4664,6 +4698,92 @@
         "title": "HoldKeyAction",
         "type": "object"
       },
+      "HoldReleaseRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "hold_id": {
+            "pattern": "^hold_[A-Za-z0-9_-]{32}$",
+            "title": "Hold Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hold_id"
+        ],
+        "title": "HoldReleaseRequest",
+        "type": "object"
+      },
+      "HoldStartRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "hold": {
+            "discriminator": {
+              "mapping": {
+                "hold_key": "#/components/schemas/KeyHold",
+                "mouse_down": "#/components/schemas/ButtonHold"
+              },
+              "propertyName": "action"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ButtonHold"
+              },
+              {
+                "$ref": "#/components/schemas/KeyHold"
+              }
+            ],
+            "title": "Hold"
+          },
+          "state_id": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^state_[A-Za-z0-9_-]{4,122}$",
+            "title": "State Id",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "default": 2000,
+            "maximum": 5000,
+            "minimum": 100,
+            "title": "Timeout Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state_id",
+          "hold"
+        ],
+        "title": "HoldStartRequest",
+        "type": "object"
+      },
+      "HoldStarted": {
+        "additionalProperties": false,
+        "properties": {
+          "hold_id": {
+            "pattern": "^hold_[A-Za-z0-9_-]{32}$",
+            "title": "Hold Id",
+            "type": "string"
+          },
+          "remaining_ms": {
+            "maximum": 5000.0,
+            "minimum": 1.0,
+            "title": "Remaining Ms",
+            "type": "integer"
+          },
+          "status": {
+            "const": "holding",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "hold_id",
+          "remaining_ms"
+        ],
+        "title": "HoldStarted",
+        "type": "object"
+      },
       "HotkeyAction": {
         "additionalProperties": false,
         "properties": {
@@ -5156,6 +5276,32 @@
           "platforms"
         ],
         "title": "KeyDescriptor",
+        "type": "object"
+      },
+      "KeyHold": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "const": "hold_key",
+            "title": "Action",
+            "type": "string"
+          },
+          "key": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Key",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/FocusedTarget"
+          }
+        },
+        "required": [
+          "action",
+          "target",
+          "key"
+        ],
+        "title": "KeyHold",
         "type": "object"
       },
       "KeyPressAction": {
@@ -8835,6 +8981,42 @@
           "warnings"
         ],
         "title": "SuccessEnvelope[ActionTransactionData]",
+        "type": "object"
+      },
+      "SuccessEnvelope_HoldStarted_": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/HoldStarted"
+          },
+          "ok": {
+            "const": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "request_id": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^req_[A-Za-z0-9_-]{4,124}$",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "$ref": "#/components/schemas/WarningObject"
+            },
+            "maxItems": 100,
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "request_id",
+          "data",
+          "warnings"
+        ],
+        "title": "SuccessEnvelope[HoldStarted]",
         "type": "object"
       },
       "SuccessEnvelope_InputConfigData_": {
@@ -13297,6 +13479,348 @@
         "summary": "Ready",
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/holds/release": {
+      "post": {
+        "description": "Release this principal's active input and return the original transaction outcome.",
+        "operationId": "release_hold_holds_release_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HoldReleaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessEnvelope_ActionTransactionData_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Gone"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Release Hold",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
+    "/holds/start": {
+      "post": {
+        "description": "Hold one Hyprland input until owner release or timeout. Only holding issues a handle.",
+        "operationId": "start_hold_holds_start_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HoldStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope_HoldStarted_"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SuccessEnvelope_ActionTransactionData_"
+                    }
+                  ],
+                  "title": "Response Start Hold Holds Start Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Gone"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Start Hold",
+        "tags": [
+          "actions"
         ]
       }
     },

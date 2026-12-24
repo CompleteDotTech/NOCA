@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import platform
 import secrets
 import tempfile
@@ -20,6 +21,7 @@ from computer_controller.core.artifacts import BaseArtifactStore
 from computer_controller.core.identities import identity_authority
 from computer_controller.core.idempotency import BoundedIdempotencyStore
 from computer_controller.core.physical_input import (
+    hyprland_requested,
     physical_input_authority,
     resolve_desktop_resource_key,
 )
@@ -55,6 +57,7 @@ from computer_controller.services.idempotency import (
 from computer_controller.services.http_artifacts import Phase1ArtifactService
 from computer_controller.services.http_diagnostics import Phase1DiagnosticsService
 from computer_controller.services.http_health import Phase1HealthService
+from computer_controller.services.holds import HoldService
 from computer_controller.services.http_surface import Phase1HttpApplicationService
 from computer_controller.services.input_controller import get_input_backend_status
 from computer_controller.services.semantic import SemanticObservationService
@@ -184,6 +187,7 @@ async def lifespan(app: FastAPI):
     app.state.scheduler = scheduler
     visual_adapter = None
     visual_provider = None
+    supports_action = None
     visual_platform = None
     visual_valid_keys = frozenset()
     visual_key_aliases = {}
@@ -212,26 +216,36 @@ async def lifespan(app: FastAPI):
         semantic_provider = MACOS_AX_PROVIDER
         semantic_handler_factory = mac_ax_semantic_handler_factory
     elif current_platform == "Linux":
-        from computer_controller.platforms.linux.semantic import (
-            LINUX_ATSPI_PROVIDER,
-            linux_atspi_semantic_handler_factory,
-        )
         from computer_controller.platforms.linux.visual import (
-            LINUX_PROVIDER,
+            HyprlandVisualAdapter,
             LinuxVisualAdapter,
         )
-        from computer_controller.platforms.linux.x11 import X11VisualNative
 
-        visual_adapter = LinuxVisualAdapter(
-            native=X11VisualNative(),
-            scheduler=scheduler,
-        )
-        visual_provider = LINUX_PROVIDER
+        if hyprland_requested(os.environ):
+            from computer_controller.platforms.linux.hyprland import HyprlandVisualNative
+            from computer_controller.services.input_controller import HyprlandInputExecutor
+
+            supports_action = HyprlandInputExecutor.is_supported
+            # AT-SPI enumerates the entire desktop outside the chosen output.
+            visual_adapter = HyprlandVisualAdapter(
+                native=HyprlandVisualNative(), scheduler=scheduler,
+            )
+        else:
+            from computer_controller.platforms.linux.semantic import (
+                LINUX_ATSPI_PROVIDER,
+                linux_atspi_semantic_handler_factory,
+            )
+            from computer_controller.platforms.linux.x11 import X11VisualNative
+
+            visual_adapter = LinuxVisualAdapter(
+                native=X11VisualNative(), scheduler=scheduler,
+            )
+            semantic_provider = LINUX_ATSPI_PROVIDER
+            semantic_handler_factory = linux_atspi_semantic_handler_factory
+        visual_provider = visual_adapter.provider
         visual_platform = AdapterPlatform.LINUX
         visual_valid_keys = _LINUX_VISUAL_KEYS
         visual_key_aliases = _COMMON_VISUAL_KEY_ALIASES
-        semantic_provider = LINUX_ATSPI_PROVIDER
-        semantic_handler_factory = linux_atspi_semantic_handler_factory
     elif current_platform == "Windows":
         from computer_controller.platforms.windows.semantic import (
             WINDOWS_UIA_PROVIDER,
@@ -399,6 +413,7 @@ async def lifespan(app: FastAPI):
             valid_keys=visual_valid_keys,
             key_aliases=visual_key_aliases,
             geometry_tolerance_px=config.visual_geometry_tolerance_px,
+            supports_action=supports_action,
         )
 
     def semantic_planning():
@@ -421,12 +436,17 @@ async def lifespan(app: FastAPI):
         visual=visual_planning,
         confidence_threshold=config.verification_confidence_threshold,
     )
+    def has_held_input(token_id: str, lease_id: str) -> bool:
+        held = scheduler.physical_session(token_id, lease_id).held_input_inventory()
+        return bool(held.buttons or held.non_modifier_keys or held.modifier_keys_reverse_order)
+
     successor_service = BasicSuccessorService(
         clock=clock,
         semantic_state_store=semantic_state_store,
         visual_state_store=visual_state_store,
         semantic_service=semantic_service,
         visual_capture=visual_capture,
+        has_held_input=has_held_input if visual_provider == "linux-hyprland" else None,
     )
     coordinator = ActionCoordinator(
         reconciler=reconciler,
@@ -458,11 +478,14 @@ async def lifespan(app: FastAPI):
     app.state.coordinator = coordinator
     app.state.idempotency_store = idempotency_store
     app.state.mutation_service = mutation_service
+    holds = HoldService(mutation_service) if visual_provider == "linux-hyprland" else None
+    app.state.holds = holds
     app.state.http_service = Phase1HttpApplicationService(
         identities=identity_authority,
         clock=clock,
         scheduler=scheduler,
         root_discovery=app.state.root_discovery,
+        desktop_resource_key=desktop_key,
         visual_adapter=visual_adapter,
         visual_provider=visual_provider,
         visual_platform=visual_platform,
@@ -494,7 +517,7 @@ async def lifespan(app: FastAPI):
         physical_authority=physical_input_authority,
         desktop_resource_key=resolve_desktop_resource_key,
         input_backend_status=get_input_backend_status,
-        semantic_required=current_platform in {"Darwin", "Linux", "Windows"},
+        semantic_required=semantic_handler_factory is not None,
         semantic_probe=lambda: (
             diagnostics_service.accessibility_capabilities().ready_worker_count
             > 0
@@ -506,6 +529,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if holds is not None:
+            await holds.shutdown()
         stop.set()
         await retry_task
         await asyncio.to_thread(mutation_service.shutdown)

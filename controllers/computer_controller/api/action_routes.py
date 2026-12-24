@@ -13,15 +13,19 @@ from computer_controller.api.context import (
     require_scope,
 )
 from computer_controller.api.json_body import strict_body_openapi, strict_json_body
-from computer_controller.api.responses import ERROR_RESPONSES
+from computer_controller.api.responses import ERROR_RESPONSES, ApiError
 from computer_controller.contracts.actions import ActionTransactionRequest
 from computer_controller.contracts.envelopes import ErrorEnvelope, SuccessEnvelope
+from computer_controller.contracts.errors import ErrorCode
 from computer_controller.contracts.execution import (
     CoordinatorCompleted,
     CoordinatorRejected,
 )
 from computer_controller.contracts.http import (
     AccessibilityActionRequest,
+    HoldReleaseRequest,
+    HoldStarted,
+    HoldStartRequest,
     KeyboardHotkeyRequest,
     KeyboardKeyDownUpRequest,
     KeyboardKeyPressRequest,
@@ -36,6 +40,7 @@ from computer_controller.contracts.scalars import Lane
 from computer_controller.services.canonical_adapters import (
     canonical_action_transaction,
 )
+from computer_controller.services.holds import HoldBusy, HoldUnavailable
 
 
 router = APIRouter(tags=["actions"])
@@ -69,6 +74,10 @@ def _submit(
         cancellation=request_cancellation(http_request),
         route=route,
     )
+    return _transaction_response(result, request_id)
+
+
+def _transaction_response(result, request_id: str):
     if isinstance(result, CoordinatorCompleted):
         envelope = SuccessEnvelope[ActionTransactionData](
             ok=True,
@@ -116,6 +125,69 @@ def action_transaction(
 def _adapter(http_request: Request, request, route: str):
     canonical = canonical_action_transaction(request)
     return _submit(http_request, canonical, route)
+
+
+def _holds(request: Request):
+    holds = request.app.state.holds
+    if holds is None:
+        raise ApiError(
+            ErrorCode.UNSUPPORTED_CAPABILITY, "This provider does not support input holds.",
+            {"capability": "input_holds", "provider": "visual"},
+        )
+    return holds
+
+
+@router.post(
+    "/holds/start",
+    response_model=SuccessEnvelope[HoldStarted] | SuccessEnvelope[ActionTransactionData],
+    responses=ERROR_RESPONSES,
+    openapi_extra=strict_body_openapi(HoldStartRequest),
+)
+async def start_hold(
+    request: Annotated[HoldStartRequest, Depends(strict_json_body(HoldStartRequest))],
+    http_request: Request,
+):
+    """Hold one Hyprland input until owner release or timeout. Only holding issues a handle."""
+    auth = require_scope(http_request, "computer.act.visual")
+    request_id = _request_id(http_request)
+    try:
+        result = await _holds(http_request).start(
+            request, auth=auth, request_id=request_id,
+            cancellation=request_cancellation(http_request),
+            disconnected=http_request.is_disconnected,
+        )
+    except HoldBusy:
+        raise ApiError(
+            ErrorCode.RESOURCE_CONFLICT, "An input hold is already in progress.",
+            {"resource_keys": ["desktop"]},
+            retryable=True,
+        ) from None
+    if isinstance(result, HoldStarted):
+        envelope = SuccessEnvelope[HoldStarted](ok=True, request_id=request_id, data=result, warnings=[])
+        return JSONResponse(content=envelope.to_wire(), headers={"Cache-Control": "no-store"})
+    return _transaction_response(result, request_id)
+
+
+@router.post(
+    "/holds/release",
+    response_model=SuccessEnvelope[ActionTransactionData],
+    responses=ERROR_RESPONSES,
+    openapi_extra=strict_body_openapi(HoldReleaseRequest),
+)
+async def release_hold(
+    request: Annotated[HoldReleaseRequest, Depends(strict_json_body(HoldReleaseRequest))],
+    http_request: Request,
+):
+    """Release this principal's active input and return the original transaction outcome."""
+    auth = require_scope(http_request, "computer.act.visual")
+    try:
+        result = await _holds(http_request).release(request.hold_id, principal_hash=auth.principal_hash)
+    except HoldUnavailable:
+        raise ApiError(
+            ErrorCode.INVALID_TARGET, "No matching input hold is active.",
+            {"target_kind": "input_hold", "reason": "not_active"},
+        ) from None
+    return _transaction_response(result, _request_id(http_request))
 
 
 @router.post(

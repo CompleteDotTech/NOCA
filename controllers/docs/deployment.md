@@ -6,11 +6,11 @@ Deploy each controller on the computer that owns its resources and connect with 
 
 | Target | Desktop and native requirements |
 | --- | --- |
-| Linux | An interactive X11 desktop, valid `DISPLAY` and `XAUTHORITY`, appropriate session D-Bus/AT-SPI access, and host Chromium for browser work |
+| Linux | An interactive X11 desktop with valid `DISPLAY` and `XAUTHORITY` and session D-Bus/AT-SPI access, or [Hyprland on Wayland](../computer_controller/docs/hyprland.md) for visual control. Browser work requires host Chromium. |
 | Windows | Interactive user desktop, appropriate process integrity and UI Automation access, per-monitor-v2 DPI awareness, and host Chromium |
 | macOS | Logged-in unlocked Aqua session, Screen Recording and Accessibility permission for the actual service executable, and Chrome/Chromium |
 
-Linux visual capture/input uses X11, not a Wayland implementation. Windows secure desktops and higher-integrity applications can restrict access. macOS development Python and the packaged executable have distinct permission identities; moving or rebuilding a development binary can require granting permissions again.
+Linux defaults to X11. Hyprland requires explicit output and workspace selections, the host tools `hyprctl`, `grim` and `wtype`, and permission to use the compositor's virtual pointer and keyboard protocols. Windows secure desktops and higher-integrity applications can restrict access. macOS development Python and the packaged executable have distinct permission identities. Moving or rebuilding a development binary can require granting permissions again.
 
 On Linux, `run_executables.sh` connects to the existing desktop session bus before
 starting controllers. It preserves a configured `DBUS_SESSION_BUS_ADDRESS` after
@@ -259,7 +259,7 @@ Inspect `logs/computer_controller.log`, `logs/browser_controller.log`, `logs/ter
 | TLS startup failure | Check absolute certificate/key paths, readable files, matching key/certificate, and valid PEM data. |
 | Client certificate error | Check the client CA bundle, SAN hostname/IP, certificate dates, and the address actually used by the client. |
 | Authentication failure | Check the configured token file, bearer header, and computer scopes; a successful TLS handshake does not authorize a request. |
-| Linux desktop unavailable | Check the actual X11 display, readable session authority, session D-Bus/AT-SPI, and required X11 extensions. Do not invent an authority file. |
+| Linux desktop unavailable | Check the actual X11 display, readable session authority, session D-Bus/AT-SPI, and required X11 extensions. On Hyprland, verify the [session selection and permissions](../computer_controller/docs/hyprland.md). |
 | macOS process live but desktop unavailable | Check the executable's Screen Recording/Accessibility grants and the unlocked Aqua session; development Python has a separate permission identity. |
 | Windows capture/input refusal | Check the interactive session, target integrity level, DPI initialization, and whether the target is on a secure desktop. |
 | Browser session exists but navigation fails | Check the host executable/CDP address and browser launch/recovery logs; connection is lazy. |

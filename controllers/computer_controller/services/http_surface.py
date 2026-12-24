@@ -43,6 +43,7 @@ from computer_controller.contracts.workers import (
     AxRequestEnvelope,
 )
 from computer_controller.core.resource_lifecycle import root_resource_key
+from computer_controller.core.scheduler import SchedulerRejected
 from computer_controller.core.semantic import (
     SemanticContinuationError,
     SemanticLiveReadUnsupported,
@@ -118,6 +119,7 @@ class Phase1HttpApplicationService:
         clock,
         scheduler,
         root_discovery,
+        desktop_resource_key: str | None = None,
         visual_adapter=None,
         visual_provider: str | None = None,
         visual_platform: AdapterPlatform | None = None,
@@ -130,6 +132,7 @@ class Phase1HttpApplicationService:
         self._clock = clock
         self._scheduler = scheduler
         self._roots = root_discovery
+        self._desktop_resource_key = desktop_resource_key
         self._visual_adapter = visual_adapter
         self._visual_provider = visual_provider
         self._visual_platform = visual_platform
@@ -295,32 +298,42 @@ class Phase1HttpApplicationService:
                 retryable=False,
             ) from None
         resource_key = root_resource_key(root)
+        read_keys = {resource_key}
+        desktop_key = None
+        if self._visual_provider == "linux-hyprland" and root.descriptor.kind == RootKind.DISPLAY:
+            # Desktop actions can change this display without taking its
+            # individual lease. Snapshot both epochs under a single read lease.
+            desktop_key = self._desktop_resource_key
+            if desktop_key is None:
+                raise HttpCapabilityUnavailable("desktop_binding", self._visual_provider)
+            read_keys.add(desktop_key)
         request_id = self._identities.new_request_id()
-        lease = self._scheduler.acquire(
-            LeaseRequest(
-                contract_version=CONTRACT_VERSION,
-                request_id=request_id,
-                principal_hash=principal_hash,
-                claims=[
-                    ResourceClaim(
-                        resource_key=resource_key,
-                        mode=LeaseMode.READ,
-                        epoch_policy=EpochPolicy.IGNORE_FOR_READ,
-                        mutation=False,
-                    )
-                ],
-                absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
-                cancellation_id=cancellation.cancellation_id,
-            ),
-            cancellation,
+        lease_request = LeaseRequest(
+            contract_version=CONTRACT_VERSION,
+            request_id=request_id,
+            principal_hash=principal_hash,
+            claims=[
+                ResourceClaim(
+                    resource_key=key,
+                    mode=LeaseMode.READ,
+                    epoch_policy=EpochPolicy.IGNORE_FOR_READ,
+                    mutation=False,
+                )
+                for key in sorted(read_keys)
+            ],
+            absolute_deadline_monotonic_ns=absolute_deadline_monotonic_ns,
+            cancellation_id=cancellation.cancellation_id,
         )
+        try:
+            lease = self._scheduler.acquire(lease_request, cancellation)
+        except SchedulerRejected as exc:
+            error = exc.error
+            raise HttpSurfaceRefusal(
+                error.code, error.message, error.details.to_wire(), retryable=error.retryable,
+            ) from None
         primary_failed = False
         try:
-            epoch = next(
-                item.epoch
-                for item in lease.epochs
-                if item.resource_key == resource_key
-            )
+            epochs = {item.resource_key: item.epoch for item in lease.epochs}
             try:
                 return self._visual_capture.capture(
                     query,
@@ -336,7 +349,8 @@ class Phase1HttpApplicationService:
                     ),
                     principal_hash=principal_hash,
                     root=root,
-                    resource_epoch=epoch,
+                    resource_epoch=epochs[resource_key],
+                    desktop_epoch=epochs[desktop_key] if desktop_key is not None else None,
                     cancellation=cancellation,
                 )
             except VisualCaptureRequestError as exc:
@@ -442,7 +456,8 @@ class Phase1HttpApplicationService:
                     result,
                     principal_hash=principal_hash,
                     provider=self._visual_provider,
-                    authoritative=authoritative,
+                    # Display-only providers never filter out transient windows.
+                    authoritative=authoritative or (pid is None and self._visual_provider == "linux-hyprland"),
                     discovered_at=self._clock.wall_timestamp(),
                     absolute_deadline_monotonic_ns=(
                         absolute_deadline_monotonic_ns
@@ -632,6 +647,11 @@ class Phase1HttpApplicationService:
                 self._roots.require_live(item.root_id, principal_hash=principal_hash)
                 for item in roots
             ]
+            if self._visual_provider == "linux-hyprland":
+                # Acquire the lease for the actual requested output. Never let
+                # enumeration order or a hidden default choose another display.
+                selected = self._visual_adapter.capture_surface_identity(query.display_id)
+                records = [root for root in records if root.native_surface_identity == selected]
             candidates = sorted(
                 records,
                 key=lambda item: item.descriptor.kind != RootKind.DESKTOP,

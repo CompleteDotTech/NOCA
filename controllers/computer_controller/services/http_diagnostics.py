@@ -170,15 +170,16 @@ class Phase1DiagnosticsService:
             if isinstance(capabilities.keyboard_backend, UnsetType)
             else [capabilities.keyboard_backend]
         )
+        roots = [RootKind.DESKTOP, RootKind.DISPLAY, RootKind.WINDOW]
+        if self._visual_provider == "linux-hyprland":
+            roots = [RootKind.DISPLAY]
+            if len(capabilities.platform_details.get("scoped_display_ids", ())) >= 2:
+                roots.insert(0, RootKind.DESKTOP)
         return VisualCapabilitiesData(
             capture_backends=capture,
             input_pointer_backends=pointer,
             input_keyboard_backends=keyboard,
-            supported_capture_roots=[
-                RootKind.DESKTOP,
-                RootKind.DISPLAY,
-                RootKind.WINDOW,
-            ],
+            supported_capture_roots=roots,
             system_cursor_included_by_default=True,
             visual_state_ttl_ms=self._config.visual_state_ttl_ms,
             max_visual_states=self._config.visual_states_global,
@@ -255,13 +256,20 @@ class Phase1DiagnosticsService:
                 )
             )
         ).screen
-        backend = get_input_backend_status()
         authority = physical_input_authority.status()
-        selection_order = []
-        for names in backend["backend_selection_order"].values():
-            for name in names:
-                if name not in selection_order:
-                    selection_order.append(name)
+        if self._visual_provider == "linux-hyprland":
+            # Never probe XTest or PyAutoGUI on a scoped Wayland desktop.
+            selection_order = [
+                name for name in (capabilities.pointer_backend, capabilities.keyboard_backend)
+                if not isinstance(name, UnsetType)
+            ]
+        else:
+            backend = get_input_backend_status()
+            selection_order = []
+            for names in backend["backend_selection_order"].values():
+                for name in names:
+                    if name not in selection_order:
+                        selection_order.append(name)
         values: dict[str, object] = {
             "backend_selection_order": selection_order,
             "virtual_screen": geometry.virtual_screen_bounds_desktop_px,

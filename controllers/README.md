@@ -93,7 +93,7 @@ Use Python 3.12 to match source CI; controller dependencies require Python 3.11 
 
 | Service | Runtime requirements |
 | --- | --- |
-| Computer | Interactive desktop: X11 on Linux, Aqua with Screen Recording/Accessibility on macOS, or an interactive Windows desktop. Semantic access also needs the platform accessibility provider. |
+| Computer | Linux with X11 or [opt-in Hyprland on Wayland](computer_controller/docs/hyprland.md), Aqua with Screen Recording/Accessibility on macOS, or an interactive Windows desktop. Hyprland supports visual operations only. |
 | Browser | Compatible Chrome/Chromium, either launched by the service or reached through CDP. Headless mode is configurable. |
 | Terminal | Bash on Linux/macOS or PowerShell on Windows. No graphical desktop or browser is needed to run this service alone. |
 | All services | Server certificate/key, bearer-token file, and a client trust bundle covering the certificate. |
@@ -258,7 +258,7 @@ bundle runner also writes `logs/<controller>.pid`. macOS launchd output goes to
 | Source import failure | Correct virtual environment, dependencies, `controllers/` working directory, and `PYTHONPATH` |
 | Port already in use | Identify its listening process before restarting or terminating anything |
 | TLS/authentication error | Certificate/key paths, certificate SAN and client CA, token file, bearer header, computer scopes |
-| Linux desktop unavailable | Actual X11 session, readable authority file, session bus, native extensions and AT-SPI |
+| Linux desktop unavailable | On X11, check session authority, session bus, native extensions and AT-SPI. On Hyprland, check the [selected output, visible workspace and tools](computer_controller/docs/hyprland.md). |
 | macOS desktop unavailable | Screen Recording/Accessibility grants for the running executable and unlocked Aqua session |
 | Windows input refusal | Interactive session, DPI initialization, target integrity level, secure desktop restrictions |
 | Browser navigation fails | Host executable or CDP endpoint, browser configuration, launch/recovery logs |

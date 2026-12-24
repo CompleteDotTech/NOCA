@@ -34,7 +34,8 @@ mutation routes use the coordinator and scheduler path above.
 
 The authority uses one resource identity for the interactive desktop:
 
-- Linux: the actual current X11 `DISPLAY`.
+- Linux uses the current X11 `DISPLAY` by default. In [Hyprland mode](hyprland.md)
+  the `WAYLAND_DISPLAY` socket identifies the shared pointer and keyboard.
 - Windows: the current process's interactive Windows session ID.
 - macOS: `SECURITYSESSIONID`, or the current user ID when it is absent.
 
@@ -75,6 +76,7 @@ resource, even when two actions target different windows.
 | --- | --- |
 | Windows | `WindowsSendInputExecutor`, ordered Win32 `INPUT` records |
 | Linux/X11 | XTest pointer and keyboard operations on the current display |
+| Linux/Hyprland | [Virtual devices](../platforms/linux/wayland_devices.py) for pointer gestures and timed key holds, plus `wtype` for text, key presses and shortcuts |
 | macOS | `MacQuartzInputExecutor`, Quartz events posted to the HID event tap |
 
 The input module also contains generic sequence helpers and a PyAutoGUI backend.
@@ -114,7 +116,20 @@ use one ordered `INPUT` array; timing requirements split at explicit boundaries.
 Accepted-prefix accounting distinguishes a partial submission from a complete
 one. A Unicode text unit is not a persistent public key hold.
 
-Linux resolves keyboard input through the active X11 keymap and rejects
+Hyprland keeps the same virtual pointer for an entire drag or matching
+`mouse_down` and `mouse_up` actions in a batch. The input authority reserves
+release callbacks before presses. Interrupted gestures skip the follow-up
+capture while cleanup is pending. The release uses the original connection
+even if the display has disappeared. A broken connection is closed and the
+outcome remains uncertain.
+
+For [two-request holds](hyprland.md#release-an-input-in-a-later-http-request),
+the original worker keeps the same physical-input session. A mouse hold pauses
+inside one click. A key hold pauses inside one timed key action. The timeout
+includes waiting for the compositor to acknowledge the press. Cursor or focus
+rechecks run under that deadline. Only the worker can send the release event.
+
+The X11 adapter resolves keyboard input through the active X11 keymap and rejects
 unsupported text before the first event. Pointer coordinates are transformed to
 X11 root coordinates; scroll uses XTest buttons 4/5 and 6/7. Individual calls are
 synchronized, and failure after `fake_input` begins is uncertain.

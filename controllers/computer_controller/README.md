@@ -53,6 +53,9 @@ python -m computer_controller.scripts.generate_openapi --check
 
 ## Direct observation and input
 
+For [Hyprland](docs/hyprland.md), start with `GET /screenshot/` on the selected
+display. The window-based example below requires a window provider.
+
 Run with the credential environment from the deployment guide. This example uses
 a single unscoped token file and an already focused, writable application window:
 
@@ -96,9 +99,11 @@ idempotency, error handling, and the complete route table.
 
 ## Platform configuration
 
-- Linux requires a real X11 display and valid `DISPLAY`/`XAUTHORITY`. AT-SPI
+- Linux uses X11 by default with a valid `DISPLAY` and `XAUTHORITY`. AT-SPI
   semantic observation additionally needs session D-Bus, the accessibility bus,
   and PyGObject/AT-SPI bindings visible to this Python environment.
+- On Hyprland, [select permitted outputs and workspaces](docs/hyprland.md) to enable
+  visual capture and input in the current Wayland session.
 - macOS requires an unlocked Aqua session and Screen Recording/Accessibility
   grants for the interpreter or executable actually running the service.
 - Windows requires the interactive desktop. The entrypoint establishes DPI
@@ -106,7 +111,8 @@ idempotency, error handling, and the complete route table.
 
 | Platform | Visual capture and input | Semantic observations and actions |
 | --- | --- | --- |
-| Linux | [X11 adapter](docs/linux-visual-adapter.md) | [AT-SPI provider](docs/linux-atspi-semantic-provider.md) |
+| Linux with X11 | [X11 adapter](docs/linux-visual-adapter.md) | [AT-SPI provider](docs/linux-atspi-semantic-provider.md) |
+| Linux with Hyprland | [Wayland display adapter](docs/hyprland.md) | Unavailable |
 | Windows | [Win32/SendInput adapter](docs/windows-visual-adapter.md) | [UI Automation provider](docs/windows-uia-semantic-provider.md) |
 | macOS | [ScreenCaptureKit/Quartz adapter](docs/macos-visual-adapter.md) | [Accessibility provider](docs/macos-semantic-provider.md) |
 

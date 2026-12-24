@@ -158,6 +158,13 @@ def _utc_timestamp() -> str:
     )
 
 
+def hyprland_requested(env: Mapping[str, str]) -> bool:
+    # A partial scope must fail closed, even when XWayland set DISPLAY.
+    return any(name in env for name in (
+        "NOCA_HYPRLAND_OUTPUT", "NOCA_HYPRLAND_WORKSPACE", "NOCA_HYPRLAND_TARGETS",
+    ))
+
+
 def resolve_desktop_resource_key(
     *,
     platform_name: str | None = None,
@@ -169,6 +176,10 @@ def resolve_desktop_resource_key(
     effective_env = os.environ if env is None else env
 
     if system == "Linux":
+        if hyprland_requested(effective_env):
+            # All outputs share one pointer and keyboard.
+            socket = effective_env.get("WAYLAND_DISPLAY", "").strip()
+            return canonical_desktop_resource_key(f"wayland:{socket}") if socket else None
         display = effective_env.get("DISPLAY", "").strip()
         if not display:
             return None

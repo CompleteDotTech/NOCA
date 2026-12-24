@@ -191,6 +191,16 @@ class PhysicalInputAuthorityTests(unittest.TestCase):
             resolve_desktop_resource_key(platform_name="Plan9", env={})
         )
 
+    def test_hyprland_outputs_share_one_wayland_resource_even_with_xwayland(self):
+        env = {"DISPLAY": ":9", "NOCA_HYPRLAND_WORKSPACE": "4"}
+        self.assertIsNone(resolve_desktop_resource_key(platform_name="Linux", env=env))
+        for output in ("DP-1", "DP-2"):
+            env.update(WAYLAND_DISPLAY="wayland-1", NOCA_HYPRLAND_OUTPUT=output)
+            self.assertEqual(
+                resolve_desktop_resource_key(platform_name="Linux", env=env),
+                "desktop:wayland%3Awayland-1",
+            )
+
     def test_same_desktop_sequences_do_not_overlap(self):
         authority = PhysicalInputAuthority()
         active = 0
