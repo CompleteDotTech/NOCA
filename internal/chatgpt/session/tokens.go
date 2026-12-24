@@ -79,13 +79,13 @@ func (s *Store) exchange(ctx context.Context, clientID string, form url.Values) 
 		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	// A gateway may lose a replacement grant. An unexpected 2xx can
-	// likewise mean rotation succeeded without a usable token response.
-	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout ||
+	// A server error may occur after rotation, before the replacement grant
+	// reaches the caller. An unexpected 2xx can have the same outcome.
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout ||
 		(resp.StatusCode > http.StatusOK && resp.StatusCode < http.StatusMultipleChoices) {
 		return tokenResponse{}, &exchangeFailure{refreshUncertain, errTokenUncertain}
 	}
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests {
 		return tokenResponse{}, &exchangeFailure{refreshUnconsumed, ErrUnavailable}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, credentials.MaxBytes+1))

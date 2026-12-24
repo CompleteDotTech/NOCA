@@ -54,7 +54,10 @@ func TestAmbiguousResponseStopsRotation(t *testing.T) {
 	}{
 		{http.StatusCreated, rotatedJSON},
 		{http.StatusNoContent, ""},
+		{http.StatusRequestTimeout, ""},
+		{http.StatusInternalServerError, ""},
 		{http.StatusBadGateway, ""},
+		{http.StatusServiceUnavailable, ""},
 		{http.StatusGatewayTimeout, ""},
 	} {
 		t.Run(http.StatusText(tc.status), func(t *testing.T) {
@@ -83,7 +86,7 @@ func TestUnavailableRotationCanRecover(t *testing.T) {
 	var calls atomic.Int32
 	s, _ := tokenFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		if calls.Add(1) == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		}
 		_, _ = w.Write([]byte(rotatedJSON))

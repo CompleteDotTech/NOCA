@@ -81,7 +81,7 @@ func TestRefreshFailures(t *testing.T) {
 		{400, `{"error":"temporarily_unavailable"}`, ErrUnavailable, false},
 		{400, `{"error":"invalid_request","error_description":"private"}`, errTokenRejected, false},
 		{400, "private", errTokenRejected, false},
-		{503, "private", ErrUnavailable, false},
+		{429, "private", ErrUnavailable, false},
 		{200, `{"access_token":"new","refresh_token":"new-r","token_type":"bearer","expires_in":3600,"scope":"openid profile"}`, ErrPlanDisabled, false},
 	} {
 		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
