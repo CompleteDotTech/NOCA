@@ -11,4 +11,6 @@ The tool captures the same root or display, asks Jev about changed images and sk
 
 `jev_wait_download` accepts an observed download ID and its browser observation ID. The source must be a download click acknowledgement or a download list, status or progress record from the same browser session. It requires the normal browser approval and uses structured status without a Jev request. A status bound to the requested download includes its `download_id`. A `completed` status is a browser report and a reported path still needs appropriate verification.
 
+Prefer the controller ID returned by a download click. The browser watchdog can drop an active ID when a transfer ends, and the completed file can appear under a different ID. If a status lookup returns 404, the wait returns `unavailable`. Check the session and get a fresh `downloads` observation. Verify the intended download before relying on completion. A matching filename alone cannot establish that two IDs refer to the same transfer.
+
 Each wait takes one to five samples, separated by one to five seconds. Requests and inference can add time. Unknown responses and service failures stop the wait. Cancellation interrupts it. These short waits do not guarantee detection of transient states or completion of long downloads.

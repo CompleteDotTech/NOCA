@@ -238,8 +238,14 @@ def tools(ctx) -> list:
                 ctx.check_cancel()
             try:
                 response = await ctx.cancellable(sample_status())
-            except ServiceError:
-                return {"status": "unavailable", **source, "polls": index}
+            except ServiceError as error:
+                result = {"status": "unavailable", **source, "polls": index}
+                if error.code == "service_http_404" and ctx.clients.browser_session_id == session_id:
+                    result["guidance"] = (
+                        "Check the browser session and get a fresh downloads observation. "
+                        "Verify the intended download before relying on completion."
+                    )
+                return result
             ctx.check_cancel()
             if ctx.clients.browser_session_id != session_id:
                 return {"status": "unavailable", **source, "polls": index + 1}

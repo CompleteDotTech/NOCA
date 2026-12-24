@@ -265,6 +265,37 @@ async def test_download_status_uses_existing_session_and_no_jev():
 
 
 @run_async
+async def test_download_expired_id_stops_and_requests_fresh_observation():
+    ctx = context()
+    ctx.clients.browser.side_effect = [
+        {"session_id": "session", "result": {"id": "d1", "status": "in_progress"}},
+        ServiceError("service_http_404"),
+    ]
+    _, wait = tools(ctx)
+    result = await wait("obs-download", "d1")
+    assert result == {
+        "status": "unavailable", "source_observation_id": "obs-download", "polls": 1,
+        "guidance": "Check the browser session and get a fresh downloads observation. "
+                    "Verify the intended download before relying on completion.",
+    }
+    assert ctx.clients.browser.await_count == 2
+    ctx.clients.browser.assert_awaited_with("download_status", download_id="d1")
+    ctx.pause.assert_awaited_once()
+
+
+@run_async
+async def test_download_missing_id_before_first_sample_never_guesses_a_replacement():
+    ctx = context()
+    ctx.clients.browser.side_effect = ServiceError("service_http_404")
+    _, wait = tools(ctx)
+    result = await wait("obs-download", "d1")
+    assert result["status"] == "unavailable" and result["polls"] == 0
+    assert "fresh downloads" in result["guidance"] and "download_id" not in result
+    ctx.clients.browser.assert_awaited_once_with("download_status", download_id="d1")
+    ctx.pause.assert_not_awaited()
+
+
+@run_async
 async def test_download_unknown_failed_and_input_validation():
     ctx = context()
     _, wait = tools(ctx)
