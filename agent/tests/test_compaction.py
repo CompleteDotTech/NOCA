@@ -1,15 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from datetime import datetime, UTC, timedelta
+from unittest.mock import AsyncMock, patch
 from pydantic_ai.usage import RequestUsage
 
 from pydantic_ai.messages import BinaryContent, ModelRequest, ModelResponse, UserPromptPart, ToolCallPart, ToolReturnPart, TextPart, ModelMessagesTypeAdapter, ToolSearchReturnPart, ToolAvailabilityDeltaPart
 from noca_agent.compaction import ExecutorCompaction, IMAGE_PLACEHOLDER, MAX_IMAGE_BYTES, MAX_SUMMARY_FAILURES, SUMMARY_PREFIX, image_bytes, archive_lineage, as_plain_conversation, estimated_tokens, read_archive, referenced_archives
+from noca_agent.chatgpt_errors import ChatGPTPlanError
 from noca_agent.config import Limits, ModelSettings, ConfigurationError
 import test_executor as executor
 
@@ -288,6 +291,43 @@ class ExecutorCompactionTests(unittest.IsolatedAsyncioTestCase):
 
     run_step = executor.ExecutorTests.run_step
     finish = staticmethod(executor.ExecutorTests.finish)
+
+    async def test_chatgpt_bounds_encoded_history_without_enabling_summaries(self):
+        import httpx2
+        from noca_agent.executor import configured_model, execute_step
+
+        config = ModelSettings(model="gpt-6.1-sol", api="responses", chatgpt_plan=True,
+                               base_url="http://127.0.0.1:18427/p/test/v1")
+        self.settings.models["default"] = config
+        self.assertIsNone(self.settings.limits.compaction_threshold(config))
+        size = 6_600_000
+        messages = screenshot_history(3, size)
+        self.assertLess(image_bytes(messages), MAX_IMAGE_BYTES)
+        self.assertGreater(3 * (size // 3 * 4), 25 << 20)
+        lengths, events = [], []
+
+        def provider(request):
+            lengths.append(len(request.content))
+            output = {"type": "function_call", "name": "terminate", "namespace": "noca",
+                      "id": "fc1", "call_id": "finish", "status": "completed",
+                      "arguments": json.dumps({"status": "completed", "conclusion": "Read", "evidence": []})}
+            return httpx2.Response(200, json={"id": "r1", "object": "response", "created_at": 1,
+                                              "model": config.model, "status": "completed", "output": [output]})
+
+        async with configured_model(config, 60, transport=httpx2.MockTransport(provider)) as model:
+            result = await execute_step(step_id="s", instructions="Read", profile="computer_use",
+                                        settings=self.settings, clients=self.clients, workspace=self.root,
+                                        approval_required=lambda *_: False, model=model, history=messages,
+                                        audit=events.append)
+        self.assertEqual(result.status, 'completed', result.error)
+        self.assertEqual(len(lengths), 1)
+        self.assertLess(lengths[0], 25 << 20)
+        self.assertEqual(image_bytes(result.history), 2 * size)
+        self.assertIn(IMAGE_PLACEHOLDER, result.history[2].parts[1].content)
+        self.assertEqual(image_bytes(messages), 3 * size)
+        self.assertFalse(result.archives)
+        self.assertEqual([e["event"] for e in events if e["event"].startswith("context_")],
+                         ["context_images_pruned"])
 
     async def test_below_threshold_history_is_not_rewritten_or_summarized(self):
         self.settings.limits.context_compaction_fraction = .7
@@ -773,6 +813,73 @@ class ExecutorCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final.substeps, 10)
         self.assertEqual(len(self.requests), 9)
 
+    async def test_chatgpt_summary_interruption_stops_with_original_history(self):
+        self.compacting()
+        calls = []
+        inner = self.lineage_model(calls, turns=12)
+        def model(messages, info):
+            if 'Summarize the supplied older execution prefix' in (info.instructions or ''):
+                raise ChatGPTPlanError("chatgpt_consent_required")
+            return inner(messages, info)
+
+        result = await self.run_step(model)
+        self.assertEqual((result.status, result.error), ("interrupted", "chatgpt_consent_required"))
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(len(result.observations), len(calls))
+        self.assertEqual(len(result.history), 1 + len(calls) * 2)
+        self.assertFalse(list(self.root.rglob('context-*.json')))
+
+    async def test_chatgpt_oversize_summary_stops_without_another_request(self):
+        self.compacting()
+        attempts = []
+        def model(messages, info):
+            attempts.append(info.instructions)
+            raise ChatGPTPlanError("request_too_large")
+
+        messages = history()
+        result = await self.run_step(model, history=messages)
+        self.assertEqual((result.status, result.error), ("interrupted", "request_too_large"))
+        self.assertEqual(len(attempts), 1)
+        self.assertIn('Summarize the supplied older execution prefix', attempts[0])
+        self.assertFalse(list(self.root.rglob('context-*.json')))
+
+    async def test_cancel_during_summary_stops_before_prediction_and_discards_archive(self):
+        self.compacting()
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                cancel = asyncio.Event()
+                calls, events = [], []
+
+                async def model(messages, info):
+                    if 'Summarize the supplied older execution prefix' in (info.instructions or ''):
+                        calls.append('summary')
+                        cancel.set()  # A sibling hit a plan limit during this request.
+                        if fail:
+                            raise RuntimeError('summary unavailable')
+                        return ModelResponse(parts=[TextPart('Earlier state verified.')])
+                    calls.append('executor')
+                    return self.finish(messages)
+
+                result = await self.run_step(model, history=history(), cancel=cancel, audit=events.append)
+                self.assertEqual(calls, ['summary'])
+                self.assertEqual((result.status, result.error), ('interrupted', 'execution_interrupted'))
+                self.assertEqual(result.model_requests, 2)  # The parent reservation remains charged.
+                self.assertFalse(any(e['event'] == 'context_compacted' for e in events))
+                self.assertFalse(list(self.root.rglob('context-*.json')))
+
+    async def test_chatgpt_summary_shares_executor_budget_before_backoff(self):
+        self.compacting()
+
+        def model(messages, info):
+            raise ChatGPTPlanError('upstream_unavailable', retryable=True)
+
+        with patch('noca_agent.executor._RunHooks.pause', new=AsyncMock()) as pause:
+            result = await self.run_step(model, history=history(), request_budget=2)
+        pause.assert_not_awaited()
+        self.assertEqual((result.status, result.error), ('interrupted', 'upstream_unavailable'))
+        self.assertEqual(result.model_requests, 2)
+        self.assertFalse(list(self.root.rglob('context-*.json')))
+
     async def test_summary_failure_is_explicit_and_preserves_original_history(self):
         self.settings.limits.context_compaction_tokens = 20000
         calls = []
@@ -844,6 +951,45 @@ class RequestSizeCompactionTests(unittest.IsolatedAsyncioTestCase):
         # A token threshold the history never reaches, so only media size can trigger.
         self.compactor = ExecutorCompaction(10**6, Path(self.temp.name), summary,
                                             lambda name, **kw: self.events.append((name, kw)))
+
+    async def test_history_image_budget_also_applies_before_summarizing(self):
+        messages = screenshot_history(7, 100)
+        self.compactor.history_image_limit = 300
+        self.compactor.threshold = 20000
+        summaries = []
+        async def summary(prefix):
+            summaries.append(image_bytes(prefix))
+            return 'Older screenshots checked.'
+        self.compactor.summarize = summary
+        # Force a summary even after limiting media.
+        messages[2].parts[0].content = "x" * 80_000
+        result = await self.compactor.process(None, messages)
+        self.assertEqual(len(summaries), 1)
+        self.assertLessEqual(summaries[0], 300)
+        self.assertEqual(result[-2:], messages[-2:])
+        self.assertEqual(image_bytes(messages), 700)
+
+    async def test_media_only_limit_never_removes_latest_exchange(self):
+        messages = screenshot_history(3, 100)
+        self.compactor.history_image_limit = 50
+        self.compactor.threshold = None
+        result = await self.compactor.process(None, messages)
+        self.assertEqual(image_bytes(result), 100)
+        self.assertEqual(result[-2:], messages[-2:])
+        self.assertEqual(len(result), len(messages))
+
+    async def test_document_still_counts_toward_the_history_budget_after_pruning(self):
+        messages = screenshot_history(3, 100)
+        document = BinaryContent(b'd' * 100, media_type='application/pdf')
+        messages[2].parts[1].content = ['Document:', document]
+        self.compactor.history_image_limit = 200
+        self.compactor.threshold = None
+        result = await self.compactor.process(None, messages)
+        self.assertEqual(image_bytes(result), 200)
+        self.assertEqual(result[2].parts[1].content, ['Document:', document])
+        self.assertIn(IMAGE_PLACEHOLDER, result[4].parts[1].content)
+        self.assertEqual(result[-2:], messages[-2:])
+        self.assertEqual(image_bytes(messages), 300)
 
     async def test_large_screenshots_trigger_compaction_below_the_token_threshold(self):
         messages = screenshot_history(17, 1_500_000)

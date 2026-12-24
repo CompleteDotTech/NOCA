@@ -15,9 +15,11 @@ from uuid import uuid4
 from openai import APIConnectionError
 from pydantic import BaseModel, SecretStr
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.usage import RequestUsage
+
+from .chatgpt_errors import ChatGPTPlanError
 
 
 # Provider statuses that describe a temporary condition, not a rejected request.
@@ -32,6 +34,8 @@ CONTENT_FILTER_RETRIES = 2
 
 
 def transient_model_error(error: Exception) -> bool:
+    if isinstance(error, ChatGPTPlanError):
+        return error.retryable
     if isinstance(error, ModelHTTPError):
         return error.status_code in RETRYABLE_STATUS
     return isinstance(error, (ModelAPIError, APIConnectionError, TimeoutError))
@@ -121,14 +125,27 @@ def redact(value, secrets=()):
 
 
 class AuditHooks(Hooks):
-    def __init__(self, audit=None, on_request=None, retry: ModelRetryPolicy | None = None, pause=None):
+    def __init__(self, audit=None, on_request=None, retry: ModelRetryPolicy | None = None, pause=None,
+                 *, budget: "AuditHooks | None" = None):
         super().__init__()
         self.audit = audit
         self.audit_request = on_request
         self.retry_policy = retry
         self._pause = pause
+        self._budget = budget
+        self.retry_available = None
+        self.limit: int | None = None
+        self.requests = 0
         self.turn = 0
         self.request_id = None
+
+    def has_request_budget(self):
+        return self.limit is None or self.requests < self.limit
+
+    def has_retry_budget(self):
+        """Vision and summary calls share their executor's local and task limits."""
+        budget = self._budget if self._budget is not None else self
+        return budget.has_request_budget() and (budget.retry_available is None or budget.retry_available())
 
     async def pause(self, seconds):
         """Wait before a retry; callers can supply cancellation-aware waiting."""
@@ -225,11 +242,22 @@ class _RetryModel(WrapperModel):
                 delay = self.hooks.retry_policy.delay(error, retry, time.monotonic() - started)
                 if delay is None:
                     raise
+                # Skip a futile wait. Other executors can still use the shared
+                # task budget during backoff, so reserve only after the wait.
+                if isinstance(error, ChatGPTPlanError) and not self.hooks.has_retry_budget():
+                    raise
                 self.hooks.emit("model_error", error=type(error).__name__)
+                await self.hooks.pause(delay)
+                try:
+                    self.hooks.reserve_retry()
+                except UsageLimitExceeded:
+                    # A failed reservation must not turn a plan interruption into
+                    # an executor failure that triggers a new planning request.
+                    if isinstance(error, ChatGPTPlanError):
+                        raise error from None
+                    raise
                 self.hooks.emit("model_retry", attempt=retry + 1, error=type(error).__name__,
                                 status=getattr(error, "status_code", None), delay_seconds=round(delay, 2))
-                await self.hooks.pause(delay)
-                self.hooks.reserve_retry()
                 continue
             if (response.finish_reason == "content_filter"
                     and self.hooks.retry_policy.retry_filtered(retry + 1, filtered + 1, time.monotonic() - started)):

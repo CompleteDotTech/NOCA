@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Managed human interaction through the real SDK and transactional store."""
+import asyncio
 import json
 import sqlite3
 from dataclasses import replace
@@ -10,9 +11,11 @@ import tempfile
 import unittest
 
 import httpx2
+from pydantic import SecretStr
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 
+from noca_agent.chatgpt_errors import ChatGPTPlanError
 from noca_agent.clients import ServiceClients
 from noca_agent.config import load_settings
 from noca_agent.orchestrator import Orchestrator, _settle_operations, control_task
@@ -480,6 +483,307 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         model.stream = True
         final = await self.invoke(resume=True, approve=True)
         self.assertEqual(final["status"], "succeeded", final["final"])
+
+    def use_chatgpt_plan(self):
+        model = self.settings.models["default"]
+        model.api, model.chatgpt_plan = "responses", True
+        model.base_url = "http://127.0.0.1:18427/p/profile/v1"
+        return model
+
+    async def test_chatgpt_planning_and_assessment_pause_without_repeating_work(self):
+        self.use_chatgpt_plan()
+        original = self.planning
+        failures = iter(["chatgpt_login_required", None, "chatgpt_consent_required", None])
+        async def planner(messages, info):
+            if error := next(failures):
+                raise ChatGPTPlanError(error)
+            return await original(messages, info)
+
+        self.planning = planner
+        first = await self.invoke(approve=True)
+        self.assertEqual(first["status"], "paused")
+        self.assertEqual(first["checkpoint"]["chatgpt_error"], "chatgpt_login_required")
+        self.assertEqual(first["used_requests"], 1)
+        self.assertFalse(self.actions)
+        second = await self.invoke(resume=True, approve=True)
+        self.assertEqual(second["status"], "paused")
+        self.assertEqual(second["checkpoint"]["chatgpt_error"], "chatgpt_consent_required")
+        self.assertEqual(second["steps"][0]["status"], "completed")
+        final = await self.invoke(resume=True, approve=True)
+        self.assertEqual(final["status"], "succeeded", final["final"])
+        self.assertNotIn("chatgpt_error", final["checkpoint"])
+        self.assertEqual(final["used_requests"], 6)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_chatgpt_limit_after_approval_preserves_history_across_restarts(self):
+        config = self.use_chatgpt_plan()
+        first = await self.invoke()
+        self.answer(first, {"decision": "approve"})
+        original_url = config.base_url
+        config.base_url = original_url.replace("profile", "other")
+        with self.assertRaisesRegex(StoreError, "configuration_changed"):
+            await self.invoke(resume=True)
+        config.base_url = original_url
+        config.chatgpt_plan = False
+        with self.assertRaisesRegex(StoreError, "configuration_changed"):
+            await self.invoke(resume=True)
+        self.assertFalse(self.actions)
+        self.assertEqual(self.store.read_task("t")["requests"][0]["status"], "answered")
+
+        config.chatgpt_plan = True
+        config.api_key = SecretStr("rotated-local-bearer")
+        original = self.executing
+        quota = "subscription_sharing_usage_limit_exceeded"
+        async def blocked(messages, info):
+            raise ChatGPTPlanError(quota)
+
+        self.executing = blocked
+        paused = await self.invoke(resume=True)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["checkpoint"]["chatgpt_error"], quota)
+        self.assertTrue(paused["checkpoint"]["target"])
+        self.assertFalse(paused["checkpoint"]["in_flight"])
+        self.assertEqual(paused["requests"][0]["status"], "consumed")
+        self.assertEqual(paused["used_requests"], 3)
+        self.assertEqual(len(paused["steps"][0]["observations"]), 1)
+        self.assertEqual(self.actions, ["echo verified"])
+        self.executing = original
+        final = await self.invoke(resume=True)
+        self.assertEqual(final["status"], "succeeded", final["final"])
+        self.assertEqual(final["checkpoint"]["attempted"], 1)
+        self.assertEqual(final["used_requests"], 5)
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_chatgpt_pause_without_target_snapshot_requires_review_before_assessment(self):
+        await self._check_missing_assessment_snapshot()
+
+    async def test_concurrent_pause_preserves_chatgpt_recovery(self):
+        await self._check_missing_assessment_snapshot(pause=True)
+
+    async def test_cancelled_snapshot_preserves_chatgpt_recovery(self):
+        await self._check_missing_assessment_snapshot(cancel=True)
+
+    async def _check_missing_assessment_snapshot(self, *, pause=False, cancel=False):
+        self.use_chatgpt_plan()
+        original = self.planning
+        async def blocked_assessment(messages, info):
+            if self.actions:
+                if pause:
+                    self.store.queue_control("t", "pause", "pause")
+                self.unavailable = True
+                raise ChatGPTPlanError("chatgpt_login_required")
+            return await original(messages, info)
+
+        self.planning = blocked_assessment
+        if cancel:
+            from unittest.mock import patch
+            with patch.object(Orchestrator, "_target_state", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.invoke(approve=True)
+            paused = self.store.read_task("t")
+            self.assertEqual(paused["status"], "interrupted")
+        else:
+            paused = await self.invoke(approve=True)
+            self.assertEqual(paused["status"], "paused")
+        if pause:
+            self.assertEqual(paused["requests"][0]["status"], "applied")
+        self.assertEqual(paused["checkpoint"]["chatgpt_error"], "chatgpt_login_required")
+        self.assertEqual(paused["steps"][0]["status"], "completed")
+        self.assertEqual(paused["checkpoint"]["target"], {})
+        self.planning, self.unavailable, self.cwd = original, False, "/changed"
+        resumed = await self.invoke(resume=True, approve=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_snapshot_unavailable")
+        self.assertNotIn("chatgpt_error", resumed["checkpoint"])
+        self.assertTrue(resumed["checkpoint"]["require_reapproval"])
+        self.assertEqual(resumed["used_requests"], paused["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_replan_after_chatgpt_pause_keeps_revalidation_across_retries(self):
+        self.use_chatgpt_plan()
+        original = self.planning
+        async def blocked_assessment(messages, info):
+            if self.actions:
+                raise ChatGPTPlanError("chatgpt_login_required")
+            return await original(messages, info)
+
+        self.planning = blocked_assessment
+        paused = await self.invoke(approve=True)
+        self.assertEqual(paused["status"], "paused")
+        self.planning, self.unavailable = original, True
+        self.store.queue_control("t", "replan", "replan", {"message": "Verify release A"})
+        with self.assertRaisesRegex(StoreError, "target_revalidation_failed"):
+            await self.invoke(resume=True, approve=True)
+        saved = self.store.read_task("t")
+        self.assertTrue(saved["checkpoint"]["needs_plan"])
+        self.assertEqual(saved["checkpoint"]["chatgpt_error"], "chatgpt_login_required")
+        self.unavailable, self.cwd = False, "/changed"
+        resumed = await self.invoke(resume=True, approve=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
+        self.assertFalse(resumed["checkpoint"]["approve_tools"])
+        self.assertIn("Verify release A", resumed["checkpoint"]["requirements"])
+        self.assertEqual(resumed["used_requests"], paused["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def _pause_with_sibling_approval(self):
+        self.use_chatgpt_plan()
+        self.plans[0]["steps"].append({"id": "b", "description": "Check website",
+                                       "profile": "browser_use", "dependencies": []})
+        observed, proposed = asyncio.Event(), asyncio.Event()
+
+        def approve_browser(tool, args):
+            if tool == "browser":
+                proposed.set()
+                return True
+            return False
+
+        async def interrupted(messages, info):
+            if "browser" in {t.name for t in info.function_tools}:
+                await observed.wait()
+                return ModelResponse(parts=[ToolCallPart("browser", {
+                    "command": "navigate", "url": "https://example.com"}, "navigate")])
+            if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                observed.set()
+                await proposed.wait()
+                raise ChatGPTPlanError("chatgpt_login_required")
+            return await self.executing(messages, info)
+
+        async with ServiceClients(self.settings, transport=httpx2.MockTransport(self.service)) as clients:
+            runner = Orchestrator(self.settings, self.store, clients, approval_required=approve_browser,
+                                  planner_model=FunctionModel(self.planning), executor_model=FunctionModel(interrupted))
+            paused = await asyncio.wait_for(runner.run("t", "Verify release", "parallel"), timeout=5)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(self.actions, ["echo verified"])
+        return paused
+
+    async def test_sibling_approval_cannot_confirm_stale_chatgpt_step_observations(self):
+        paused = await self._pause_with_sibling_approval()
+        old = self.answer(paused, {"decision": "approve"})
+        self.cwd = "/changed"
+        resumed = await self.invoke(resume=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
+        self.assertEqual(next(r["status"] for r in resumed["requests"] if r["id"] == old), "superseded")
+        self.assertEqual(resumed["used_requests"], paused["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def _renew_browser_approval(self):
+        from unittest.mock import patch
+
+        paused = await self._pause_with_sibling_approval()
+        old = self.answer(paused, {"decision": "approve"})
+        fresh = {**paused["checkpoint"]["target"], "browser_use": "changed-browser"}
+        with patch.object(Orchestrator, "_target_state", return_value=fresh):
+            renewed = await self.invoke(resume=True)
+        self.assertEqual(renewed["status"], "awaiting_input")
+        self.assertIsNone(renewed["checkpoint"]["recovery"])
+        self.assertNotIn("chatgpt_error", renewed["checkpoint"])
+        self.assertEqual(renewed["checkpoint"]["target"], fresh)
+        self.assertEqual(next(r["status"] for r in renewed["requests"] if r["id"] == old), "superseded")
+        self.assertTrue(any(r["status"] == "pending" and r["payload"].get("approvals") for r in renewed["requests"]))
+        self.assertEqual(renewed["used_requests"], paused["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+        return renewed
+
+    async def test_chatgpt_pause_renews_approval_when_only_its_target_changed(self):
+        await self._renew_browser_approval()
+
+    async def test_renewed_approval_rechecks_chatgpt_sibling_after_target_read_failure(self):
+        from unittest.mock import patch
+
+        renewed = await self._renew_browser_approval()
+        old = self.answer(renewed, {"decision": "approve"})
+        self.unavailable = True
+        with self.assertRaisesRegex(StoreError, "target_revalidation_failed"):
+            await self.invoke(resume=True)
+        self.unavailable = False
+        fresh = {**renewed["checkpoint"]["target"], "terminal_use": "changed-terminal"}
+        with patch.object(Orchestrator, "_target_state", return_value=fresh):
+            resumed = await self.invoke(resume=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
+        self.assertEqual(next(r["status"] for r in resumed["requests"] if r["id"] == old), "superseded")
+        self.assertEqual(resumed["used_requests"], renewed["used_requests"])
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_replan_after_renewal_rechecks_chatgpt_sibling_target(self):
+        from unittest.mock import patch
+
+        renewed = await self._renew_browser_approval()
+        self.store.queue_control("t", "replan", "replan", {"message": "Verify release B"})
+        fresh = {**renewed["checkpoint"]["target"], "terminal_use": "changed-terminal"}
+        with patch.object(Orchestrator, "_target_state", return_value=fresh):
+            resumed = await self.invoke(resume=True)
+        self.assertEqual(resumed["status"], "awaiting_input")
+        self.assertEqual(resumed["checkpoint"]["recovery"]["reason"], "target_changed")
+        self.assertIn("Verify release B", resumed["checkpoint"]["requirements"])
+        self.assertEqual(resumed["used_requests"], renewed["used_requests"])
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(self.actions, ["echo verified"])
+
+    async def test_stop_during_chatgpt_pause_takes_precedence(self):
+        self.use_chatgpt_plan()
+        self.snapshot_control = "stop"
+        async def blocked(messages, info):
+            raise ChatGPTPlanError("stream_interrupted")
+
+        self.executing = blocked
+        final = await self.invoke(approve=True)
+        self.assertEqual(final["status"], "stopped")
+        self.assertNotIn("chatgpt_error", final["checkpoint"])
+        self.assertEqual(final["requests"][0]["status"], "applied")
+        self.assertEqual(final["used_requests"], 2)
+        self.assertFalse(self.actions)
+
+    async def test_stop_after_chatgpt_pause_clears_only_active_error(self):
+        self.use_chatgpt_plan()
+
+        async def blocked(messages, info):
+            raise ChatGPTPlanError("stream_interrupted")
+
+        self.executing = blocked
+        paused = await self.invoke(approve=True)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["checkpoint"]["chatgpt_error"], "stream_interrupted")
+        await control_task(self.store, "t", "stop", settings=self.settings)
+        final = self.store.read_task("t")
+        self.assertEqual(final["status"], "stopped")
+        expected = dict(paused["checkpoint"])
+        del expected["chatgpt_error"]
+        self.assertEqual(final["checkpoint"], expected)
+        self.assertEqual(final["used_requests"], paused["used_requests"])
+        self.assertTrue(any(event["data"].get("checkpoint", {}).get("chatgpt_error") == "stream_interrupted"
+                            for event in self.store.events("t")))
+
+    async def test_chatgpt_pause_settles_background_command_before_checkpoint(self):
+        self.use_chatgpt_plan()
+        original = self.service
+        operations = []
+        async def service(request):
+            if request.url.path == "/command/execute-async":
+                return httpx2.Response(200, json={"operation_id": "op"})
+            if request.url.path == "/operation/op":
+                operations.append(request.method)
+                return httpx2.Response(200, json={"status": "completed" if len(operations) == 3 else "running",
+                                                 "result": {"return_code": 0}})
+            return await original(request)
+
+        async def execute(messages, info):
+            if any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                raise ChatGPTPlanError("response_incomplete")
+            return ModelResponse(parts=[ToolCallPart("terminal", {
+                "command": "run_async", "shell_command": "echo background"}, "start")])
+
+        self.service, self.executing = service, execute
+        paused = await self.invoke(approve=True)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(operations, ["GET", "DELETE", "GET"])
+        self.assertEqual(paused["used_requests"], 3)
+        step = paused["steps"][0]
+        self.assertFalse(step["operation_ids"])
+        self.assertEqual(step["observations"][-1]["result"]["state"]["status"], "completed")
 
     async def test_streaming_chat_requires_same_mode_to_resume(self):
         model = self.settings.models["default"]

@@ -86,6 +86,7 @@ The agent is a Python package in [`agent/`](agent/), built on [Pydantic AI](http
 - **Tool access:** connect tools from [MCP servers](agent/docs/guides/mcp.md), or send direct controller requests without a model in [Lite mode](agent/docs/guides/lite.md).
 
 To run the agent on its own, follow the [agent README](agent/README.md).
+This fork also supports [signing in with ChatGPT on a rootless Podman host](docs/chatgpt-podman.md).
 
 ## Example experiments
 

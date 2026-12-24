@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Local amd64 pilot only. The build context contains the fork wheel and
+# agent/uv.lock. Require the dependency set from the signed v0.0.1 base.
+FROM ghcr.io/nvidia/noca@sha256:3f37f76646f58482aa8fe30f314cf8a1c969560223164b2560bea908d1f80bdb
+USER root
+COPY uv.lock noca_agent-*.whl /tmp/noca-pilot/
+RUN cd /tmp/noca-pilot \
+    && echo '301b7170dd5f65ca6f7b282e3a480772026e8107fbfe6d81e7c8590b8b651efb  uv.lock' | sha256sum -c - \
+    && python3 -m pip install --break-system-packages --disable-pip-version-check \
+        --no-cache-dir --force-reinstall --no-index --no-deps noca_agent-*.whl \
+    && rm -f uv.lock noca_agent-*.whl
+USER agent
+ARG REVISION=local
+LABEL org.opencontainers.image.title="NOCA ChatGPT local agent" \
+      org.opencontainers.image.source="https://github.com/CompleteDotTech/NOCA" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.version="local"

@@ -1,6 +1,7 @@
 # Binaries
 /noca
 /noca-cli
+/noca-chatgpt
 *.exe
 *.exe~
 *.dll

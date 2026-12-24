@@ -470,6 +470,103 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.model_requests, 1)
                 self.assertNotIn("private-secret", json.dumps(asdict(result)))
 
+    async def check_relay_failure(self, respond, expected, attempts):
+        config = self.settings.model_for("planner")
+        config.api = "responses"
+        config.base_url = "http://127.0.0.1:18427/p/profile/v1"
+        requests, reservations, events = [], [], []
+
+        def relay(request):
+            requests.append(request.url.path)
+            return respond(request)
+
+        async with configured_model(config, 30, transport=httpx2.MockTransport(relay)) as model:
+            with patch("noca_agent.audit.asyncio.sleep", new=AsyncMock()):
+                result = await create_plan("verify", settings=self.settings, model=model,
+                    request_budget=4, on_request=lambda: reservations.append(1), audit=events.append)
+        self.assertEqual(result.error, expected)
+        self.assertEqual(requests, ["/p/profile/v1/responses"] * attempts)
+        self.assertEqual(result.model_requests, attempts)
+        self.assertEqual(len(reservations), attempts)
+        self.assertNotIn("private-secret", str((result, events)))
+
+    async def test_chatgpt_relay_errors_precede_provider_retries_and_charge_each_attempt(self):
+        quota = "subscription_sharing_usage_limit_exceeded"
+        temporary = "subscription_sharing_usage_unavailable"
+        for opted_in, status, code, retries, expected, attempts in (
+            (True, 429, quota, 2, quota, 1),
+            (True, 401, "chatgpt_login_required", 2, "chatgpt_login_required", 1),
+            (True, 403, "chatgpt_consent_required", 0, "chatgpt_consent_required", 1),
+            (True, 502, "stream_interrupted", 2, "stream_interrupted", 1),
+            (True, 503, temporary, 2, temporary, 3),
+            (True, 401, "private-secret", 2, "chatgpt_relay_error", 1),
+            (False, 429, quota, 1, "model_http_429", 2),
+        ):
+            with self.subTest(status=status, code=code, opted_in=opted_in):
+                self.settings.model_for("planner").chatgpt_plan = opted_in
+                self.settings.limits.model_retries = retries
+
+                def respond(request):
+                    return httpx2.Response(status, json={"error": {"type": "chatgpt_plan_error",
+                        "message": "private-secret", "code": code, "param": "private-secret"}})
+
+                await self.check_relay_failure(respond, expected, attempts)
+
+    async def test_chatgpt_retries_only_transport_failures_before_dispatch(self):
+        self.settings.model_for("planner").chatgpt_plan = True
+        self.settings.limits.model_retries = 1
+
+        class InterruptedReply(httpx2.AsyncByteStream):
+            def __init__(self, error):
+                self.error = error
+
+            async def __aiter__(self):
+                # The relay already finished inference before sending this JSON.
+                yield b'{"object":"response","status":"completed","output":['
+                raise self.error
+
+        for failure, attempts in (
+            (httpx2.ConnectError, 2),
+            (httpx2.ConnectTimeout, 2),
+            (httpx2.PoolTimeout, 2),
+            (httpx2.WriteTimeout, 1),
+            (httpx2.ReadError, 1),
+            (httpx2.ReadTimeout, 1),
+        ):
+            with self.subTest(failure=failure.__name__):
+                def respond(request):
+                    error = failure("private-secret", request=request)
+                    if isinstance(error, (httpx2.ReadError, httpx2.ReadTimeout)):
+                        return httpx2.Response(200, headers={"Content-Type": "application/json"},
+                                               stream=InterruptedReply(error))
+                    raise error
+
+                await self.check_relay_failure(respond, "chatgpt_relay_error", attempts)
+
+    async def test_chatgpt_retry_after_respects_retry_window(self):
+        config = self.settings.model_for("planner")
+        config.api, config.chatgpt_plan = "responses", True
+        config.base_url = "http://127.0.0.1:18427/p/profile/v1"
+        self.settings.limits.model_retries = 1
+        self.settings.limits.model_retry_seconds = 120
+        temporary = "subscription_sharing_usage_unavailable"
+        for delay, expected in (("180", None), ("20", 20), ("2.5", 2), ("2147483648", 2)):
+            with self.subTest(delay=delay):
+                def relay(request):
+                    return httpx2.Response(503, headers={"Retry-After": delay},
+                        json={"error": {"type": "chatgpt_plan_error", "code": temporary}})
+                async with configured_model(config, 30, transport=httpx2.MockTransport(relay)) as model:
+                    with patch("noca_agent.audit.asyncio.sleep", new=AsyncMock()) as sleep, \
+                            patch("noca_agent.audit.random.uniform", return_value=1):
+                        result = await create_plan("verify", settings=self.settings, model=model, request_budget=2)
+                self.assertEqual(result.error, temporary)
+                if expected is None:
+                    sleep.assert_not_awaited()
+                    self.assertEqual(result.model_requests, 1)
+                else:
+                    sleep.assert_awaited_once_with(expected)
+                    self.assertEqual(result.model_requests, 2)
+
     async def test_second_correction_can_recover_recorded_malformed_arguments(self):
         malformed = unrepairable_leak()
         calls, reservations = [], []

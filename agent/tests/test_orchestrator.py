@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -13,6 +14,7 @@ from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart, Us
 from pydantic_ai import RunUsage
 from pydantic_ai.models.function import FunctionModel
 
+from noca_agent.chatgpt_errors import ChatGPTPlanError
 from noca_agent.clients import ServiceClients
 from noca_agent.config import MCPServerSettings, load_settings
 from noca_agent.orchestrator import Orchestrator
@@ -959,6 +961,78 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["status"], "succeeded", final["final"])
         self.assertEqual(final["checkpoint"]["attempted"], 2)
 
+    async def test_parallel_chatgpt_pause_preserves_and_revalidates_sibling_approval(self):
+        self.plans = [{"steps": [step("a"), step("b", profile="browser_use")]}]
+        proposed = asyncio.Event()
+        original = self.executing
+        def approve_terminal(tool, args):
+            if tool == "terminal":
+                proposed.set()
+                return True
+            return False
+
+        async def interrupted(messages, info):
+            if "browser" in {t.name for t in info.function_tools}:
+                await proposed.wait()
+                raise ChatGPTPlanError("subscription_sharing_usage_limit_exceeded")
+            return await original(messages, info)
+
+        self.executing = interrupted
+        paused = await self.run_task("parallel", approval_required=approve_terminal)
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["checkpoint"]["chatgpt_error"], "subscription_sharing_usage_limit_exceeded")
+        self.assertEqual([r["status"] for r in paused["steps"]], ["awaiting_input", "interrupted"])
+        self.assertFalse(any(r["observations"] for r in paused["steps"]))
+        request = paused["requests"][0]
+        self.assertEqual(request["status"], "pending")
+        self.store.respond("t", request["id"], {"decision": "approve"})
+
+        async def resume():
+            runner = Orchestrator(self.settings, self.store, self.clients, approval_required=approve_terminal,
+                                  planner_model=FunctionModel(self.planning), executor_model=FunctionModel(original))
+            return await runner.resume("t")
+
+        self.cwd = "/changed"
+        renewed = await resume()
+        self.assertEqual(renewed["status"], "awaiting_input")
+        self.assertEqual([r["status"] for r in renewed["requests"]], ["superseded", "pending"])
+        self.assertFalse(any(r["observations"] for r in renewed["steps"]))
+        self.store.respond("t", renewed["requests"][-1]["id"], {"decision": "approve"})
+        final = await resume()
+        self.assertEqual(final["status"], "succeeded", final["final"])
+        self.assertEqual(final["checkpoint"]["attempted"], 2)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual([len(s["observations"]) for s in final["steps"]], [1, 1])
+
+    async def test_parallel_chatgpt_pause_cannot_skip_reconciliation_of_uncertain_action(self):
+        self.plans = [{"steps": [step("a"), step("b", profile="browser_use"), step("later", ["a", "b"])]}]
+        dispatched = asyncio.Event()
+        def service(request):
+            if request.url.path == "/command/execute":
+                dispatched.set()
+                raise httpx2.ReadTimeout("command outcome unknown", request=request)
+            return httpx2.Response(200, json={"working_directory": self.cwd})
+
+        original = self.executing
+        async def interrupted(messages, info):
+            if "browser" in {t.name for t in info.function_tools}:
+                await dispatched.wait()
+                raise ChatGPTPlanError("stream_interrupted")
+            return await original(messages, info)
+
+        self.executing = interrupted
+        async with ServiceClients(self.settings, transport=httpx2.MockTransport(service)) as self.clients:
+            paused = await self.run_task("parallel")
+            self.assertEqual(paused["status"], "paused")
+            self.assertEqual(paused["steps"][0]["uncertain_call_id"], "action-a")
+            runner = Orchestrator(self.settings, self.store, self.clients, approval_required=lambda *args: False,
+                                  planner_model=FunctionModel(self.planning), executor_model=FunctionModel(original))
+            state = await runner.resume("t")
+        self.assertEqual(state["status"], "awaiting_input")
+        self.assertEqual(state["checkpoint"]["recovery"]["steps"], ["a"])
+        self.assertEqual(state["used_requests"], paused["used_requests"])
+        self.assertEqual(self.executed, ["a"])
+
     async def test_completed_parallel_step_is_durable_while_sibling_still_runs(self):
         self.plans = [{"steps": [step("a"), step("b", profile="browser_use")]}]
         release = asyncio.Event()
@@ -1062,6 +1136,28 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt[1], "Evidence screenshot a/o1:")
         self.assertEqual(prompt[2].data, b"png")
         self.assertEqual(_prompt("q", {"k": 1}), prompt[0])
+
+    async def test_chatgpt_assessor_prioritizes_newest_capture_before_count_and_byte_limits(self):
+        from types import SimpleNamespace
+        from noca_agent.planner import Plan, _prompt
+
+        runner = Orchestrator(self.settings, self.store, self.clients, approval_required=lambda *args: False)
+        # A valid forward dependency puts the latest step first in the plan.
+        runner.plan = Plan.model_validate({"steps": [step("verify", ["setup"]), step("setup")]})
+        runner.results = {}
+        for name, when in (("verify", 200), ("setup", 100)):
+            path = self.root / (name + ".png")
+            path.write_bytes(name.encode())
+            os.utime(path, (when, when))
+            runner.results[name] = SimpleNamespace(output=None, observations=[
+                Observation("view", "computer", name, {}, [str(path)])])
+
+        self.assertEqual(runner._evidence_images(limit=1)[0][0], "setup/view")
+        self.settings.models["default"].chatgpt_plan = True
+        self.assertEqual(runner._evidence_images(limit=1)[0][0], "verify/view")
+        prompt = _prompt("Check", {}, runner._evidence_images(), image_limit=6)
+        self.assertIn("setup/view omitted", prompt[1])
+        self.assertEqual(prompt[-1].data, b"verify")
 
     async def test_assessor_receives_jpeg_and_gif_with_their_original_media_types(self):
         from types import SimpleNamespace

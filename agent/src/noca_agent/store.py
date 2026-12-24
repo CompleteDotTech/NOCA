@@ -534,6 +534,16 @@ class Store:
                 "model_requests": 1, "step_id": step_id, "substep": substep})
             return substep
 
+    def pending_controls(self, task_id: str) -> list[dict]:
+        """Poll during model backoff without reloading every result and inspecting its artifacts."""
+        with self._connection() as db:
+            self._task(db, task_id)
+            rows = db.execute(
+                "SELECT * FROM requests WHERE task_id=? AND kind!='input' AND status='pending' ORDER BY rowid",
+                (task_id,),
+            )
+            return [self._request_data(row) for row in rows]
+
     def queue_control(self, task_id: str, request_id: str, kind: str, payload: dict | None = None):
         if kind not in ("pause", "stop", "replan") or not request_id.strip():
             raise ValueError("Valid control kind and request ID required")
