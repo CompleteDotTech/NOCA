@@ -11,6 +11,7 @@ from typing import Iterable
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 
 
 TOKEN_FILE_ENV = "NOCA_SERVICE_AUTH_TOKEN_FILE"
@@ -58,7 +59,8 @@ def _matches_any(candidate: str, tokens: Iterable[str]) -> bool:
 
 
 async def require_service_auth(request: Request, call_next):
-    if _public_docs_enabled() and request.url.path in DOCS_PATHS:
+    # Match the path Starlette routes. The URL built from Host can parse differently.
+    if _public_docs_enabled() and get_route_path(request.scope) in DOCS_PATHS:
         return await call_next(request)
 
     tokens = _load_tokens()

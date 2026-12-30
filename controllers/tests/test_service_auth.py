@@ -1,5 +1,7 @@
 import os
 import hashlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +61,54 @@ class ServiceAuthTests(unittest.TestCase):
             self.assertEqual(client.get("/docs").status_code, 200)
             self.assertEqual(client.get("/openapi.json").status_code, 200)
             self.assertEqual(client.get("/health").status_code, 503)
+
+    def test_docs_exemption_matches_routes_under_a_root_path(self):
+        with patch.dict(os.environ, {}, clear=True):
+            client = TestClient(auth_test_app(), root_path="/controller")
+            self.assertEqual(client.get("/controller/docs").status_code, 200)
+            self.assertEqual(client.get("/controller/health").status_code, 503)
+
+    def test_host_header_cannot_make_controller_operations_public(self):
+        # Run the real applications separately because they use local top-level imports.
+        script = """
+import sys
+from fastapi.testclient import TestClient
+from main import app
+
+client = TestClient(app)
+route = sys.argv[1]
+# An empty body keeps the test from executing a command or a browser action.
+denied = client.post(route, json={}, headers={"Host": "testserver/docs?"})
+assert denied.status_code == 401, denied.text
+assert denied.json() == {"detail": "missing bearer authorization"}
+assert client.get("/docs").status_code == 200
+assert client.get("/health", headers={"Authorization": "Bearer synthetic-token"}).status_code == 200
+"""
+        controllers = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / "service-auth-token"
+            token_file.write_text("synthetic-token\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(controllers),
+                "NOCA_SERVICE_AUTH_TOKEN_FILE": str(token_file),
+                "NOCA_SERVICE_AUTH_PUBLIC_DOCS": "true",
+                "NOCA_SERVICE_CREDENTIAL_FORMAT": "",
+            }
+            for name, route in (
+                ("terminal_controller", "/command/execute"),
+                ("browser_controller", "/interaction/click_element"),
+            ):
+                with self.subTest(controller=name):
+                    result = subprocess.run(
+                        [sys.executable, "-c", script, route],
+                        cwd=controllers / name,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_docs_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:

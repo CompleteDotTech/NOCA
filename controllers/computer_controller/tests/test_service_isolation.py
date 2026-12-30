@@ -441,6 +441,13 @@ class ProductionSurfaceTests(unittest.TestCase):
             response.json()["request_id"],
         )
 
+    def test_host_header_cannot_make_operational_routes_public(self):
+        with TestClient(app) as client:
+            response = client.get("/health/live", headers={"Host": "testserver/docs?"})
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["error"]["code"], "authentication_required")
+
     def test_invalid_and_unconfigured_bearer_fail_as_401_non_retryable(self):
         with TestClient(app) as client:
             invalid = client.get(

@@ -12,6 +12,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 
 from computer_controller.api.json_body import install_strict_body_schemas
 from computer_controller.contracts.envelopes import ErrorEnvelope
@@ -151,7 +152,8 @@ def _finalize_response(response, request_id: str):
 async def bearer_admission(request: Request, call_next):
     request_id = new_request_id()
     request.state.request_id = request_id
-    if _public_docs_enabled() and request.url.path in DOCS_PATHS:
+    # Match the path Starlette routes. The URL built from Host can parse differently.
+    if _public_docs_enabled() and get_route_path(request.scope) in DOCS_PATHS:
         response = await call_next(request)
         return _finalize_response(response, request_id)
 
