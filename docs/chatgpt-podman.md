@@ -152,9 +152,9 @@ For approvals, inspect the proposed actions and use the agent's `--decision` opt
 
 The signed release runs with model retries disabled. A plan limit or authorization failure can leave a task in `failed`. Inspect events and prior effects before starting a new task. The relay never switches to another profile or an API key.
 
-For resumable plan errors, build the agent from this fork before starting a task. On amd64, the [local pilot build](../cmd/noca-chatgpt/Containerfile) installs just the fork wheel on the verified v0.0.1 image. It checks that the lockfile matches the release and installs offline. The resulting image is local and unsigned. Its inherited release notices describe the base image. Keep it for local testing only.
+For resumable plan errors, build the agent from this fork before starting a task. On amd64, the [local pilot build](../cmd/noca-chatgpt/Containerfile) installs the fork wheel and `dnspython` 2.9.2 on the verified v0.0.1 image. The other locked dependencies match that release. It checks the lockfile and the `dnspython` wheel by hash and installs offline. The resulting image is local and unsigned. Its inherited release notices describe the base image. Keep it for local testing only.
 
-Run this from a clean checkout with Python 3.12 and `uv`. Building the wheel may download build tools. The Podman step uses no network. Pin the resulting image ID and pass `--fork-image` on each invocation.
+Run this from a clean checkout with Python 3.12 and `uv`. The steps before Podman download the `dnspython` wheel and may download build tools. The Podman step uses no network. Pin the resulting image ID and pass `--fork-image` on each invocation.
 
 ```sh
 image_id=$(
@@ -164,6 +164,8 @@ image_id=$(
   uv lock --check --project agent >&2
   uv build --wheel --python 3.12 --out-dir "$stage" agent >&2
   cp agent/uv.lock "$stage/"
+  curl -fsSL -o "$stage/dnspython-2.9.2-py3-none-any.whl" \
+    https://files.pythonhosted.org/packages/1e/0c/5346358b3a20275d256978c35203ddc2c8617f78c1b23795b79ba22ced6d/dnspython-2.9.2-py3-none-any.whl
   podman build --pull=never --network=none --layers=false --force-rm \
     --build-arg "REVISION=$(git rev-parse HEAD)" --iidfile "$stage/image-id" \
     -t localhost/noca-chatgpt:local -f cmd/noca-chatgpt/Containerfile "$stage" >&2
