@@ -95,7 +95,11 @@ jobs:
   container:
     name: Agent container (${{ matrix.arch }})
     # Untrusted fork code must not receive the NVIDIA registry credential.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # The base images need an NVIDIA NGC key. Copies of this repository can set the
+    # NOCA_AGENT_CONTAINER_CI variable to "true" after adding the NGC_API_KEY secret.
+    if: >-
+      (github.repository == 'NVIDIA/NOCA' || vars.NOCA_AGENT_CONTAINER_CI == 'true') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:

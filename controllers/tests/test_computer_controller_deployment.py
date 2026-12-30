@@ -28,7 +28,8 @@ class DeploymentTests(unittest.TestCase):
             "linux-amd64": "ubuntu-24.04",
             "linux-arm64": "ubuntu-24.04-arm",
             "windows-amd64": "windows-2025",
-            "macos-arm64": ["self-hosted", "macOS", "ARM64"],
+            "macos-arm64": "${{ github.repository == 'NVIDIA/NOCA' && "
+                           "fromJSON('[\"self-hosted\", \"macOS\", \"ARM64\"]') || 'macos-15' }}",
         })
         self.assertEqual(job["if"], "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository")
         steps = [s.get("run", "") for s in job["steps"]]

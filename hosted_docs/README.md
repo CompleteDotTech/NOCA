@@ -58,7 +58,7 @@ The lockfile contains the same 11 Fern-related package entries as the migration 
 - `staging-docs.yml` publishes a staging preview for default-branch documentation changes or a manual run on that branch.
 - `publish-docs.yml` validates before publication on release/docs-only tags or an eligible manual run. Production runs use the `production` GitHub environment.
 
-Publishing requires the NVIDIA organization's `FERN_TOKEN`. Configure production environment reviewers and branch/tag rules before using it. Local build and preview commands do not run these publishing workflows. The configured production destination still requires the hosting owner's access/domain review.
+The preview and staging workflows run only in `NVIDIA/NOCA`; copies of the repository skip them. Publishing requires the NVIDIA organization's `FERN_TOKEN`. Configure production environment reviewers and branch/tag rules before using it. Local build and preview commands do not run these publishing workflows. The configured production destination still requires the hosting owner's access/domain review.
 
 ## Command-reference maintenance
 

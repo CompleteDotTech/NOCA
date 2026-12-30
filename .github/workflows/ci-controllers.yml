@@ -44,7 +44,8 @@ jobs:
           - platform: windows-amd64
             runner: windows-2025
           - platform: macos-arm64
-            runner: [self-hosted, macOS, ARM64]
+            # Copies of this repository have no self-hosted runner.
+            runner: ${{ github.repository == 'NVIDIA/NOCA' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
     defaults:
       run:
         working-directory: controllers

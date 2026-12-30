@@ -67,7 +67,7 @@ Local `act` success is a fast compatibility check, not a replacement for GitHub'
 
 ## Native macOS checks
 
-The `macos` CI job uses the self-hosted runner labeled `[self-hosted, macOS, ARM64]`. It runs the Go unit tests and vet checks, builds the native ARM64 CLI, and checks its `version` and `--help` commands. It runs on main pushes, manual dispatches, and pull requests from this repository. Fork pull requests skip this job so untrusted code cannot run on the self-hosted machine; their Linux checks still run.
+The `macos` CI job uses the self-hosted runner labeled `[self-hosted, macOS, ARM64]`. It runs the Go unit tests and vet checks, builds the native ARM64 CLI, and checks its `version` and `--help` commands. It runs on main pushes, manual dispatches, and pull requests from this repository. Fork pull requests skip this job so untrusted code cannot run on the self-hosted machine; their Linux checks still run. In copies of this repository, the job uses GitHub's hosted `macos-15` ARM64 runner.
 
 Docker-based `act` cannot run this native macOS job. Use `--job go` and `--job docs` for local Linux checks. macOS GUI/service integration tests that need packaged services or desktop permissions still require their documented opt-in setup.
 

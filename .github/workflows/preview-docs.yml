@@ -39,7 +39,8 @@ jobs:
   run:
     # Fork PRs get no secrets and a read-only GITHUB_TOKEN, so they cannot
     # publish or comment. check-docs still validates them.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Only NVIDIA/NOCA can publish previews for docs.nvidia.com.
+    if: github.repository == 'NVIDIA/NOCA' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:

@@ -39,7 +39,8 @@ concurrency:
 
 jobs:
   run:
-    if: github.ref_name == github.event.repository.default_branch
+    # Only NVIDIA/NOCA can publish to docs.nvidia.com.
+    if: github.repository == 'NVIDIA/NOCA' && github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:

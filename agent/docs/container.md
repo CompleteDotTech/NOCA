@@ -69,7 +69,9 @@ dependency wheels naturally differ between macOS and Linux.
 
 The current [GitHub agent workflow](../../.github/workflows/ci-agent.yml) runs
 source tests, clean installed-wheel tests, and native AMD64 and ARM64 container
-checks. It does not publish images. See [container publishing](container-publishing.md)
+checks. It does not publish images. The container checks need an NVIDIA NGC key. In a
+copy of this repository they are skipped until you add the `NGC_API_KEY` secret and set
+the `NOCA_AGENT_CONTAINER_CI` variable to `true`. See [container publishing](container-publishing.md)
 for build evidence and the release boundary.
 
 ## Image publication and signatures

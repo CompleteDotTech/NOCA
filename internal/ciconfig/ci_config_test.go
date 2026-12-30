@@ -94,7 +94,9 @@ func TestGitHubCIRunsGoAndDocumentationChecks(t *testing.T) {
 func TestGitHubCIRunsNativeMacOSChecksForTrustedEvents(t *testing.T) {
 	workflow := readActionsWorkflow(t, "ci.yml")
 	job := workflow.Jobs["macos"]
-	if !reflect.DeepEqual(job.RunsOn, []any{"self-hosted", "macOS", "ARM64"}) {
+	// Copies of the repository have no self-hosted runner and use a hosted ARM64 Mac.
+	const runner = `${{ github.repository == 'NVIDIA/NOCA' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}`
+	if job.RunsOn != runner {
 		t.Fatalf("macOS runner labels = %#v", job.RunsOn)
 	}
 	const trustedEvents = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
