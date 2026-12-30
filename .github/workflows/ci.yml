@@ -68,7 +68,8 @@ jobs:
     name: macOS Go checks
     # Fork pull requests must not execute code on the self-hosted runner.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, macOS, ARM64]
+    # Copies of this repository have no self-hosted runner and use a hosted ARM64 Mac.
+    runs-on: ${{ github.repository == 'NVIDIA/NOCA' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-15' }}
     timeout-minutes: 30
     env:
       CGO_ENABLED: "0"
