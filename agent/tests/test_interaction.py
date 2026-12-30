@@ -3,23 +3,36 @@
 
 import base64
 from copy import deepcopy
+import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
 import httpx2
+from PIL import Image
 from pydantic import TypeAdapter
-from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai import BinaryContent, ModelRetry
+from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
 
 from noca_agent.clients import ServiceClients, ServiceError
 from noca_agent.config import load_settings, ServiceSettings
+from noca_agent.executor import Observation
+from noca_agent.interaction import ComputerInteraction
 from noca_agent.interaction_models import Action
 from test_config import VALID
 import test_executor as fixtures
 
-from interaction_fixtures import PNG, image_payload, screenshot
+from interaction_fixtures import PNG, action_result, image_payload, screenshot
+
+
+def point(x, y, space="capture_px"):
+    return {"point": {"space": space, "x": x, "y": y}}
+
+
+def click(target):
+    return TypeAdapter(Action).validate_python({"action": "click", "target": target})
 
 
 class InteractionTests(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +60,154 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
 
     run_step = fixtures.ExecutorTests.run_step
     finish = staticmethod(fixtures.ExecutorTests.finish)
+
+    def grid_model(self, scale=1000):
+        self.settings.models["computer_use"] = self.settings.models["default"].model_copy(
+            update={"coordinate_scale": scale})
+        self.response["data"]["state"]["geometry"] = {"image_width_px": 1280, "image_height_px": 800}
+
+    async def test_grid_actions_use_exact_capture_size_without_guessing_units(self):
+        self.grid_model()
+        interaction = self.clients.interaction
+        await interaction.computer()
+        self.response = action_result()
+        actions = [click(point(467, 386)), click(point(1, 1)),
+                   click({"region": {"space": "capture_px", "x": 500, "y": 500, "width": 100,
+                                     "height": 50, "anchor": "bottom_right"}}),
+                   TypeAdapter(Action).validate_python(
+                       {"action": "drag", "from": point(250, 500), "to": point(1000, 1000)})]
+        await interaction.computer_action("state_test", actions, idempotency_key="grid")
+        sent = json.loads(self.requests[-1].content)["actions"]
+        self.assertEqual(sent[0]["target"], point(598, 309))
+        self.assertEqual(sent[1]["target"], point(1, 1))
+        self.assertEqual(sent[2]["target"]["region"], {"space": "capture_px", "x": 640, "y": 400,
+                         "width": 128, "height": 40, "anchor": "bottom_right"})
+        self.assertEqual((sent[3]["from"], sent[3]["to"]), (point(320, 400), point(1279, 799)))
+        await interaction.computer_action("state_test", actions, idempotency_key="grid")
+        self.assertEqual(self.requests[-2].content, self.requests[-1].content)
+
+    async def test_qwen36_uses_grid_coordinates_without_a_config_override(self):
+        self.settings.models["computer_use"] = self.settings.models["default"].model_copy(
+            update={"model": "qwen/qwen3.6-27b"})
+        self.response["data"]["state"]["geometry"] = {"image_width_px": 1280, "image_height_px": 720}
+        interaction = self.clients.interaction
+        await interaction.computer()
+        self.response = action_result()
+        await interaction.computer_action("state_test", [click(point(306, 619))], idempotency_key="click")
+        self.assertEqual(json.loads(self.requests[-1].content)["actions"][0]["target"], point(392, 446))
+
+    async def test_executor_and_client_must_agree_on_screenshot_units(self):
+        self.settings = self.settings.model_copy(deep=True)
+        self.grid_model()
+        with self.assertRaisesRegex(ValueError, "same coordinate scale"):
+            await self.run_step(lambda *_: self.fail("must reject before planning a click"), profile="computer_use")
+        self.assertEqual(self.requests, [])
+
+    async def test_direct_approval_cannot_change_screenshot_units_on_resume(self):
+        from noca_agent.store import decode_result, encode_result
+
+        action = {"action": "click", "target": point(467, 386)}
+        args = {"state_id": "state_test", "actions": [action]}
+        for initial, changed, expected in (("pixels", (1000,), point(467, 386)),
+                                           (1000, ("pixels", 500), point(598, 309))):
+            with self.subTest(initial=initial):
+                self.requests.clear()
+                self.response = screenshot()
+                self.grid_model(initial)
+                calls = iter([ToolCallPart("computer", {"action": "screenshot"}, "observe"),
+                              ToolCallPart("computer_action", args, "click")])
+                pending = await self.run_step(
+                    lambda *_: ModelResponse(parts=[next(calls)]), profile="computer_use",
+                    approval_required=lambda tool, _: tool == "computer_action")
+                self.assertEqual(pending.status, "awaiting_input", pending.error)
+                saved = decode_result(encode_result(pending))
+                if initial == "pixels":
+                    self.assertNotIn("coordinate_scale", saved.human_request.approvals[0])
+                resume = dict(profile="computer_use", history=saved.history, observations=saved.observations,
+                              approval_request=saved.human_request, approval_decisions={"click": True})
+                for scale in changed:
+                    self.grid_model(scale)
+                    with self.assertRaisesRegex(ValueError, "Approval must match"):
+                        await self.run_step(lambda *_: self.fail("approval must be rejected"), **resume)
+                self.assertEqual([r.url.path for r in self.requests], ["/screenshot/"])
+                self.grid_model(initial)
+                self.response = action_result()
+                result = await self.run_step(lambda messages, _: self.finish(messages), **resume)
+                self.assertEqual(result.status, "completed", result.error)
+                self.assertEqual(json.loads(self.requests[-1].content)["actions"][0]["target"], expected)
+
+    async def test_unit_grid_and_one_pixel_region_at_the_far_edge(self):
+        self.grid_model(1)
+        await self.clients.interaction.computer()
+        self.response = action_result()
+        tiny = {"region": {"space": "capture_px", "x": .9999, "y": .9999,
+                           "width": .0001, "height": .0001}}
+        await self.clients.interaction.computer_action("state_test", [click(point(.5, .25)), click(tiny)])
+        sent = json.loads(self.requests[-1].content)["actions"]
+        self.assertEqual(sent[0]["target"], point(640, 200))
+        self.assertEqual(sent[1]["target"]["region"], {"space": "capture_px", "x": 1279, "y": 799,
+                         "width": 1, "height": 1, "anchor": "center"})
+
+    async def test_grid_bounds_are_checked_before_rounding_or_dispatching_any_action(self):
+        self.grid_model()
+        await self.clients.interaction.computer()
+        for target in (point(-.01, 0), point(0, 1000.01), point(1001, 1000),
+                       {"region": {"space": "capture_px", "x": 999, "y": 0, "width": 1.01, "height": 3}}):
+            with self.subTest(target=target), self.assertRaisesRegex(ModelRetry, "0-1000"):
+                await self.clients.interaction.computer_action("state_test", [click(point(0, 0)), click(target)])
+        self.assertEqual([request.url.path for request in self.requests], ["/screenshot/"])
+
+    async def test_only_normalized_capture_targets_require_geometry(self):
+        interaction = self.clients.interaction
+        raw = click(point(1050, 12.5))
+        await interaction.computer_action("unseen", [raw])
+        self.assertEqual(json.loads(self.requests[-1].content)["actions"], [raw.model_dump(by_alias=True)])
+        self.grid_model()
+        with self.assertRaisesRegex(ModelRetry, "fresh computer screenshot"):
+            await interaction.computer_action("unseen", [raw])
+        targets = [point(-16, 1800, "desktop_px"), point(40, 67, "display_px"),
+                   point(460, 900, "model_px"), {"ref": "@e1"}, {"focused": True}]
+        actions = [click(target) for target in targets[:-1]]
+        actions.append(TypeAdapter(Action).validate_python(
+            {"action": "type_text", "target": targets[-1], "text": "hi"}))
+        await interaction.computer_action("unseen", actions)
+        self.assertEqual([a["target"] for a in json.loads(self.requests[-1].content)["actions"]], targets)
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_each_successor_and_parser_wrapped_capture_survive_resume(self):
+        self.grid_model()
+        interaction = self.clients.interaction
+        capture = await interaction.computer()
+        self.response = action_result()
+        self.response["data"]["results"][0]["successor"] = {"state_id": "middle", "visual": {
+            "geometry": {"image_width_px": 400, "image_height_px": 600}, "image": image_payload()}}
+        self.response["data"]["final_successor"] = {"state_id": "last", "visual": {
+            "geometry": {"image_width_px": 900, "image_height_px": 500}, "image": image_payload()}}
+        batch = await interaction.computer_action("state_test", [click(point(0, 0))])
+        self.response = action_result()
+        resumed = ComputerInteraction(self.clients)
+        resumed.restore_geometry([
+            Observation("one", "computer", "c1", {"observation": capture, "parser": {}}),
+            Observation("two", "computer_action", "c2", batch),
+        ])
+        for client in (interaction, resumed):
+            for state, expected in (("state_test", (640, 400)), ("middle", (200, 300)), ("last", (450, 250))):
+                await client.computer_action(state, [click(point(500, 500))])
+                self.assertEqual(json.loads(self.requests[-1].content)["actions"][0]["target"], point(*expected))
+
+    async def test_restore_ignores_non_controller_and_malformed_evidence(self):
+        self.grid_model()
+        interaction = self.clients.interaction
+        interaction.restore_geometry([Observation("one", "browser", "c1", screenshot()),
+                                      Observation("two", "computer", "c2", {"observation": []}),
+                                      Observation("three", "computer_action", "c3", {
+                                          "ok": True, "data": {"results": [None, {"successor": []}]}})])
+        for invalid in (0, -1, True, 3.5, "640", 1_000_001):
+            self.response["data"]["state"]["geometry"]["image_width_px"] = invalid
+            await interaction.computer()
+        with self.assertRaises(ModelRetry):
+            await interaction.computer_action("state_test", [click(point(10, 10))])
+        self.assertTrue(all(r.method == "GET" for r in self.requests))
 
     async def test_https_default_and_legacy_configuration_rejected(self):
         self.assertEqual(ServiceSettings(base_host="target").computer_use_url, "https://target:8000")
@@ -89,6 +250,74 @@ class InteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(evidence["dispatched"])
             self.assertEqual(evidence["execution"]["status"], "failed")
             self.assertIn("observation_error", evidence["successor"]["visual"])
+
+    async def run_action_with_successors(self, last, final):
+        self.response = action_result()
+        data = self.response["data"]
+        if last is not None:
+            data["results"][-1]["successor"] = last
+        data["final_successor"] = final
+        images, returns = [], []
+
+        def model(messages, info):
+            if not any(isinstance(m, ModelResponse) for m in messages):
+                click = {"action": "click", "target": {"point": {"space": "capture_px", "x": 0, "y": 0}}}
+                return ModelResponse(parts=[ToolCallPart("computer_action", {
+                    "state_id": "state_test", "actions": [click],
+                }, "click")])
+            for part in messages[-1].parts:
+                if isinstance(part, ToolReturnPart):
+                    returns.append(part.content)
+                elif isinstance(getattr(part, "content", None), list):
+                    images.extend(i.data for i in part.content if isinstance(i, BinaryContent))
+            return self.finish(messages)
+
+        result = await self.run_step(model, profile="computer_use")
+        self.assertEqual(result.status, "completed", result.error)
+        observation, = result.observations
+        return observation, returns[0], images
+
+    async def test_action_successor_is_attached_once_and_keeps_both_references(self):
+        for disposition in ("inline", "artifact"):
+            with self.subTest(disposition=disposition):
+                successor = {"state_id": "state_after", "visual": {"image": image_payload(disposition)}}
+                obs, content, images = await self.run_action_with_successors(successor, deepcopy(successor))
+                self.assertEqual(images, [self.artifact])
+                self.assertNotIn("image_count", content)
+                path, = obs.artifacts
+                self.assertEqual(Path(path).read_bytes(), self.artifact)
+                self.assertEqual(obs.artifact_media_types, {path: "image/png"})
+                data = obs.result["data"]
+                self.assertEqual(data["results"][-1]["successor"]["visual"]["screenshot"], path)
+                self.assertEqual(data["final_successor"]["visual"]["screenshot"], path)
+
+    async def test_action_keeps_distinct_or_unidentified_screenshots_in_order(self):
+        buffer = BytesIO()
+        Image.new("RGB", (1, 1), "red").save(buffer, format="PNG")
+        red = buffer.getvalue()
+        other = dict(image_payload(), decoded_bytes=len(red), sha256=hashlib.sha256(red).hexdigest(),
+                     base64=base64.b64encode(red).decode())
+        first = {"state_id": "state_after", "visual": {"image": image_payload()}}
+        for state, payload, expected in (
+            ("state_other", image_payload(), self.artifact),
+            ("state_after", other, red),
+            (None, image_payload(), self.artifact),
+        ):
+            with self.subTest(state=state):
+                final = {"visual": {"image": payload}}
+                if state:
+                    final["state_id"] = state
+                obs, content, images = await self.run_action_with_successors(first, final)
+                self.assertEqual(images, [self.artifact, expected])
+                self.assertEqual(content["image_count"], 2)
+                self.assertEqual(len(set(obs.artifacts)), 2)
+                self.assertEqual([Path(p).read_bytes() for p in obs.artifacts], images)
+
+    async def test_action_keeps_screenshot_present_only_on_final_successor(self):
+        final = {"state_id": "state_after", "visual": {"image": image_payload()}}
+        obs, _, images = await self.run_action_with_successors(None, final)
+        self.assertEqual(images, [self.artifact])
+        self.assertEqual(obs.artifacts, [obs.result["data"]["final_successor"]["visual"]["screenshot"]])
 
     async def test_action_tool_uses_observed_state_and_typed_payload(self):
         calls = 0

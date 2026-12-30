@@ -183,12 +183,18 @@ func editProfileFields(data []byte, changes map[string]profileChange) ([]byte, e
 }
 
 func SyncModelProfiles(ctx context.Context, runtime CommandRunner, target string, profiles map[string]string) error {
+	return updateModelConfig(ctx, runtime, target, func(data []byte) ([]byte, error) {
+		return RewriteModelProfiles(data, profiles)
+	})
+}
+
+func updateModelConfig(ctx context.Context, runtime CommandRunner, target string, rewrite func([]byte) ([]byte, error)) error {
 	result, err := runtime.Run(ctx, "sandbox", "exec", "-n", target, "--no-tty", "--timeout", "10", "--", "cat", ConfigPath)
 	if err != nil {
 		return fmt.Errorf("read agent model profiles: %w", err)
 	}
 	data := []byte(result.Stdout)
-	updated, err := RewriteModelProfiles(data, profiles)
+	updated, err := rewrite(data)
 	if err != nil {
 		return err
 	}

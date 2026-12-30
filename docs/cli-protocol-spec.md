@@ -154,13 +154,15 @@ For a new native-agent task, `--approve-tools` pre-approves all available tools,
 noca task list <target>
 noca task status <target> --task-id <id>
 noca task result <target> --task-id <id>
-noca task events <target> --task-id <id> [--limit N]
+noca task events <target> --task-id <id> [--after SEQ] [--limit N]
 noca task logs <target> --task-id <id> [--limit N]
 noca task feedback list <target> --task-id <id>
 noca task feedback show <target> --task-id <id> --request-id <id>
 ```
 
 Native tasks invoke `python3 -m noca_agent`; Codex invokes `/app/run_with_harness.py --config /app/config/config.toml --state-dir <runs-dir>`. Both use the shared SQLite task-store command envelope. Task logs read persisted events. Plan inspection and task destruction are unsupported for these runtimes.
+
+`task events --after SEQ` returns events whose sequence is strictly greater than the non-negative cursor, in ascending order. An explicit `--after 0` starts at the beginning. With `--after`, a positive `--limit N` returns the first N matches; without `--after`, it retains the latest N behavior. Omitting `--limit` returns all matching events. Resume polling from the last returned sequence, since sequence numbers can have gaps. An unchanged poll returns an empty event list.
 
 ### 2.3 Control Commands
 

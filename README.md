@@ -48,6 +48,19 @@ Start with the [quickstart](hosted_docs/docs/quickstart/index.mdx) to set up NOC
 
 The code, setup guides and example runs support experimentation and evaluation.
 
+## Benchmark Results
+
+These results come from NOCA runs with the models listed below. For OSWorld, the first percentage shows the share of tasks completed in full. The percentage in parentheses includes partial credit.
+
+| Benchmark | Model | Tasks | Metric | Result |
+| --- | --- | ---: | --- | ---: |
+| OSWorld 1.0 | Claude Opus 5.5 | 360 | Full success (partial credit) | **88.1% (90.8%)** |
+| OSWorld 2.1 | Claude Opus 5.5 | 108 | Full success (partial credit) | **44.4% (83.0%)** |
+| WebArena-Verified | Claude Opus 5.5 | 678 of 812 | Pass rate | **76.4%** |
+| MyPCBench | Claude Opus 4.8 | 184 | Perfect tasks | **63.6%** |
+| MyPCBench | GPT-5.6-sol | 184 | Perfect tasks | **60.3%** |
+| WeaveBench | Claude Opus 4.7 | 114 | Pass rate (score ≥ 0.80) | **42.1%** |
+
 ## What is in this repository
 
 | Component | What it does | Start here |

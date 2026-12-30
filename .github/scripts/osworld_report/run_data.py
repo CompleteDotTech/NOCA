@@ -9,6 +9,7 @@ Nothing here talks to the network or changes the folder.
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -146,10 +147,13 @@ def model_family_version(model_id: str, fallback: str = "") -> tuple[str, str]:
 
 
 def _float(value: str | None) -> float | None:
+    if value in (None, ""):
+        return None
     try:
-        return float(value) if value not in (None, "") else None
+        number = float(value)
     except ValueError:
         return None
+    return number if math.isfinite(number) else None
 
 
 def _int(value: str | None) -> int | None:

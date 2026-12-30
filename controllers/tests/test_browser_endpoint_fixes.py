@@ -126,6 +126,100 @@ asyncio.run(exercise())
             capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_only_definite_indexed_action_rejections_are_marked(self):
+        script = r'''
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from api import interaction_routes as routes
+from services import browser_controller as module
+
+app = FastAPI()
+app.include_router(routes.router)
+client = TestClient(app)
+service = module.BrowserUseUtil(session_id="test")
+dispatch = AsyncMock()
+lookup = AsyncMock(return_value=None)
+browser = SimpleNamespace(get_dom_element_by_index=lookup, event_bus=SimpleNamespace(dispatch=dispatch))
+listed = SimpleNamespace(event_result=AsyncMock())
+selected = SimpleNamespace(event_result=AsyncMock(return_value="selected"))
+
+def check(route, status, rejection=None, detail=None, **args):
+    response = client.post("/interaction/" + route, json={"session_id":"test", "index":7, **args})
+    assert response.status_code == status, (route, response.text)
+    assert response.headers.get("X-NOCA-Browser-Rejection") == rejection, (route, response.headers)
+    if detail is not None:
+        assert response.json() == {"detail":detail}, response.text
+    return response.json()
+
+with (
+    patch.object(routes, "get_session", side_effect=lambda sid: service if sid == "test" else None),
+    patch.object(module.BrowserUseUtil, "_ensure_browser", return_value=browser),
+    patch.object(module.BrowserUseUtil, "_clipboard_evaluate", return_value="unexpected") as clipboard,
+    patch.object(module, "GetDropdownOptionsEvent", return_value=listed),
+    patch.object(module, "SelectDropdownOptionEvent", return_value=selected) as select,
+    patch.object(module, "ClickElementEvent", return_value=SimpleNamespace(event_result=AsyncMock())),
+):
+    check("click_element", 404, session_id="gone", detail="Session not found")
+    check("input_text", 422)  # FastAPI schema failure.
+    lookup.assert_not_awaited()
+    for route, args in (
+        ("click_element", {}), ("input_text", {"text":"hello"}),
+        ("copy_element_text", {}), ("paste_text", {}),
+        ("select_dropdown_option", {"option_index":"Ave"}),
+    ):
+        check(route, 404, "element_not_found", "Element with index 7 not found", **args)
+    check("get_dropdown_options", 404, detail="Element with index 7 not found")
+
+    element = SimpleNamespace(node_name="BUTTON", get_all_children_text=lambda: "")
+    lookup.return_value = element
+    check("copy_element_text", 422, "no_copyable_text", "No text content found in element with index 7")
+    for label in ("Ave", "", "１", "-1", "1.0", " 1"):
+        check("select_dropdown_option", 422, "invalid_option_index",
+              "Dropdown option index not found", option_index=label)
+    dispatch.assert_not_awaited()
+    clipboard.assert_not_awaited()
+
+    options = [{"index":0, "text":"St"}, {"index":1, "text":"Ave"}]
+    native = {"type":"select", "source":"target", "options":json.dumps(options)}
+    listed.event_result.return_value = native
+    check("select_dropdown_option", 422, option_index="99")  # Node and result disagree.
+    element.node_name = "SELECT"
+    check("select_dropdown_option", 422, "invalid_option_index",
+          "Dropdown option index not found", option_index="99")
+    # ARIA lookups may have clicked the control. Unknown or malformed results
+    # cannot establish that the model supplied an invalid index.
+    for data in (
+        {**native, "type":"aria-combobox", "source":"aria-controls → items"},
+        {**native, "type":"custom"}, {**native, "source":"child-depth-1"},
+        {**native, "error":"provider failed"}, {"options":options}, None,
+        *({**native, "options":bad} for bad in (
+            "not JSON", [], [None], [{}], [{"index":0, "text":None}],
+            [{"index":False, "text":"St"}], [options[1]], [options[0], options[0]],
+        )),
+    ):
+        listed.event_result.return_value = data
+        check("select_dropdown_option", 422, option_index="99")
+    select.assert_not_called()
+
+    listed.event_result.return_value = native
+    assert check("select_dropdown_option", 200, option_index="1") == {"result":"selected"}
+    select.assert_called_once_with(node=element, text="Ave")
+    selected.event_result.side_effect = RuntimeError("selection failed")
+    check("select_dropdown_option", 500, option_index="1")
+    element.get_all_children_text = lambda: "Save"
+    check("copy_element_text", 500, detail="Clipboard verification did not match copied text")
+    clipboard.side_effect = RuntimeError("paste failed after click")
+    check("paste_text", 500)
+    assert clipboard.await_count == 2
+'''
+        result = subprocess.run([sys.executable, '-c', script],
+            cwd=Path(__file__).resolve().parents[1] / 'browser_controller',
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_invalid_url_is_a_client_error(self):
         script = r'''
 import asyncio

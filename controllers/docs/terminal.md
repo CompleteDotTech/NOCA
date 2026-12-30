@@ -1,6 +1,6 @@
 # Terminal controller
 
-The terminal controller serves HTTPS on port 8002. A single `TerminalService` owns a persistent shell, command lock, output-reader thread, and in-memory operation records. It runs commands with the target service account's OS permissions. It is not a per-request shell sandbox.
+The terminal controller serves HTTPS on port 8002 by default. A single `TerminalService` owns a persistent shell, command lock, output-reader thread, and in-memory operation records. It runs commands with the target service account's OS permissions. It is not a per-request shell sandbox.
 
 For source-level request flow, state ownership, concurrency, and failure handling,
 see [Terminal architecture and implementation](terminal-architecture.md).
@@ -68,7 +68,7 @@ client's polling loop does not cancel the command.
 
 ## Persistent command execution
 
-On Linux and macOS the shell is `/bin/bash --noprofile --norc`; `BASH_ENV` and `ENV` are removed from its environment. On Windows it is PowerShell with `-NoExit -NoProfile -Command -`. Standard error is combined with standard output. An output reader thread feeds a queue.
+On Linux and macOS the shell is `/bin/bash --noprofile --norc`. The controller removes `BASH_ENV` and `ENV` from its environment. On Windows it is PowerShell with `-NoExit -NoProfile -Command -`. A reader thread collects combined stdout and stderr in a bounded buffer for each command.
 
 `POST /command/execute` waits for the result:
 
@@ -80,7 +80,27 @@ An async lock serializes access to the shell and its output protocol. The comman
 
 Shell variables and environment changes persist between commands. Bash directory changes are reflected in the controller's tracked working directory. Windows does not report a directory in its completion marker; use the working-directory API or request field to keep the controller's path state explicit.
 
-The response contains `success`, `output`, `error`, `return_code`, and `working_directory`. A successful HTTP request can contain a failed command. Inspect `success` and `return_code`. Output is collected as lines; this API is not a byte-preserving binary transport or an interactive PTY.
+A successful HTTP request can contain a failed command. Check `success`,
+`return_code`, and `error` for the outcome and `working_directory` for the
+tracked directory.
+
+Each command returns up to **1 MiB (1,048,576 bytes)** of combined stdout
+and stderr. The controller normalizes line endings and replaces invalid UTF-8
+sequences with the Unicode replacement character (U+FFFD) before counting
+bytes. These replacements leave the command's exit status unchanged. If the text fits,
+`output` contains all the text, `output_tail` is null, and `output_truncated`
+is `false`.
+
+For longer output, `output` contains the beginning and `output_tail` contains
+up to 4,096 bytes from the end, including any final errors that fit. Both
+parts preserve complete characters and share the 1 MiB limit. The controller
+sets `output_truncated` to `true` when it omits the middle. It reads through
+the completion marker to preserve exit status and shell state.
+
+For a truncated result, the NOCA agent shows the model the first 4,096
+characters of `output` plus `output_tail`. The saved observation keeps the
+entire controller result. Either view can omit a matching entry. Use a
+targeted read-only check before concluding that an entry is missing.
 
 ## Sequential commands and file roundtrip
 
@@ -156,6 +176,8 @@ For a Bash command `printf 'ready'`, a typical successful response is:
 {
   "success": true,
   "output": "ready",
+  "output_tail": null,
+  "output_truncated": false,
   "error": null,
   "return_code": 0,
   "working_directory": "/tmp"
@@ -168,6 +190,8 @@ For `bash -c 'exit 7'`, the HTTP response can still be 200, with:
 {
   "success": false,
   "output": "",
+  "output_tail": null,
+  "output_truncated": false,
   "error": "Command exited with status 7",
   "return_code": 7,
   "working_directory": "/tmp"
@@ -190,25 +214,30 @@ attributable to that command's response.
 
 ## Timeouts and cancellation
 
-The HTTP `CommandRequest` default is 300 seconds. Passing `null` reaches the service's `timeout or 30` fallback. Send an explicit positive timeout for predictable behavior. The command timer starts after acquiring the shared command lock and writing the
-command. Queue waiting and preceding directory/session setup are not included.
+The HTTP `CommandRequest` default is 300 seconds. Passing `null` or zero selects
+the 30-second fallback. Use an explicit positive timeout. The timer covers
+writing the command to the shell and waiting for completion. It excludes
+waiting for the lock and preparing the shell and working directory.
 A caller's HTTP timeout is separate and does not establish that the target
 command stopped. With queued work, an HTTP timeout longer than the command's
 `timeout` can still expire first.
 
-On execution timeout, the service terminates its shell, clears the output queue, and starts a replacement shell on a later command. This avoids consuming an earlier command's completion marker as a new result. Shell termination is not a documented process-tree containment guarantee for programs that detach or retain inherited descriptors.
+On timeout, the service closes the shell and starts a replacement on a later
+command. Detached programs or descendants that inherited open descriptors
+may survive.
 
-`DELETE /operation/{operation_id}` cancels the Python background task and marks the operation cancelled. It does not explicitly kill the shell command. Treat cancellation as an operation-control result, then independently inspect target effects and process state before issuing dependent work. Controller cancellation and the native agent's sandbox command supervisor are different implementations.
+`DELETE /operation/{operation_id}` immediately marks the operation `cancelled`.
+The effect depends on whether the command has reached the shell.
 
 ### Timeout, cancellation, and shell state
 
 | Event | What is known | What to do next |
 | --- | --- | --- |
 | Command exits nonzero | Exit status and collected output are returned; the parent shell normally remains alive. | Inspect the failure and shared state before the next command. |
-| Execution timeout | The service closes its shell and discards its output queue. Partial output is not returned by the timeout branch. | Inspect target effects, then expect a replacement shell and lost shell variables on the next command. |
+| Execution timeout | The service closes the shell and discards partial output. | Inspect target effects, then expect a replacement shell and lost shell variables on the next command. |
 | HTTP client stops waiting | The client did not receive a result; there is no general command rollback guarantee. | Poll a known async operation, or inspect the target before repeating synchronous work. |
-| Async task cancelled while queued | The task can stop before writing its command. | The record alone does not prove which stage it reached. |
-| Async task cancelled after submission | The Python task stops; cancellation does not explicitly terminate/reset the native shell. | Inspect native process state externally before issuing dependent commands. |
+| Async task cancelled while waiting for the lock | The service skips the command. | Check the shared working directory if the request changed it at admission. |
+| Async task cancelled after dispatch | The command may keep running. The service holds the lock and drains its output until completion, shell exit, or the original timeout. | Check target effects before retrying. Later commands wait for the lock. |
 
 For example, sending `{"command":"sleep 30","timeout":1}` to a disposable Bash
 service exercises the execution-timeout path. A later `echo ready` starts a new
@@ -216,12 +245,10 @@ shell. An earlier exported variable will no longer be present, while files
 written before the timeout may still exist. The tracked directory is retained;
 if it was deleted, shell initialization falls back to the service user's home.
 
-Cancelling an async operation is materially different from that timeout path.
-Cancellation can release the Python command lock while the native command and
-its output are still active. There is no cancellation handshake proving that
-subsequent commands can safely share that shell. `/operation/cleanup` does not
-repair this condition. Use the service's owning process manager and target-side
-process inspection when the shell must be stopped or replaced.
+The `cancelled` status alone cannot tell you whether the command reached the
+shell. A cancelled command that finishes normally can still change shell
+variables and the working directory. Its output never replaces the previous
+result at `POST /operation/output`.
 
 ## Asynchronous operations
 
@@ -235,8 +262,11 @@ Asynchronous operations still share the same shell and command lock. A record ca
 Completed records are cleaned periodically, using the configured cleanup interval.
 `POST /operation/cleanup` removes all records with a completion timestamp; it
 does not reset the shell, clear environment variables, or cancel running work.
-`POST /operation/output` returns the service's last output, not an operation's
-stream. `/operation/state` returns working directory, operation count, and shell
+`POST /operation/output` returns the last assembled `output`, `output_tail`,
+and `output_truncated` flag. To check a specific command, read the same fields
+under `result` when polling its operation ID. The 1 MiB limit applies per
+command. The total output held across operation records has no fixed limit.
+`/operation/state` returns working directory, operation count, and shell
 liveness as a string in `output`, not a nested JSON state object. These shared
 utility endpoints are not per-client progress channels. Records are memory-resident and disappear on service restart. They are not a durable job queue.
 
@@ -295,6 +325,10 @@ command text alone is not a unique operation identifier.
 {"path":"report.txt","content":"First line\n","encoding":"utf-8"}
 ```
 
+`POST /file/read` returns HTTP 413 with an error in `detail` and no partial
+content if either the file or the UTF-8 representation of its decoded text
+exceeds 1 MiB. Path, permission, and decoding failures return HTTP 404.
+
 Use `/file/exists` and `/file/is-directory` for metadata checks. Their `output` field is a string representation of the boolean. These APIs provide text-file access. Missing parent directories are not created,
 and there are no dedicated delete/mkdir or binary-transfer routes. Use the command
 API or a separate transport when those operations are needed. Requests default
@@ -338,7 +372,7 @@ manager when shutdown completion matters.
 
 ## Effective configuration
 
-The lifespan applies working directory and file encoding and schedules record cleanup. The service selects its shell in code. Parsed `shell`, `max_operations`, and `default_timeout` configuration fields do not control shell selection, enforce queue capacity, or override the request model's default timeout. Do not use them as operational controls. See [configuration](configuration.md) for settings consumed by the launchers and lifespan.
+The lifespan applies working directory and file encoding and schedules record cleanup. The service selects its shell in code. Parsed `shell`, `max_operations`, and `default_timeout` configuration fields do not control shell selection, limit the number of operations, or override the request model's default timeout. Do not use them as operational controls. See [configuration](configuration.md) for settings consumed by the launchers and lifespan.
 
 ## Source map
 

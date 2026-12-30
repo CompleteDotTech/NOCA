@@ -1,8 +1,11 @@
 # Agent image layer additions
 
-This collection covers the current Linux AMD64 and ARM64 agent builds above
-the approved NVIDIA-managed Ubuntu 24.04 base. It excludes historical images,
-unchanged base-package rows, and optional source-lock runtime claims.
+This collection records the Linux AMD64 and ARM64 images inspected on
+2026-12-07 above the approved NVIDIA-managed Ubuntu 24.04 base. It excludes
+unchanged base-package rows and optional source-lock runtime claims.
+For current package versions, including SQLite, Expat and dnspython, see
+the [build registry](../../../agent/compliance/licenses.json) and
+[source plan](../../../agent/compliance/source-plan.json).
 
 ## Base and scope
 
@@ -23,6 +26,30 @@ Unchanged `grep`, `bash`, and `libseccomp2` are excluded;
 an added dependency such as `libexpat1` is included. The agent's own Apache-2.0 code is under `agent/`.
 Build-only tools and development packages are excluded from the runtime summary.
 
+## Released image SBOMs
+
+Generate a separate SPDX 2.3 JSON SBOM for each platform using the platform
+manifest digest from the release's `agent-image.json`. For v0.0.1, that file is
+in the [GitHub Release](https://github.com/NVIDIA/NOCA/releases/tag/v0.0.1).
+The [v0.0.1 SBOM index](https://github.com/NVIDIA/NOCA/releases/download/v0.0.1/sboms.json)
+lists both public SPDX assets. Use Syft 1.57.1 to scan the registry reference
+by digest so the SBOM identifies the exact image the scanner read.
+
+```bash
+arch=amd64
+digest=$(jq -er --arg arch "$arch" '.platforms[$arch]' agent-image.json)
+SYFT_CHECK_FOR_APP_UPDATE=false syft "registry:ghcr.io/nvidia/noca@$digest" \
+  --platform "linux/$arch" --select-catalogers +rust-cargo-lock-cataloger \
+  -q -o "spdx-json=noca-linux-$arch-${digest#sha256:}.spdx.json"
+```
+
+Repeat with `arch=arm64`. Verify that the SPDX document's `DESCRIBES` target
+has the platform SHA-256 digest. The release asset index `sboms.json` records
+the platform, digest-pinned image reference, SPDX filename, and SHA-256
+checksum of the SPDX file. Publish the SPDX files and index together after
+release review. Versioned SBOMs describe the full scanned image. The inventory
+below records additions to the base image and their license and source evidence.
+
 ## Package licenses and notices
 
 | Record | Content |
@@ -34,7 +61,7 @@ Build-only tools and development packages are excluded from the runtime summary.
 | [NATIVE_COMPONENTS.csv](NATIVE_COMPONENTS.csv) | The 19 reviewed native source components incorporated into installed wheels, their licenses, source paths, and supporting evidence. |
 | [SOURCE_REFERENCES.json](SOURCE_REFERENCES.json) | The primary source identities, in-container delivery paths and hashes, with separate upstream ingestion URLs. |
 | [SOURCE_INDEX.json](SOURCE_INDEX.json) | Actual source archive paths and hashes from the inspected build, including base supplements and Rust source closure. Source-only closure entries do not prove runtime presence. |
-| [Shared Python notices](../../licenses/python/), [Ubuntu notices](../../licenses/ubuntu/), and [common terms](../../licenses/common/ubuntu/) | Unmodified license, copyright, author, and notice files copied from the current images. Identical platform copies share one file; original image paths and platform evidence remain in the JSON records. |
+| [Shared Python notices](../../licenses/python/), [Ubuntu notices](../../licenses/ubuntu/), and [common terms](../../licenses/common/ubuntu/) | Unmodified license, copyright, author, and notice files copied from the inspected images. Identical platform copies share one file. The JSON records retain original image paths and platform evidence. |
 | [fastmcp-slim](../../licenses/python/fastmcp-slim@4.1.6/) and [logfire-api](../../licenses/python/logfire-api@5.4.0/) | Exact upstream license supplements. |
 
 [The license registry](../../../agent/compliance/licenses.json) defines 22
@@ -73,11 +100,9 @@ inspected images also contain the APT security update for CVE-2026-109518.
 All seven container checks and the source-delivery validator pass on each
 architecture; AMD64 checks ran under emulation on an ARM64 host.
 
-Both architectures use `libexpat1 2.6.1-2ubuntu0.9`. The Dockerfile pins this
-revision in the build and runtime installation steps. Its copyright text is
-unchanged from the previously reviewed `.8` revision. The package inventory,
-notices, and delivered source archives all use `.9`. Unreviewed versions still
-fail the build.
+Both inspected images used `libexpat1 2.6.1-2ubuntu0.9`. Its copyright text
+matched the previously reviewed `.8` revision. The [publishing guide](../../../agent/docs/container-publishing.md)
+records the current build and runtime pin.
 
 The prior 2026-11-05 review recorded the following AOM archive comparison:
 Generated AOM 3.14.1 source archives also have new archive hashes. Comparison

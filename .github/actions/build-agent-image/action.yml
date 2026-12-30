@@ -88,6 +88,6 @@ runs:
       env:
         AGENT_IMAGE: ${{ inputs.image }}
       run: |
-        tar -cf - tests | docker run --rm -i --init --read-only --tmpfs /tmp:rw,exec,nosuid,nodev \
+        tar -cf - tests examples/models | docker run --rm -i --init --read-only --tmpfs /tmp:rw,exec,nosuid,nodev \
           -e NOCA_TEST_INSTALLED=1 --entrypoint /bin/bash "$AGENT_IMAGE" -ec \
           'mkdir /tmp/verification; tar -xf - -C /tmp/verification; cd /tmp/verification; python -B -m unittest discover -s tests -q'

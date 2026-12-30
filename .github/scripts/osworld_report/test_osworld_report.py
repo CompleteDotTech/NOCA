@@ -106,8 +106,33 @@ class RunDataTests(unittest.TestCase):
             run = load_run(make_run(Path(tmp), scores={"075": "0.9999999999999999", "084": "0.99999"}), "2.1")
         self.assertEqual([t.task_id for t in run.tasks if t.passed], ["075"])
 
+    def test_nonfinite_csv_cells_are_missing_and_later_rows_still_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_run(Path(tmp), scores={"012": "", "014": "1"})
+            (root / "results.csv").write_text(
+                "task_id,attempt1_score,attempt1_predictions,attempt1_minutes,harness_reruns\n"
+                "012,+Inf,NaN,1e999,-Infinity\n"
+                "014,1,12.0,3.5,2\n"
+            )
+            run = load_run(root, "2.1")
+        missing, valid = run.tasks
+        self.assertEqual((missing.score, missing.predictions, missing.minutes, missing.harness_reruns),
+                         (None, None, None, 0))
+        self.assertEqual((valid.score, valid.predictions, valid.minutes, valid.harness_reruns), (1, 12, 3.5, 2))
+        self.assertEqual(run.scored, [valid])
+        self.assertEqual((run.passes, run.mean), (1, 0.5))
+
 
 class ReportTests(unittest.TestCase):
+    def test_nonfinite_scores_cannot_add_passes_or_corrupt_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rep, "BUCKET", ""):
+            root = make_run(Path(tmp), scores={"012": "NaN", "014": "inf", "025": "0.75"})
+            out = Path(tmp) / "out"
+            rep.main(["--benchmark", "2.1", "--run-dir", str(root), "--out-dir", str(out), "--no-analysis"])
+            data = json.loads(next(out.glob("*.json")).read_text())
+        self.assertEqual(data["scores"], {"012": None, "014": None, "025": 0.75})
+        self.assertEqual((data["pass"], data["tasks"], data["mean"]), (0, 3, 0.25))
+
     def test_previous_entry_is_latest_full_run_of_same_benchmark(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = load_run(make_run(Path(tmp)), "2.1")
@@ -117,7 +142,29 @@ class ReportTests(unittest.TestCase):
             {"run": "c", "benchmark": "1.0", "mode": "full", "start": "2026-11-20T00:00:00+00:00", "report": "c"},
             {"run": "d", "benchmark": "2.1", "mode": "full", "start": "2026-11-30T00:00:00+00:00", "report": "d"},
         ]
+        for entry in index:
+            entry["evaluation_models"] = rep.evaluation_models(run)
         self.assertEqual(rep.previous_entry(index, run)["run"], "b")
+
+    def test_evaluation_models_define_the_21_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_run(Path(tmp))
+            run = load_run(root, "2.1")
+            fixed = load_run(root, "1.0")
+        earlier = {"run": "baseline", "mode": "full", "benchmark": "2.1", "start": "2026-10-01"}
+        legacy = dict(earlier, evaluation_models=rep.evaluation_models(run))
+        run.settings.update(OSWORLD_AGENT_MODEL="astra-openrouter", OSWORLD_EVAL_MODEL_NAME="openai/gpt-6.2-sol",
+                            OSWORLD_USER_SIM_MODEL="openai/gpt-6.1-terra")
+        models = {"judge": "openai/gpt-6.2-sol", "simulator": "openai/gpt-6.1-terra"}
+        index = [earlier, legacy, dict(earlier, evaluation_models=dict(models, judge="other")),
+                 dict(earlier, evaluation_models=dict(models, simulator="other"))]
+        self.assertIsNone(rep.previous_entry(index, run))
+        compatible = dict(earlier, evaluation_models=models)
+        self.assertEqual(rep.previous_entry(index + [compatible], run), compatible)
+        del run.settings["OSWORLD_USER_SIM_MODEL"]
+        self.assertIsNone(rep.previous_entry([earlier], run))
+        old_10 = dict(earlier, benchmark="1.0")
+        self.assertEqual(rep.previous_entry([old_10], fixed), old_10)
 
     def test_render_has_every_section_and_comparison(self):
         with tempfile.TemporaryDirectory() as tmp:

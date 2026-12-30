@@ -374,7 +374,7 @@ Authentication is configured at the owning component: MCP uses `mcp login/logout
 |---|---|
 | `task start <sandbox> --task-id <id> --query "..."` | Create a task with a previously unused ID. Returns after startup is acknowledged, not after task completion. |
 | `task start <sandbox> --task-id <id>` | Resume a resumable persisted task. Omit `--query`; completed, failed, or stopped tasks cannot be resumed as fresh tasks. |
-| `task status/result/events/logs` | Read persisted state. Event/log retrieval is a snapshot, not token streaming. `task events` and `task logs` accept a positive `--limit` to bound the returned event list. |
+| `task status/result/events/logs` | Read persisted snapshots. `events/logs --limit N` selects the latest N events. Adding `--after SEQ` to `task events` selects the first N events with `seq > SEQ`, in sequence order. |
 | `task pause/stop/inject/respond` | Queue cooperative controls, corrections, or responses. Use `--task-id`; responses also identify the request. |
 | `task feedback list/show` | Return input requests; approval requests are available in `task status`. Respond with `--message` for input or `--decision approve\|deny` for approval. |
 | `sandbox list/status/info` | Reconcile live inventory, read a single live state, or show configuration and identity details. |

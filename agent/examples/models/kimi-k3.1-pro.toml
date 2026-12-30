@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Optional native agent example. Use your endpoint's model ID and URL.
+[models.default]
+model = "moonshotai/kimi-k3.1-pro"
+base_url = "https://your-model-endpoint.example/v1"
+constrained_planner_schema = true
+repair_json_arguments = true
+omit_tool_patterns = true
+
+[services]
+base_host = "target.example"

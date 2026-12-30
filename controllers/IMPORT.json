@@ -477,7 +477,6 @@
     "http_auth/openapi.py": "286266f57dcae3dd6b9faf2e286c6357c96f003f1d515fc368512e0089d01a5f",
     "index.html": "0178d16d3878a4eb829fb7cc2ffd6ac03131656165a7743f3c72d4eefd38c09e",
     "install-nemocua-chromium.ps1": "5b473da1078905f27fdeeb9ed394fd730537c535e9c21d5bfabd9cf494fd706e",
-    "linux_ssh_setup.py": "3b0992795d7c233b62b232c76b6c873d3b5ab53ecd938831e17ee104a5628012",
     "nemocua-host-setup.sh": "9a5f4f64c4236d8d064be5ca449d4006ea9c9d8c1f111cba6f233cfc325f71cc",
     "requirements-build.txt": "87bcbc4db9d14c0a4d1fbde83f1984b0e14c59d6eb8d7b539410c6187deb2393",
     "requirements.txt": "f77297e7071a02524e6d51cd6f62c514941d229c5d37af8e205c236fcb286ced",
@@ -512,7 +511,6 @@
     "service_transport.py": "3ce694504889f7e94c326887b53310bdf35193fe4f95ac5b0d5cbed461f27c23",
     "setup.bat": "71638d98767f63505b1a33d5c60d271875d28a22dd0b2745b5e380eed2b25e33",
     "setup.sh": "07e75de6be268f6b96cd4e9aab41eed548faefb004401774f60437cd91c5bdf9",
-    "setup_collossus.py": "51a076bb520107b66af4a8f54cbc34e46a99a65ad3e062da968aa1234dea6d52",
     "ssh_requirements.txt": "34edeaefedb3d3d3f14d18361bddac4b3afe9d018e0178cb8367ee8a8068f67d",
     "start.bat": "7bfb04bd18cf42f99ea8e369f3fd426d46fa74e25cbc49c4e22d0f7fbd6d29b6",
     "start.sh": "b60ade5a805e6e38283abc495cc0fc8116739f6da53fba1193d0466530c04ea8",
@@ -549,7 +547,6 @@
     "tests/test_computer_use_runtime.py": "69c78ef764806cc02a9d3dc364540fc21bdf56ad5899ea42c28b0f0e11c728f1",
     "tests/test_computer_use_zoom.py": "f82a50ebda9b6b9cbebfd77a33e494da124fd450bed4cf4c1a1bda709b48d728",
     "tests/test_dev_tag_pages.py": "3a6e2e4d697f9891d3dd4ef9375db5d4c65142ee6bdd98b940ac053719902390",
-    "tests/test_linux_ssh_setup.py": "e9fc1a3e67cd726b72db258fd01f2d2d426384addf636e84671137b702184ff5",
     "tests/test_macos_deployment.py": "c8a5b5b5597141491e56887c83d7fb97d38debc027b4f3f92541f692d81aded3",
     "tests/test_screenshot_service_runtime.py": "f50788b13e54fcfd78aca8319aa434003a7307a846bf55a79c2b0db7469a0d26",
     "tests/test_service_auth.py": "c71a1c187a95e3b93d7b2c6ec440f74296882541469e9e92fc5d91e7542d038f",
@@ -558,8 +555,7 @@
     "tests/test_service_transport.py": "65ea97ae1c47212451cd1378245153b4e99c4edda13ae63d2fd4879a7f7c50f5",
     "tests/test_setup_sh_runtime.py": "e090771b33de6243eeb10d982a62320717e2a7727a8a4b347d33a4d1234fe58f",
     "tests/test_terminal_file_operations.py": "59f7a77d13fbc24b965a90f0f85f22cc88cd9460e92e093213db210bdd09c388",
-    "tests/test_windows_build_security.py": "6acce7e1f0c5dfd33ea9a967608cc17d9fef42142f1239932bb2197387da8842",
-    "windows_ssh_setup.py": "ecdf889024125d92952f2494e1e58eded04ce3937e6e21a45e16a7f242862dd3"
+    "tests/test_windows_build_security.py": "6acce7e1f0c5dfd33ea9a967608cc17d9fef42142f1239932bb2197387da8842"
   },
   "follow_up_imports": [
     {
@@ -1062,7 +1058,6 @@
     "http_auth/openapi.py": "http_auth/openapi.py",
     "index.html": "index.html",
     "install-nemocua-chromium.ps1": "install-noca-chromium.ps1",
-    "linux_ssh_setup.py": "linux_ssh_setup.py",
     "nemocua-host-setup.sh": "noca-host-setup.sh",
     "requirements-build.txt": "requirements-build.txt",
     "requirements.txt": "requirements.txt",
@@ -1097,7 +1092,6 @@
     "service_transport.py": "service_transport.py",
     "setup.bat": "setup.bat",
     "setup.sh": "setup.sh",
-    "setup_collossus.py": "setup_collossus.py",
     "ssh_requirements.txt": "ssh_requirements.txt",
     "start.bat": "start.bat",
     "start.sh": "start.sh",
@@ -1134,7 +1128,6 @@
     "tests/test_computer_use_runtime.py": "tests/test_computer_use_runtime.py",
     "tests/test_computer_use_zoom.py": "tests/test_computer_use_zoom.py",
     "tests/test_dev_tag_pages.py": "tests/test_dev_tag_pages.py",
-    "tests/test_linux_ssh_setup.py": "tests/test_linux_ssh_setup.py",
     "tests/test_macos_deployment.py": "tests/test_macos_deployment.py",
     "tests/test_screenshot_service_runtime.py": "tests/test_screenshot_service_runtime.py",
     "tests/test_service_auth.py": "tests/test_service_auth.py",
@@ -1143,8 +1136,7 @@
     "tests/test_service_transport.py": "tests/test_service_transport.py",
     "tests/test_setup_sh_runtime.py": "tests/test_setup_sh_runtime.py",
     "tests/test_terminal_file_operations.py": "tests/test_terminal_file_operations.py",
-    "tests/test_windows_build_security.py": "tests/test_windows_build_security.py",
-    "windows_ssh_setup.py": "windows_ssh_setup.py"
+    "tests/test_windows_build_security.py": "tests/test_windows_build_security.py"
   },
   "source_branch": "main-ax",
   "source_commit": "207603560390a17e18597ca8d32ab836ab57c7d2",

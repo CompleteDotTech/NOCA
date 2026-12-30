@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Optional native agent example. Use your endpoint's model ID and URL.
+[models.default]
+model = "deepseek/deepseek-v4.1-flash-1017"
+base_url = "https://your-model-endpoint.example/v1"
+repair_json_arguments = true
+# Keep the original tool schema unless the server rejects regexes.
+
+[services]
+base_host = "target.example"

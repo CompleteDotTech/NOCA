@@ -580,14 +580,34 @@
           "output": {
             "anyOf": [
               {
+                "maxLength": 1048576,
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Operation output",
+            "description": "Complete text or the retained beginning. Combined with output_tail, at most 1 MiB in UTF-8.",
             "title": "Output"
+          },
+          "output_tail": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last up to 4096 UTF-8 bytes of a truncated command, separated from the beginning by omitted text.",
+            "title": "Output Tail"
+          },
+          "output_truncated": {
+            "default": false,
+            "description": "Whether output was omitted due to the size limit.",
+            "title": "Output Truncated",
+            "type": "boolean"
           },
           "return_code": {
             "anyOf": [
@@ -808,7 +828,7 @@
     },
     "/command/execute": {
       "post": {
-        "description": "Runs shell text in the shared persistent shell. HTTP 200 can contain success=false. Timeout defaults to 300 seconds; null/zero selects 30. Its timer excludes lock waiting and setup. No duplicate-execution suppression is provided.",
+        "description": "Runs shell text in the shared persistent shell. HTTP 200 can contain success=false. Up to 1 MiB of normalized UTF-8 text fits in `output` with `output_tail` set to null. For longer results, `output` holds the beginning and `output_tail` holds up to 4,096 bytes from the end within the same 1 MiB limit. `output_truncated=true` indicates an omitted middle section. The exit status is preserved. Timeout defaults to 300 seconds. Null or zero selects 30. The timer covers submission and execution, excluding lock waits and setup. No duplicate-execution suppression is provided.",
         "operationId": "execute_command_command_execute_post",
         "requestBody": {
           "content": {
@@ -1367,7 +1387,7 @@
     },
     "/file/read": {
       "post": {
-        "description": "Reads text directly through filesystem APIs, preserving newline sequences. A failed read becomes HTTP 404, including decoding/permission failures. Relative paths use the tracked directory; null encoding selects the service default.",
+        "description": "Reads text directly through filesystem APIs, preserving newline sequences. If the file or the UTF-8 representation of its decoded text exceeds 1 MiB, the route returns HTTP 413 without partial content. Other read failures return HTTP 404. Relative paths use the tracked directory. Null encoding selects the service default.",
         "operationId": "read_file_file_read_post",
         "requestBody": {
           "content": {
@@ -1419,6 +1439,16 @@
               }
             },
             "description": "The file read failed, including path, permission, or decoding failures."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPError"
+                }
+              }
+            },
+            "description": "File or decoded text exceeds the 1 MiB limit."
           },
           "422": {
             "content": {
@@ -1816,7 +1846,7 @@
     },
     "/operation/output": {
       "post": {
-        "description": "Returns the last assembled output from the shared shell, not a per-operation live stream.",
+        "description": "Returns the last assembled `output`, `output_tail`, and `output_truncated` flag from the shared shell. Both parts share the 1 MiB limit per command. Cancelled commands leave this result unchanged.",
         "operationId": "get_output_operation_output_post",
         "responses": {
           "200": {
@@ -1966,7 +1996,7 @@
     },
     "/operation/{operation_id}": {
       "delete": {
-        "description": "Cancel the Python background task and record cancellation. This does not explicitly stop the shell command; check whether it is still running before submitting commands that depend on its completion.",
+        "description": "Marks the operation cancelled immediately. Commands waiting for the lock are skipped. After dispatch, the command can still affect the target. The service holds the lock and drains output until completion, shell exit, or the original timeout.",
         "operationId": "cancel_operation_operation__operation_id__delete",
         "parameters": [
           {
@@ -2079,7 +2109,7 @@
         "x-fern-slug": "delete-operation-operation_id"
       },
       "get": {
-        "description": "running can mean waiting for the shared shell lock. elapsed_time continues increasing after completion; use completed_at minus started_at for finished duration.",
+        "description": "running can mean waiting for the shared shell lock. If `result.output_truncated` is true, `result.output` and `result.output_tail` contain the beginning and end of the command output within a combined 1 MiB limit. elapsed_time continues increasing after completion. Use completed_at minus started_at for finished duration.",
         "operationId": "get_operation_status_operation__operation_id__get",
         "parameters": [
           {

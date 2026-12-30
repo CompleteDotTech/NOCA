@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Optional native agent example. Use your endpoint's model ID and URL.
+[models.default]
+model = "nvidia/nemotron-3.5-super-vl"
+base_url = "https://your-model-endpoint.example/v1"
+constrained_planner_schema = true
+repair_json_arguments = true
+coordinate_scale = 1000
+parallel_tool_calls = false
+# Leave force_tool_calls unset so tool choice follows the endpoint.
+
+[services]
+base_host = "target.example"

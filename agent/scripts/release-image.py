@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Record tested native images and publish a verified, signed release index."""
+"""Stage tested native images and publish a verified, signed release index."""
 
 import argparse
 import json
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
 REPOSITORY = "ghcr.io/nvidia/noca"
@@ -29,27 +30,46 @@ def validate_release(tag, revision):
         raise ValueError("Expected a supported CLI release tag and its source commit")
 
 
-def record_image(image, architecture, tag, revision, output):
+def candidate_name(suffix):
+    run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    if not run_id.isdecimal() or not attempt.isdecimal():
+        raise ValueError("Invalid release run identity")
+    return f"{REPOSITORY}:build-{run_id}-{attempt}-{suffix}"
+
+
+def stage_image(image, architecture, tag, revision, output):
     validate_release(tag, revision)
     if architecture not in ARCHITECTURES:
         raise ValueError("Unsupported native agent architecture")
     details, = json.loads(run("docker", "image", "inspect", image, capture=True))
     if details["Os"] != "linux" or details["Architecture"] != architecture:
-        raise ValueError("Pushed image does not match the native build target")
+        raise ValueError("Tested image does not match the native build target")
     labels = details["Config"]["Labels"]
     if labels.get("org.opencontainers.image.revision") != revision or labels.get("org.opencontainers.image.version") != tag:
-        raise ValueError("Pushed image does not match the release source labels")
-    digests = {value.removeprefix(REPOSITORY + "@") for value in details["RepoDigests"]
-               if value.startswith(REPOSITORY + "@")}
-    if len(digests) != 1 or not DIGEST.fullmatch(next(iter(digests))):
-        raise ValueError("Expected one pushed manifest digest in the agent repository")
+        raise ValueError("Tested image does not match the release source labels")
+    config = details["Id"]
+    if not DIGEST.fullmatch(config):
+        raise ValueError("Invalid tested image ID")
+    candidate = candidate_name(architecture)
+    # Docker's classic push immediately checks each committed blob with HEAD.
+    # Avoid a false 404 while the registry catches up by using Skopeo's upload response.
+    # Export by ID so a changed local tag cannot substitute another image.
+    with tempfile.TemporaryDirectory() as temp:
+        archive = Path(temp) / "image.tar"
+        digest_file = Path(temp) / "manifest.digest"
+        run("docker", "image", "save", "--output", str(archive), config)
+        run("skopeo", "copy", "--format", "v2s2", "--digestfile", str(digest_file),
+            f"docker-archive:{archive}", f"docker://{candidate}")
+        digest = digest_file.read_text(encoding="utf-8").strip()
+    if not DIGEST.fullmatch(digest):
+        raise ValueError("Invalid candidate manifest digest")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(dict(repository=REPOSITORY, architecture=architecture,
-                                      digest=digests.pop(), revision=revision, tag=tag), indent=2) + "\n",
+                                      digest=digest, config=config, revision=revision, tag=tag), indent=2) + "\n",
                       encoding="utf-8")
 
 
-def read_digests(directory, tag, revision):
+def read_records(directory, tag, revision):
     validate_release(tag, revision)
     if {p.name for p in directory.iterdir()} != {arch + ".json" for arch in ARCHITECTURES}:
         raise ValueError("Release requires exactly one image record for each native architecture")
@@ -61,9 +81,9 @@ def read_digests(directory, tag, revision):
         record = json.loads(path.read_text(encoding="utf-8"))
         if (record.get("repository"), record.get("architecture"), record.get("tag"), record.get("revision")) != (REPOSITORY, arch, tag, revision):
             raise ValueError("Image record does not match the release source and architecture")
-        if not DIGEST.fullmatch(record.get("digest", "")):
+        if not DIGEST.fullmatch(record.get("digest", "")) or not DIGEST.fullmatch(record.get("config", "")):
             raise ValueError("Invalid native image digest")
-        result[arch] = record["digest"]
+        result[arch] = record
     return result
 
 
@@ -82,7 +102,7 @@ def validate_index(index, expected):
 
 
 def publish(directory, tag, revision, latest, output):
-    digests = read_digests(directory, tag, revision)
+    records = read_records(directory, tag, revision)
     if latest and "-dev-" in tag:
         raise ValueError("Development releases cannot update latest")
     for name in ("COSIGN_PRIVATE_KEY", "COSIGN_PASSWORD"):
@@ -92,11 +112,18 @@ def publish(directory, tag, revision, latest, output):
     public = run("cosign", "public-key", "--key", "env://COSIGN_PRIVATE_KEY", capture=True, env=signing_env)
     if public.strip() != PUBLIC_KEY.read_text(encoding="utf-8").strip():
         raise ValueError("Cosign private key does not match the CLI's trusted public key")
-    run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
-    if not run_id.isdecimal() or not attempt.isdecimal():
-        raise ValueError("Invalid release run identity")
-    staging = f"{REPOSITORY}:build-{run_id}-{attempt}-index"
-    sources = [REPOSITORY + "@" + digests[arch] for arch in ARCHITECTURES]
+    staging = candidate_name("index")
+    digests = {}
+    sources = []
+    # The Docker image ID identifies the tested config, including the ordered
+    # filesystem diff IDs. Verify both immutable manifests before signing.
+    for arch, record in records.items():
+        source = REPOSITORY + "@" + record["digest"]
+        raw = run("docker", "buildx", "imagetools", "inspect", "--raw", source, capture=True)
+        if json.loads(raw).get("config", {}).get("digest") != record["config"]:
+            raise ValueError(f"Staged {arch} manifest does not match the tested image")
+        digests[arch] = record["digest"]
+        sources.append(source)
     run("docker", "buildx", "imagetools", "create", "--tag", staging, *sources)
     digest = run("docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", staging, capture=True).strip()
     if not DIGEST.fullmatch(digest):
@@ -127,19 +154,19 @@ def publish(directory, tag, revision, latest, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    record = subparsers.add_parser("record")
-    record.add_argument("--image", required=True)
-    record.add_argument("--architecture", choices=ARCHITECTURES, required=True)
+    stage = subparsers.add_parser("stage")
+    stage.add_argument("--image", required=True)
+    stage.add_argument("--architecture", choices=ARCHITECTURES, required=True)
     publish_parser = subparsers.add_parser("publish")
     publish_parser.add_argument("--directory", type=Path, required=True)
     publish_parser.add_argument("--latest", action="store_true")
-    for command in (record, publish_parser):
+    for command in (stage, publish_parser):
         command.add_argument("--tag", required=True)
         command.add_argument("--revision", required=True)
         command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "record":
-        record_image(args.image, args.architecture, args.tag, args.revision, args.output)
+    if args.command == "stage":
+        stage_image(args.image, args.architecture, args.tag, args.revision, args.output)
     else:
         publish(args.directory, args.tag, args.revision, args.latest, args.output)
 

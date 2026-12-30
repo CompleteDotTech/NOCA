@@ -80,6 +80,9 @@ planner, assessor, executor, vision and compaction calls. Retried failures are:
 - responses with `finish_reason = "content_filter"`, up to two immediate retries
 
 All of these share one retry limit and time window per logical request.
+The agent skips retries when the NOCA router marks a 502 response with
+`X-NOCA-Router-Error: response_too_large`. The provider's response exceeded
+the router's 50 MiB limit for buffered responses.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -102,7 +105,18 @@ exchange and asks for a shorter response. A truncated plan gets a brevity remind
 For `max` or `xhigh` reasoning effort the planner also tries lower effort levels.
 These recovery calls are separate from provider retries and use the task's request budget.
 
+### Plan corrections
+
+The planner asks for a correction when the raw JSON repeats a key in the
+same object (for example, two `steps` fields) or two keys such as `$1` and
+`1` refer to the same position. This protects steps and requirements from
+being overwritten. Each correction uses the remaining request budget.
+
 ### Tools
+
+For Gemini computer actions, an explicit `"value": null` on `set_value` reaches
+validation like any other value. Omitting the field is still invalid. Malformed
+arguments use the normal tool correction budget before any action is sent.
 
 Tool failures are handled by what the tool could have changed.
 
@@ -117,6 +131,12 @@ Tool failures are handled by what the tool could have changed.
   a possible side effect, the step ends with `uncertain_call_id` and the agent
   reconciles the target's state before continuing.
 - Calls rejected before they are sent are never marked uncertain.
+- When the browser controller explicitly confirms a missing element, no
+  copyable text or an invalid option index before the requested action ran,
+  the executor skips the remaining calls in that prediction. The model can
+  correct its request in the same session under the usual approval and retry
+  limits. The client never resends the request automatically. A bare 404 or
+  422 from an older controller still leaves a mutating call uncertain.
 
 `tool_retries` (default 3) caps consecutive corrections per tool. When they run out,
 the step fails with the last read-tool failure code (for example

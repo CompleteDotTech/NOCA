@@ -139,6 +139,56 @@ class CommandTests(unittest.TestCase):
                     invoke(args)
                 self.assertEqual(caught.exception.code, 0)
 
+    def test_model_settings_preview_is_read_only_and_excludes_credentials(self):
+        router = "http://host.openshell.internal:8090/v1"
+        config = VALID.replace("https://model.example/v1", router)
+        config += ('\n[sandbox_model_overrides.default]\nprofile_model="local:qwen/qwen3.6-35b-a3b"\n'
+                   'repair_json_arguments=false\n[models.planner]\nmodel="direct"\n'
+                   'base_url="https://private.example"\napi_key="planner-secret"\n')
+        self.config.write_text(config)
+        args = ["--config", str(self.config), "config", "--model-settings", "--model-profiles"]
+        profiles = {"test-model": "local:qwen/qwen3.6-35b-a3b", "direct": "local:qwen4-35b-a3b"}
+        with patch("noca_agent.credentials.resolve_settings", side_effect=AssertionError("credentials")):
+            code, out, err = invoke(args + [json.dumps(profiles)])
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)["data"]
+        self.assertEqual(set(data), {"default", "planner"})
+        self.assertEqual(data["default"]["model"], "test-model")
+        self.assertEqual(data["default"]["profile_model"], profiles["test-model"])
+        self.assertEqual(data["default"]["overrides"], {"repair_json_arguments": False})
+        self.assertEqual(data["default"]["effective"]["coordinate_scale"], 1000)
+        self.assertFalse(data["default"]["effective"]["repair_json_arguments"])
+        self.assertIsNone(data["planner"]["profile_model"])
+        for hidden in ("secret", "example", "api_key", "base_url", router, "services", "state_dir"):
+            self.assertNotIn(hidden, out)
+        profiles["test-model"] = "anthropic:claude-sonnet-5-5"
+        code, out, _ = invoke(args + [json.dumps(profiles)])
+        self.assertEqual(code, 0)
+        default = json.loads(out)["data"]["default"]
+        self.assertEqual(default["overrides"], {})
+        self.assertEqual(default["inactive_overrides_for"], "local:qwen/qwen3.6-35b-a3b")
+        self.assertIsNone(default["effective"]["coordinate_scale"])
+        self.assertEqual(self.config.read_text(), config)
+
+    def test_model_profiles_only_accept_an_alias_map_in_preview(self):
+        for args in (["--model-profiles", "{}"], ["--model-settings", "--check"],
+                     ["--model-settings", "--model-profiles", "bad-secret"],
+                     ["--model-settings", "--model-profiles", '{"bad alias":"openai:example"}'],
+                     ["--model-settings", "--model-profiles", '{"alias":"openai:sk-secret"}'],
+                     ["--model-settings", "--model-profiles", '{"alias":{"token":"secret"}}']):
+            with self.subTest(args=args):
+                code, out, err = invoke(["config", *args])
+                self.assertEqual(code, 2)
+                self.assertNotIn("secret", out + err)
+
+    def test_model_settings_redact_misplaced_credentials(self):
+        self.config.write_text(VALID.replace('model = "test-model"', 'model = "sk-secret"\n'
+                                            'profile_model = "local:https://example.invalid/?key=secret"'))
+        code, out, err = invoke(["--config", str(self.config), "config", "--model-settings"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("secret", out + err)
+        self.assertNotIn("example.invalid", out + err)
+
     def test_all_task_commands_parse(self):
         cases = [
             ["run", "--query", "Build it", "--mode", "sequential"],

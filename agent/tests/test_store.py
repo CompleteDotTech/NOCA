@@ -450,6 +450,118 @@ with s.runner("t"):
         with self.assertRaisesRegex(StoreError, "unsupported_schema"):
             Store(self.root).read_task("t")
 
+    def _fresh_process(self, code, *args):
+        proc = subprocess.run(
+            [sys.executable, "-c", code, *args], capture_output=True, text=True,
+            env=self.child_env, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_result_type_hints_resolve_on_demand(self):
+        self._fresh_process("""import sys
+from typing import get_type_hints
+import noca_agent
+from noca_agent.store import Store, decode_result, encode_result
+
+assert not hasattr(noca_agent, "unknown_attribute")
+assert "noca_agent.executor" not in sys.modules
+result = get_type_hints(decode_result)["return"]
+from noca_agent.executor import ExecutionResult
+assert result is ExecutionResult
+assert get_type_hints(encode_result)["result"] is ExecutionResult
+assert get_type_hints(Store.save_progress)["results"] == list[ExecutionResult]
+assert get_type_hints(Store.step_history)["return"] == list[ExecutionResult]
+assert get_type_hints(Store.latest_result)["return"] is ExecutionResult
+""")
+
+    def test_store_result_types_remain_importable(self):
+        self._fresh_process("""import sys
+from noca_agent import store
+assert not hasattr(store, "unknown_attribute")
+assert "noca_agent.executor" not in sys.modules
+from noca_agent.store import ExecutionResult, HumanRequest, Observation, StepOutput
+from noca_agent import executor
+for cls in (ExecutionResult, HumanRequest, Observation, StepOutput):
+    assert cls is getattr(executor, cls.__name__)
+""")
+
+    def test_invalid_result_preserves_reader_errors(self):
+        with self.store.runner("t") as token:
+            self.save(token, results=[self.result()], status="paused")
+        with sqlite3.connect(self.store.path) as db:
+            db.execute("UPDATE steps SET result='{' WHERE task_id='t'")
+        with self.assertRaises(json.JSONDecodeError):
+            self.store.latest_result("t", "s")
+        with self.assertRaisesRegex(StoreError, "invalid_stored_data"):
+            self.store.step_history("t", "s")
+        with self.assertRaisesRegex(StoreError, "invalid_stored_data"):
+            self.store.read_task("t")
+
+    def test_cold_snapshot_includes_control_queued_during_import(self):
+        with self.store.runner("t") as token:
+            self.save(token, results=[self.result()], status="paused")
+        code = """import json, sys
+from pathlib import Path
+from noca_agent.store import Store
+
+store = Store(Path(sys.argv[1]))
+class QueueOnImport:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "noca_agent.executor":
+            store.queue_control("t", "stop", "stop")
+
+sys.meta_path.insert(0, QueueOnImport())
+print(json.dumps(store.read_task("t")))
+"""
+        task = json.loads(self._fresh_process(code, self.root))
+        self.assertEqual([r["id"] for r in task["requests"]], ["stop"])
+        self.assertEqual(task, self.store.read_task("t"))
+
+    def test_saved_results_are_decoded_outside_sqlite_transactions(self):
+        from unittest.mock import patch
+
+        with self.store.runner("t") as token:
+            self.save(token, results=[self.result()], status="paused")
+
+        def checked_decode(*args, **kwargs):
+            # A reader pinning the WAL would prevent checkpointing the new frame.
+            with sqlite3.connect(self.store.path, timeout=0) as writer:
+                writer.execute("UPDATE tasks SET revision=revision+1 WHERE id='t'")
+                writer.commit()
+                busy, _, _ = writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                self.assertEqual(busy, 0)
+            return decode_result(*args, **kwargs)
+
+        with patch("noca_agent.store.decode_result", side_effect=checked_decode) as decode:
+            self.store.read_task("t")
+            self.store.step_history("t", "s")
+            self.store.latest_result("t", "s")
+            self.assertEqual(decode.call_count, 3)
+
+    def test_offline_queries_do_not_import_model_runtime(self):
+        code = """import sys
+from noca_agent.cli import main
+
+status = main()
+loaded = {"noca_agent.executor", "pydantic_ai"}.intersection(sys.modules)
+if loaded:
+    raise AssertionError(f"Unexpected runtime imports: {sorted(loaded)}")
+raise SystemExit(status)
+"""
+        task = self.store.read_task("t")
+        for command, expected in (
+            ("list", {"tasks": self.store.list_tasks()}),
+            ("events", {"events": self.store.events("t")}),
+            ("status", task),
+            ("result", task),
+        ):
+            with self.subTest(command=command):
+                args = ["--state-dir", self.root, command]
+                if command != "list":
+                    args.extend(["--task-id", "t"])
+                self.assertEqual(json.loads(self._fresh_process(code, *args))["data"], expected)
+
     def test_cli_queries_in_fresh_process_without_model_configuration(self):
         with self.store.runner("t") as token:
             self.save(token, status="running")

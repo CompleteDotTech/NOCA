@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Optional native agent example. Use your endpoint's model ID and URL.
+[models.default]
+model = "qwen/qwen3.6-27b"
+base_url = "https://your-model-endpoint.example/v1"
+coordinate_scale = 1000
+repair_json_arguments = true
+
+[services]
+base_host = "target.example"

@@ -36,17 +36,32 @@ supplied for Ubuntu 24.04; this record does not create or close an approval.
 The image's `/opt/nvidia/ubuntu-base-image/` files identify its package versions
 and build. Those metadata files alone are not source delivery.
 
-Expat is pinned to `libexpat1=2.6.1-2ubuntu0.9` in both the build and runtime
-APT installation steps. The same exact revision is recorded in the license
-registry and source plan for AMD64 and ARM64. A mirror must provide that revision
-for the build to proceed. Matching sources and distribution patches are delivered
-inside each final image.
+The build and runtime stages pin `libexpat1=2.6.1-2ubuntu0.10` on AMD64 and
+ARM64. The license registry and source plan use the same revision. The copyright
+files in both Ubuntu packages and the source package's `debian/copyright` match
+the retained text for `2.6.1-2ubuntu0.9` byte for byte. Each final image includes
+the matching sources and distribution patches.
 
 The package registry and source plan include Ubuntu's Python
 `3.12.3-1ubuntu0.19` and setuptools `68.1.2-2ubuntu1.3` security updates.
 Their source packaging `debian/copyright` files were compared byte-for-byte
 with the previous revisions and are unchanged; the existing license-text
 hashes remain valid. Exact installed-package matching remains enforced.
+
+Both stages pin `libsqlite3-0=3.45.1-1ubuntu2.15` on AMD64 and ARM64.
+The [SQLite review](../compliance/SQLITE_UPDATE.md) records the binary and
+source checksums and the comparison with the previous copyright text.
+
+The registry and source plan use Ubuntu `krb5` revision `1.20.1-6ubuntu2.13`
+for `libgssapi-krb5-2`, `libk5crypto3`, `libkrb5-3` and `libkrb5support0`.
+The copyright files from all four packages on AMD64 and ARM64 and the
+matching source package's `debian/copyright` are byte-identical to the
+retained text for revision `1.20.1-6ubuntu2.12`. The four packages share
+one [verified copyright file](../third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13.txt).
+
+The agent locks `dnspython` to `2.9.2`. Its wheel and source archive contain
+the same ISC license text as the [retained 2.9.1 license](../../third_party/licenses/python/dnspython@2.9.1/licenses/LICENSE).
+The source plan records the 2.9.2 archive URL and SHA-256 digest from `uv.lock`.
 
 All image stages refresh APT indexes through `scripts/apt-update.sh`, using
 hash-addressed indexes and up to three complete refresh attempts, with 5s and

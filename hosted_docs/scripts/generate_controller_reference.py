@@ -226,7 +226,9 @@ def shared_errors(document, name):
             if path not in {'/', '/health', '/test', '/status'}:
                 errors[500] = 'Unhandled route error. Some utility handlers also wrap service-unavailable errors as 500.'
             if path == '/operation/{operation_id}': errors[404] = 'Operation is absent, or cancellation was requested after completion.'
-            if path == '/file/read': errors[404] = 'The file read failed, including path, permission, or decoding failures.'
+            if path == '/file/read':
+                errors[404] = 'The file read failed, including path, permission, or decoding failures.'
+                op['responses']['413'] = response(ref('HTTPError'), op['responses']['413']['description'])
             if path in {'/file/write', '/command/working-directory'} and method == 'post': errors[400] = 'File write or directory selection failed.'
         for status, description in errors.items():
             key = str(status)
@@ -345,16 +347,16 @@ def terminal_responses(document):
         elif path == '/operation/cleanup': schema = ref('TerminalResponse')
         if schema: op['responses']['200'] = response(schema)
     notes = {
-        ('/command/execute','post'): 'Runs shell text in the shared persistent shell. HTTP 200 can contain success=false. Timeout defaults to 300 seconds; null/zero selects 30. Its timer excludes lock waiting and setup. No duplicate-execution suppression is provided.',
+        ('/command/execute','post'): 'Runs shell text in the shared persistent shell. HTTP 200 can contain success=false. Up to 1 MiB of normalized UTF-8 text fits in `output` with `output_tail` set to null. For longer results, `output` holds the beginning and `output_tail` holds up to 4,096 bytes from the end within the same 1 MiB limit. `output_truncated=true` indicates an omitted middle section. The exit status is preserved. Timeout defaults to 300 seconds. Null or zero selects 30. The timer covers submission and execution, excluding lock waits and setup. No duplicate-execution suppression is provided.',
         ('/command/execute-async','post'): 'Start a background command and return an operation ID with status `started`. Poll that ID for execution status and results. `working_directory` changes the shared directory before the command is queued. An invalid directory returns HTTP 500.',
         ('/command/working-directory','post'): 'path is a required query parameter, not a JSON body. Relative values resolve against the service process directory. The recorded directory applies before a later shell command.',
-        ('/operation/{operation_id}','get'): 'running can mean waiting for the shared shell lock. elapsed_time continues increasing after completion; use completed_at minus started_at for finished duration.',
-        ('/operation/{operation_id}','delete'): 'Cancel the Python background task and record cancellation. This does not explicitly stop the shell command; check whether it is still running before submitting commands that depend on its completion.',
+        ('/operation/{operation_id}','get'): 'running can mean waiting for the shared shell lock. If `result.output_truncated` is true, `result.output` and `result.output_tail` contain the beginning and end of the command output within a combined 1 MiB limit. elapsed_time continues increasing after completion. Use completed_at minus started_at for finished duration.',
+        ('/operation/{operation_id}','delete'): 'Marks the operation cancelled immediately. Commands waiting for the lock are skipped. After dispatch, the command can still affect the target. The service holds the lock and drains output until completion, shell exit, or the original timeout.',
         ('/operation/','get'): 'Includes completed records awaiting cleanup. Values contain metadata, not the nested final result; request the individual operation to retrieve its result.',
-        ('/operation/output','post'): 'Returns the last assembled output from the shared shell, not a per-operation live stream.',
+        ('/operation/output','post'): 'Returns the last assembled `output`, `output_tail`, and `output_truncated` flag from the shared shell. Both parts share the 1 MiB limit per command. Cancelled commands leave this result unchanged.',
         ('/operation/state','post'): 'output is a text representation containing working_directory, active_operations, and process_alive. It is not a nested JSON object.',
         ('/operation/cleanup','post'): 'Removes records with completion timestamps. Does not reset the shell, clear environment variables, or cancel running work.',
-        ('/file/read','post'): 'Reads text directly through filesystem APIs, preserving newline sequences. A failed read becomes HTTP 404, including decoding/permission failures. Relative paths use the tracked directory; null encoding selects the service default.',
+        ('/file/read','post'): 'Reads text directly through filesystem APIs, preserving newline sequences. If the file or the UTF-8 representation of its decoded text exceeds 1 MiB, the route returns HTTP 413 without partial content. Other read failures return HTTP 404. Relative paths use the tracked directory. Null encoding selects the service default.',
         ('/file/write','post'): 'Encodes before opening, then replaces file content. No parent creation or atomic rename. A failed write becomes HTTP 400. File operations execute outside the shell command lock.',
         ('/file/exists','post'): 'Returns the string True or False under output. Relative paths use the tracked directory. A helper failure may be represented by success=false at HTTP 200.',
         ('/file/is-directory','post'): 'Returns the string True or False under output. This is a filesystem predicate, not a shell command.'}

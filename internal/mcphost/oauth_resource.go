@@ -54,7 +54,7 @@ func declaredResource(ctx context.Context, endpoint *url.URL, headers []string) 
 	candidates = append(candidates, path.String())
 	path.Path = "/.well-known/oauth-protected-resource"
 	candidates = append(candidates, path.String())
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	client := &http.Client{Transport: hostHTTPTransport, Timeout: 15 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > 5 || !safeOAuthURL(req.URL) || req.URL.User != nil {
 			return relay.Failure("oauth_failed")
 		}

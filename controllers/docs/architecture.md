@@ -239,7 +239,7 @@ target without preserving its page or DOM indices. See [browser tab lifecycle](b
 
 For synchronous terminal execution, the route awaits the singleton service's
 command lock, then submits command text and a completion marker to the persistent
-shell. A reader thread feeds its output queue. The coroutine returns on the
+shell. A reader thread fills a bounded buffer for that command. The coroutine returns on the
 marker, shell exit, or command timeout. The async route creates an operation
 record and schedules the same command path; it does not allocate another shell.
 File routes call Python filesystem operations independently of that lock.

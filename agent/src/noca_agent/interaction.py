@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TYPE_CHECKING
 from urllib.parse import quote
 
 import httpx2
@@ -17,10 +17,104 @@ from pydantic_ai import ModelRetry
 from .clients import ServiceError, required
 from .interaction_models import Action
 
+if TYPE_CHECKING:
+    from .executor import Observation
+
+
+def grid_point(size: tuple[int, int], scale: int, x: float, y: float) -> tuple[int, int]:
+    """Map the inclusive grid edges to the first and last addressable pixels."""
+    if not (0 <= x <= scale and 0 <= y <= scale):
+        raise ModelRetry(f"Screenshot coordinates must be within the 0-{scale} grid.")
+    width, height = size
+    return min(round(x * width / scale), width - 1), min(round(y * height / scale), height - 1)
+
+
+def grid_region(size: tuple[int, int], scale: int, x: float, y: float,
+                width: float, height: float) -> tuple[int, int, int, int]:
+    """Round both edges together so a valid region stays inside the screenshot."""
+    if not (0 <= x < scale and 0 <= y < scale and width > 0 and height > 0
+            and x + width <= scale and y + height <= scale):
+        raise ModelRetry(f"The entire screenshot region must fit within the 0-{scale} grid.")
+    left, top = grid_point(size, scale, x, y)
+    right = round((x + width) * size[0] / scale)
+    bottom = round((y + height) * size[1] / scale)
+    return left, top, max(1, right - left), max(1, bottom - top)
+
 
 class ComputerInteraction:
     def __init__(self, clients):
         self.clients = clients
+        self._geometry: dict[str, tuple[int, int]] = {}
+
+    @property
+    def coordinate_scale(self) -> int | None:
+        return self.clients.settings.compatibility_for("computer_use").coordinate_scale
+
+    def _remember_geometry(self, data: dict) -> None:
+        """Read only controller-defined visual states, never arbitrary nested content."""
+        def remember(header, visual):
+            if not isinstance(header, dict) or not isinstance(visual, dict):
+                return
+            state_id = header.get("state_id")
+            geometry = visual.get("geometry")
+            if (not isinstance(state_id, str) or not state_id or header.get("lane", "visual") != "visual"
+                    or not isinstance(geometry, dict) or "observation_error" in visual):
+                return
+            width, height = geometry.get("image_width_px"), geometry.get("image_height_px")
+            if all(type(n) is int and 1 <= n <= 1_000_000 for n in (width, height)):
+                self._geometry[state_id] = (width, height)
+                if len(self._geometry) > 256:
+                    del self._geometry[next(iter(self._geometry))]
+
+        state = data.get("state")
+        if isinstance(state, dict):
+            remember(state.get("header"), state)
+        results = data.get("results")
+        if isinstance(results, list):
+            for result in results:
+                successor = result.get("successor") if isinstance(result, dict) else None
+                if isinstance(successor, dict):
+                    remember(successor, successor.get("visual"))
+        final = data.get("final_successor")
+        if isinstance(final, dict):
+            remember(final, final.get("visual"))
+
+    def restore_geometry(self, observations: list[Observation]) -> None:
+        """Restore the state an approved action references, even after a fresh capture."""
+        if self.coordinate_scale is None:
+            return
+        for observation in observations:
+            result = observation.result
+            if observation.tool not in ("computer", "computer_action") or not isinstance(result, dict):
+                continue
+            if observation.tool == "computer":  # The optional parser wraps the original result.
+                result = result.get("observation", result)
+            if (isinstance(result, dict) and result.get("ok") is True
+                    and "observation_error" not in result and isinstance(result.get("data"), dict)):
+                self._remember_geometry(result["data"])
+
+    def _action_payload(self, state_id: str, actions: list[Action]) -> list[dict]:
+        # Convert fresh copies only. Approval, retries and history use the model's original units.
+        payload = [action.model_dump(by_alias=True) for action in actions]
+        scale = self.coordinate_scale
+        if scale is None:
+            return payload
+        for action in payload:
+            for key in ("target", "from", "to"):
+                target = action.get(key, {})
+                spec = target.get("point") or target.get("region")
+                if not spec or spec["space"] != "capture_px":
+                    continue
+                size = self._geometry.get(state_id)
+                if size is None:
+                    raise ModelRetry("Use the state_id of a fresh computer screenshot for capture_px. "
+                                     "For an accessibility snapshot use its refs or desktop_px bounds.")
+                if "point" in target:
+                    spec["x"], spec["y"] = grid_point(size, scale, spec["x"], spec["y"])
+                else:
+                    spec["x"], spec["y"], spec["width"], spec["height"] = grid_region(
+                        size, scale, spec["x"], spec["y"], spec["width"], spec["height"])
+        return payload
 
     async def _image(self, payload: dict) -> str:
         if payload.get("media_type") != "image/png":
@@ -85,7 +179,10 @@ class ComputerInteraction:
         )
         if envelope.get("ok") is not True or not isinstance(envelope.get("data"), dict):
             raise ServiceError("invalid_interaction_response", uncertain=mutating)
-        return await self._materialize(envelope)
+        result = await self._materialize(envelope)
+        if route in ("/screenshot/", "/actions") and self.coordinate_scale is not None:
+            self._remember_geometry(result["data"])
+        return result
 
     async def computer(
         self,
@@ -132,7 +229,7 @@ class ComputerInteraction:
         be reused only with the identical request, never for a different action.
         """
         required(state_id=state_id, actions=actions)
-        data = {"state_id": state_id, "actions": [a.model_dump(by_alias=True) for a in actions],
+        data = {"state_id": state_id, "actions": self._action_payload(state_id, actions),
                 "deadline_ms": deadline_ms}
         if idempotency_key is not None:
             data["idempotency_key"] = idempotency_key

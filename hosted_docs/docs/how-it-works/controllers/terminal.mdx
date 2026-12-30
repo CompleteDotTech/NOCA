@@ -12,7 +12,7 @@ The terminal controller exposes shell commands and text-file operations over HTT
 - **Transport:** server TLS credentials, bearer-token configuration, and client trust for the target address.
 - **Shell:** Bash on Linux/macOS or PowerShell on Windows. A graphical desktop and browser are unnecessary.
 - **Permissions:** the service account must be able to execute the intended programs and access the selected files/directories.
-- **Listener:** source mode defaults to `0.0.0.0:8002` and honors `TERMINAL_HOST` / `TERMINAL_PORT`; the packaged launcher fixes that address and port.
+- Both the source runner and the packaged launcher default to `0.0.0.0:8002`. Set `TERMINAL_HOST` and `TERMINAL_PORT` to choose a different listener address and port.
 
 All accepted tokens can access the shared shell, directory state, and operation records. Use a dedicated instance/account when separate execution state is required. [Controller configuration](/docs/how-it-works/controllers/configuration) lists startup directory, encoding, and cleanup settings; direct entrypoints do not automatically load environment files.
 
@@ -43,7 +43,7 @@ Command, file, and operation-status routes declare response models. Some utility
 | `POST /command/execute` | Required string `command`; optional numeric `timeout` in seconds (default 300) and `working_directory` | Waits for a command result |
 | `POST /command/execute-async` | Same fields as synchronous execution | Returns `operation_id` and admission `status: "started"` |
 | `GET /operation/{operation_id}` | Operation ID in the URL | Record status, timestamps, command metadata, and nullable `result` |
-| `POST /file/read` | Required `path`; optional `encoding` (default `utf-8`) | Text under `output` with `success`/`error` |
+| `POST /file/read` | Required `path`; optional `encoding` (default `utf-8`) | Complete text under `output`, or HTTP 413 if too large |
 | `POST /file/write` | Required `path` and string `content`; optional `encoding` | Write outcome with `success`/`error` |
 | `POST /file/exists`, `POST /file/is-directory` | Required `path` | Boolean text (`"True"` or `"False"`) under `output` |
 | `POST /command/working-directory` | Required `path` query parameter | Tracked `working_directory` |
@@ -57,7 +57,9 @@ A terminal command is shell code for the target platform; `command` is not an ex
 | Response field | Meaning |
 | --- | --- |
 | `success` | Whether the command or file operation succeeded; HTTP success alone is insufficient |
-| `output` | Combined stdout/stderr for commands, or text returned by a file/utility operation |
+| `output` | Combined stdout/stderr for commands, or its beginning when truncated. File and utility operations return their text here |
+| `output_tail` | Up to 4,096 UTF-8 bytes from the end of a truncated command's output, otherwise null |
+| `output_truncated` | Defaults to `false`. A value of `true` means text between `output` and `output_tail` was omitted |
 | `error` | Error description or null |
 | `return_code` | Command exit status when available; file helpers also use numeric success/failure codes |
 | `working_directory` | Controller's tracked directory after execution |
@@ -86,14 +88,20 @@ The async admission response contains:
 
 Output is text assembled from lines joined with `\n`. An unterminated final output line is retained, but original line endings are not. There is no separate stderr stream or interactive pseudo-terminal (PTY); commands that require terminal editors or interactive input do not fit this request/completion protocol.
 
+Each command returns up to **1 MiB (1,048,576 bytes)** of combined stdout and stderr. The controller normalizes line endings and replaces invalid UTF-8 sequences with the Unicode replacement character (U+FFFD) before counting bytes. These replacements leave the command's exit status unchanged.
+
+If the text fits, `output` contains the complete text and `output_tail` is null. For larger results, `output` holds the beginning and `output_tail` holds up to 4,096 UTF-8 bytes from the end, including any final errors that fit. Both parts share the 1 MiB limit and preserve complete characters. The controller sets `output_truncated` to `true` when it omits the middle. It reads through the completion marker to preserve exit status and shell state.
+
+For a truncated result, the NOCA agent shows the model the first 4,096 characters of `output` plus `output_tail`. The saved observation keeps the entire controller result. Either view can omit a matching entry. Use a targeted read-only check before concluding that an entry is missing.
+
 ### Submit and poll an asynchronous command
 
 1. Submit `POST /command/execute-async` and retain `operation_id` from the admission response.
 2. Poll `GET /operation/{operation_id}`. A record is initially `pending`; its task changes it to `running` before waiting for the command lock.
-3. Wait for `completed`, `failed`, or `cancelled`. Inspect the nested `result.success`, `result.return_code`, output, and error when present.
+3. Wait for `completed`, `failed`, or `cancelled`. Inspect `result.success`, `result.return_code`, and `result.error`. If `result.output_truncated` is true, read both `result.output` and `result.output_tail`.
 4. Use `GET /operation/` to list retained records. It returns `operations` keyed by ID plus `count`, including completed records awaiting cleanup.
 
-Several records can report `running` while only one command is executing. The registry has no enforced active-operation count limit; control submission concurrency at the client.
+Several records can report `running` while only one command is executing. The 1 MiB limit applies per command. The registry has no limit on the number or total size of records, so control submission concurrency at the client.
 
 Polling includes the original command, execution timeout, creation-time working directory, timestamps, and nullable result. The result's directory can differ from the creation-time metadata. `elapsed_time` is calculated from current wall time even after completion; use `completed_at - started_at` for finished duration.
 
@@ -110,7 +118,7 @@ For example, if request A selects `/tmp/a` while queued and request B then selec
 
 File APIs expand `~` and resolve relative paths against the tracked directory. They use filesystem operations directly and execute outside the command lock:
 
-- **Read:** `/file/read` returns text and preserves newline sequences.
+- **Read** operations through `/file/read` preserve newline sequences. If the file or the UTF-8 representation of its decoded text exceeds 1 MiB, the route returns HTTP 413 with an error in `detail` and no partial content. Path, permission, and decoding failures return HTTP 404.
 - **Write:** `/file/write` encodes text before opening the destination, then replaces its contents. It does not create parents or use an atomic temporary-file rename.
 - **Check:** `/file/exists` and `/file/is-directory` return boolean text under `output`.
 - **Encoding:** requests default to UTF-8; null selects the configured service encoding.
@@ -123,7 +131,7 @@ Operation records are separate from target files and shell state:
 | --- | --- |
 | Periodic cleanup | Removes finished records older than the configured interval, default 3600 seconds |
 | `POST /operation/cleanup` | Removes all records with completion timestamps; does not cancel work or reset the shell |
-| `POST /operation/output` | Returns the last assembled output, without per-operation streaming |
+| `POST /operation/output` | Returns the last assembled `output`, `output_tail`, and `output_truncated` flag |
 | `POST /operation/state` | Returns shared directory, operation count, and shell liveness as text in `output` |
 
 ## Outcomes and recovery
@@ -138,26 +146,24 @@ Detached programs can emit output after a request completes, weakening attributi
 
 ### Timeouts and cancellation
 
-`DELETE /operation/{operation_id}` requests cancellation of the tracked background task. It does not explicitly terminate the native shell command.
+`DELETE /operation/{operation_id}` immediately marks the operation `cancelled`. The effect depends on whether the command has reached the shell.
 
-The request timeout defaults to 300 seconds; explicit null or zero selects the service's 30-second fallback. Use a positive timeout for predictable behavior. Its timer starts after command-lock acquisition, directory preparation, and command submission; it does not bound queue waiting. An HTTP client's timeout is independent.
+The request timeout defaults to 300 seconds. Explicit null or zero selects the service's 30-second fallback. Use a positive timeout for predictable behavior. The timer covers writing the command to the shell and waiting for completion. It excludes waiting for the lock and preparing the shell and directory. An HTTP client's timeout is independent.
 
 | Event | What is known | What to do next |
 | --- | --- | --- |
 | Command exits nonzero | Exit status and collected output are returned; the parent shell normally remains alive. | Inspect the failure and shared state before the next command. |
-| Execution timeout | The service closes its shell and discards its output queue. Partial output is not returned by the timeout branch. | Inspect target effects, then expect a replacement shell and lost shell variables on the next command. |
+| Execution timeout | The service closes the shell and discards partial output. | Inspect target effects, then expect a replacement shell and lost shell variables on the next command. |
 | HTTP client stops waiting | The client did not receive a result; there is no general command rollback guarantee. | Poll a known async operation, or inspect the target before repeating synchronous work. |
-| Async task cancelled while queued | The task can stop before writing its command. | The record alone does not prove which stage it reached. |
-| Async task cancelled after submission | The Python task stops; cancellation does not explicitly terminate/reset the native shell. | Inspect native process state externally before issuing dependent commands. |
+| Async task cancelled while waiting for the lock | The service skips the command. | Check the shared working directory if the request changed it at admission. |
+| Async task cancelled after dispatch | The command may keep running. The service holds the lock and drains its output until completion, shell exit, or the original timeout. | Check target effects before retrying. Later commands wait for the lock. |
 
 After execution timeout, a subsequent command creates a replacement shell. Previously exported shell variables are lost, while files written before the timeout may remain. Shell termination does not guarantee termination of detached child processes. The tracked directory is retained; if it no longer exists, shell initialization falls back to the service user's home.
 
-Cancelling an async operation is materially different from that timeout path.
-Cancellation can release the Python command lock while the native command and
-its output are still active. There is no cancellation handshake proving that
-subsequent commands can safely share that shell. `/operation/cleanup` does not
-repair this condition. Use the service's owning process manager and target-side
-process inspection when the shell must be stopped or replaced.
+The `cancelled` status alone cannot tell you whether the command reached the
+shell. A cancelled command that finishes normally can still change shell
+variables and the working directory. Its output never replaces the previous
+result at `POST /operation/output`.
 
 ### Shutdown and restart
 

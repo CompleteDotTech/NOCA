@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from core.runtime import configure_logging, hide_console_window, log_runtime_context
-from service_transport import uvicorn_tls_kwargs
+from service_transport import listener_host, listener_port, uvicorn_tls_kwargs
 
 
 LOG_FILE = configure_logging()
@@ -30,6 +30,11 @@ def main():
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
     try:
+        # browser-use can load a local .env while importing the application.
+        # Select the listener from the launch environment before that happens.
+        host = listener_host("BROWSER_HOST", "0.0.0.0")
+        port = listener_port("BROWSER_PORT", 8001)
+
         # Handle PyInstaller bundled vs normal execution
         if getattr(sys, "frozen", False):
             # Running in PyInstaller bundle
@@ -60,8 +65,11 @@ def main():
         from main import app
 
         tls_kwargs = uvicorn_tls_kwargs()
-        scheme = "https" if tls_kwargs else "http"
-        logger.info("Starting Browser Use service on %s://0.0.0.0:8001...", scheme)
+        logger.info(
+            "Starting Browser Use service on https://%s:%d...",
+            f"[{host}]" if ":" in host else host,
+            port,
+        )
 
         if os.getenv("BROWSER_EXECUTABLE_PATH"):
             logger.info(
@@ -79,8 +87,8 @@ def main():
         # can recursively spawn PyInstaller children and leave the port unbound.
         uvicorn.run(
             app,
-            host="0.0.0.0",
-            port=8001,
+            host=host,
+            port=port,
             log_level="info",
             ws="websockets",
             ws_max_size=1024 * 1024 * 1024,

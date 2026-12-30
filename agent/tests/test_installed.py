@@ -17,6 +17,10 @@ import unittest
 
 @unittest.skipUnless(os.environ.get("NOCA_TEST_INSTALLED"), "requires a clean wheel installation")
 class InstalledPackageTests(unittest.TestCase):
+    def test_wheel_requires_patched_dnspython(self):
+        """Pip ignores uv.lock and can otherwise retain dnspython 2.9.1 via email-validator."""
+        self.assertIn("dnspython>=2.9.2", importlib.metadata.requires("noca-agent"))
+
     def test_both_entrypoints_report_real_error_exit_codes(self):
         from test_config import VALID
         executable = Path(sysconfig.get_path("scripts")) / ("noca-agent.exe" if os.name == "nt" else "noca-agent")

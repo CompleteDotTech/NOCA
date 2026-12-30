@@ -2,7 +2,8 @@
 
 An independent FastAPI service for Chrome/Chromium automation through browser-use
 and CDP. It manages sessions, navigation, indexed page interaction, tabs,
-clipboard operations, page text/screenshots, and download tracking on HTTPS 8001.
+clipboard operations, page text/screenshots, and download tracking over HTTPS.
+The default port is 8001. Set `BROWSER_PORT` for a standalone launch.
 A direct HTTP client can use it without an agent, model provider, or NOCA CLI.
 
 The [technical architecture guide](../docs/browser-architecture.md) traces the
@@ -25,7 +26,9 @@ Before the last command, export certificate, key, and token-file paths using
 [standalone credentials and TLS](../docs/deployment.md#standalone-credentials-and-tls).
 On Windows use `py -3.12`, `.\.venv\Scripts\Activate.ps1`, and PowerShell's
 `$env:PYTHONPATH = (Get-Location).Path`; the Python launch command is the same.
-The service binds `0.0.0.0:8001`; the launcher fixes this port.
+The source and packaged launchers default to `0.0.0.0:8001`. Set
+`BROWSER_HOST=127.0.0.1` for local access only. Use `BROWSER_PORT` to change
+the HTTPS port when launching the controller directly.
 
 Use an installed Chrome/Chromium executable or set `BROWSER_CDP_URL` to an existing
 CDP endpoint instead. `BROWSER_HEADLESS=true` enables headless browser launch.

@@ -18,7 +18,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/file", tags=["file"])
 
 
-@router.post("/read", response_model=TerminalResponse)
+@router.post(
+    "/read", response_model=TerminalResponse,
+    responses={413: {"description": "File or decoded text exceeds the 1 MiB limit."}},
+)
 async def read_file(request: FileReadRequest):
     """Read content from a file."""
     try:
@@ -31,7 +34,9 @@ async def read_file(request: FileReadRequest):
         result = await terminal_service.read_file(request.path, request.encoding)
 
         if not result.success:
-            raise HTTPException(status_code=404, detail=result.error)
+            raise HTTPException(
+                status_code=413 if result.output_truncated else 404, detail=result.error
+            )
 
         return result
 

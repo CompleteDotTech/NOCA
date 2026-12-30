@@ -6,101 +6,22 @@ or copy a native package without registering a NOCA VM or creating a sandbox.
 For computer input and visible browser operation, start processes as the intended
 interactive desktop user.
 
-## Source setup utilities
+## Prepare the target
 
-Run from `controllers/` on the operator machine, using a Python environment with
-the SSH dependencies installed:
-
-```bash
-python -m pip install -r ssh_requirements.txt
-python linux_ssh_setup.py --help
-python windows_ssh_setup.py --help
-```
-
-Both utilities take `ip`, `username`, and `password` positionally and accept
-`--port` (default 22). This interface exposes the password to the process argument
-list; use your own SSH session and the manual source commands below if you require
-key-based interactive access without a password argument.
-
-The utilities clone `NVIDIA/NOCA` into `TARGET_DIR`, then run setup from its
-`controllers/` subdirectory. `REPO_SUBDIR` selects that relative directory.
-They install host software and configure the target environment; inspect the
-script before running it on a development host. Configuration is read from
-`config.env`, then the platform-specific file (`config.env.linux` or
-`config.env.windows`), then `config.env.example`, using the first available file.
-
-| Variable | Purpose |
-| --- | --- |
-| `REPO_URL` | Repository URL; default `github.com/NVIDIA/NOCA.git` |
-| `REPO_SUBDIR` | Setup directory within the checkout; default `controllers` |
-| `TARGET_DIR` | Checkout location on the remote machine |
-| `GIT_TOKEN` | Optional credential for repository cloning |
-| `SERVICE_PORTS` | Ports to check; normally `8000,8001,8002` |
-| `VNC_MODE` | Linux `managed` setup or `existing` desktop reuse |
-| `VNC_PORT`, `VNC_DISPLAY`, `VNC_XAUTHORITY` | Existing Linux desktop connection/session settings |
-
-For example, a Linux host with an existing VNC desktop may use:
-
-```bash
-REPO_URL=github.com/NVIDIA/NOCA.git
-REPO_SUBDIR=controllers
-TARGET_DIR=/opt/noca-services
-VNC_MODE=existing
-VNC_PORT=5900
-VNC_DISPLAY=:1
-VNC_XAUTHORITY=/absolute/path/to/the/session/Xauthority
-```
-
-Use the display and authority file belonging to the actual session. Windows setup
-runs `setup.bat` and uses PsExec to start source processes in the interactive
-session; it does not start `run_executables.bat`.
-
-## What the source setup changes
-
-### Linux
-
-The utility installs host packages and Python prerequisites, clones the checkout,
-runs `setup.sh` with privilege, and writes exported configuration to the controller
-source directory's `.env`. It also appends configured values to `/etc/environment`.
-The later service startup uses the SSH user's session with `nohup`, rather than
-launching the GUI processes with sudo. Logs and PID files go under the controller
-source directory's `logs/`, using the controller names.
-
-`VNC_MODE=managed` provisions TigerVNC/desktop components. `VNC_MODE=existing`
-skips that installation/startup and checks the configured existing port. The
-existing-desktop path defaults to `:0` if no `VNC_DISPLAY` is supplied; always set
-it explicitly when the real session differs. `VNC_RESOLUTION` and `VNC_PASSWORD`
-apply to managed setup. `VNC_PORT` is a VNC listener port, not an X display ID.
-
-Before starting computer input, the utility probes X access with the configured
-or discovered readable authority file. `VNC_XAUTHORITY` should identify the real
-session's file. A session explicitly authorizing the service user may work
-without that file; do not disable access control globally to solve a failed
-probe. Inspect the user's actual desktop environment and permissions instead.
-
-### Windows
-
-The utility installs/checks WinGet, Git, and PsTools, runs `setup.bat`, writes
-`set_env.bat` in the controller source directory, and persists configured values
-with `setx /M`. It locates an interactive session and invokes `start.bat` through
-PsExec. The implementation uses PsExec `-s -i`: processes run as LocalSystem in
-the selected session, not automatically as the desktop user's account. Check
-that identity's file permissions, credentials, and desktop access before relying
-on the result. For direct user-owned execution, use the standalone commands in
-that user's interactive session.
-
-Both utilities can change persistent host configuration. A failed automated
-setup can leave installed packages, configuration, or running processes behind;
-inspect the utility's output and target state before running it again. Missing
-TLS credentials are not repaired by rerunning dependency installation.
+For a source deployment, clone the repository on the target and install the
+dependencies for its operating system. Follow the
+[controller installation guide](README.md#install-from-source). On Windows,
+use the [standalone PowerShell commands](docs/deployment.md#source-launches).
+To deploy native binaries, use the
+[packaged launchers](docs/deployment.md#packaged-launchers).
 
 ## Credentials and transport
 
 Prepare the target's server certificate/key and private token file using
 [standalone deployment](docs/deployment.md#standalone-credentials-and-tls).
-Configure absolute **target-side** paths in the launched processes. Source setup
-does not generate those credentials automatically. Supply the issuing CA and
-token to clients, and ensure the certificate covers the hostname/IP they use.
+Configure absolute **target-side** paths in the launched processes. Supply the
+issuing CA and token to clients. Ensure the certificate covers the hostname or
+IP address they use.
 An open SSH port or a successful repository clone does not establish authenticated
 controller readiness.
 

@@ -8,14 +8,25 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import replace
 import json
+import re
 
+from pydantic import TypeAdapter, ValidationError
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import ModelHTTPError
+
+from .compatibility import ModelCompatibility
+from .tool_schemas import WithoutPatterns
+
+
+# Only include model families known to need the full workaround, including
+# length-limit removal and argument cleanup. Other models can use CompactActionSchema.
+_FLAT_ACTION_MODEL_MARKERS = {"gemini"}
 
 
 def needs_flat_actions(model_name: str) -> bool:
-    """Gemini behind an OpenAI-compatible gateway drops large unions inside arrays,
-    so it never sees the action types and sends strings instead of objects."""
-    return "gemini" in model_name.lower()
+    """Match the selected model name, including aliases that embed the family name."""
+    name = model_name.lower()
+    return any(marker in name for marker in _FLAT_ACTION_MODEL_MARKERS)
 
 
 def _merge(forms: list[dict]) -> dict:
@@ -87,6 +98,20 @@ def without_length_limits(schema):
     return schema
 
 
+_ACTION_JSON = TypeAdapter(object)
+
+
+def _decode_action_json(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        # Match the tool validator's depth limit. A deeper Python object can
+        # make even the validation error impossible to send back to the model.
+        return _ACTION_JSON.validate_json(value)
+    except ValidationError:
+        return value  # Let the tool validator request a correction.
+
+
 class FlatActionSchema(AbstractCapability):
     async def prepare_tools(self, ctx, tool_defs):
         return [replace(t, parameters_json_schema=without_length_limits(flatten_actions(t.parameters_json_schema)))
@@ -95,18 +120,105 @@ class FlatActionSchema(AbstractCapability):
     async def before_tool_validate(self, ctx, *, call, tool_def, args):
         if call.tool_name != "computer_action":
             return args
-        decoded = json.loads(args) if isinstance(args, str) else args
+        decoded = _decode_action_json(args)
         if not isinstance(decoded, dict) or not isinstance(decoded.get("actions"), list):
             return args
         actions = []
         for action in decoded["actions"]:
-            if isinstance(action, str):
-                try:
-                    action = json.loads(action)
-                except ValueError:
-                    pass  # Validation reports it.
+            action = _decode_action_json(action)
             if isinstance(action, dict):
-                # Flattened fields a model fills with null are not part of that action.
-                action = {k: v for k, v in action.items() if v is not None}
+                # Only set_value has a required field that accepts null.
+                is_set_value = action.get("action") == "set_value"
+                action = {k: v for k, v in action.items() if v is not None or (is_set_value and k == "value")}
             actions.append(action)
         return {**decoded, "actions": actions}
+
+
+def _prune_action_definitions(schema: dict) -> dict:
+    """Keep only definitions reachable from the flattened tool, including nested targets."""
+    defs = schema.get("$defs")
+    if not defs:
+        return schema
+    used = set()
+    pending = [v for k, v in schema.items() if k != "$defs"]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            pending.extend(node.values())
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                key = ref.removeprefix("#/$defs/").split("/", 1)[0].replace("~1", "/").replace("~0", "~")
+                if key in defs and key not in used:
+                    used.add(key)
+                    pending.append(defs[key])
+    return {**schema, "$defs": {k: v for k, v in defs.items() if k in used}}
+
+
+def _compact_action(tool):
+    if tool.name != "computer_action":
+        return tool
+    original = tool.parameters_json_schema
+    flat = flatten_actions(original)
+    if flat is original:
+        return tool
+    return replace(tool, parameters_json_schema=_prune_action_definitions(flat))
+
+
+class CompactActionSchema(AbstractCapability):
+    """Flatten the advertised actions only. Preserve bounds and the original validation."""
+
+    async def prepare_tools(self, ctx, tool_defs):
+        return [_compact_action(t) for t in tool_defs]
+
+
+def _provider_message(body) -> str:
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    if isinstance(body, dict):
+        # OpenRouter may wrap the upstream error in metadata.raw.
+        metadata = body.get("metadata")
+        raw = metadata.get("raw") if isinstance(metadata, dict) else None
+        if isinstance(raw, str) and len(raw) <= 4096:
+            return raw.lower()
+        return " ".join(body[k][:1024] for k in ("message", "param", "detail", "code")
+                        if isinstance(body.get(k), str)).lower()
+    return body[:4096].lower() if isinstance(body, str) else ""
+
+
+def rejected_schema(error: Exception, compat: ModelCompatibility) -> str | None:
+    """Identify explicit provider schema errors. Never log provider text."""
+    if not (compat.retry_without_patterns or compat.retry_flat_actions):
+        return None
+    if not isinstance(error, ModelHTTPError) or error.status_code not in (400, 422):
+        return None
+    message = _provider_message(error.body)
+    if not re.search(r"tool schema|function schema|schema for (?:function|tool)|tools?\[|function\.parameters", message):
+        return None
+    if not re.search(r"unsupported|not (?:supported|allowed|permitted)|does not support|invalid schema|"
+                     r"invalid tool schema|unrecognized keyword|unknown keyword", message):
+        return None
+    if compat.retry_without_patterns and re.search(r"\b(pattern|regex|regular expression)\b", message):
+        return "omit_patterns"
+    # Flattening replaces only the union at actions.items. Nested anyOfs can remain.
+    if (compat.retry_flat_actions and ("computer_action" in message or "properties.actions" in message)
+            and (re.search(r"\b(oneof|discriminator|tagged union)\b", message)
+                 or re.search(r"\bactions\.items\.anyof\b", message)
+                 or re.search(r"\bcontext=\('properties',\s*'actions',\s*'items'\),\s*"
+                              r"'anyof' is not (?:permitted|allowed|supported)\b", message))):
+        return "flat_actions"
+    return None
+
+
+def adapt_tool_schemas(params, mode: str):
+    """Only replace the advertised definitions. Keep local validators and tool handlers."""
+    if mode == "flat_actions":
+        return replace(params, function_tools=[_compact_action(t) for t in params.function_tools])
+
+    def omit(tool):
+        schema = WithoutPatterns(tool.parameters_json_schema).walk()
+        return replace(tool, parameters_json_schema=schema)
+
+    return replace(params, function_tools=[omit(t) for t in params.function_tools],
+                   output_tools=[omit(t) for t in params.output_tools])

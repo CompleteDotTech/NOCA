@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 type stdinCommandRunner struct {
@@ -101,5 +102,84 @@ func TestMultipassCredentialScriptSubprocessDoesNotExposeInput(t *testing.T) {
 	}
 	if string(args) != "exec\nvm-fixture\n--\nbash\n-s\n" {
 		t.Fatalf("unexpected subprocess arguments: %s", args)
+	}
+}
+
+func TestMultipassLaunchStdinRequiresSupportingRunner(t *testing.T) {
+	runner := &recordingCommandRunner{}
+	client := &MultipassClient{Runner: runner}
+	err := client.Launch(context.Background(), LaunchOptions{Name: "vm-test", CloudInit: "#cloud-config\n"})
+	if err == nil || !strings.Contains(err.Error(), "does not support stdin") || len(runner.calls) != 0 {
+		t.Fatalf("unsupported runner must fail before launch: calls=%v, err=%v", runner.calls, err)
+	}
+}
+
+func TestMultipassLaunchPreservesFailure(t *testing.T) {
+	cause := errors.New("launch failed: image unavailable")
+	client := &MultipassClient{Runner: &stdinCommandRunner{err: cause}}
+	err := client.Launch(context.Background(), LaunchOptions{Name: "vm-test", CloudInit: "#cloud-config\n"})
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "launch multipass vm \"vm-test\"") {
+		t.Fatalf("Launch() error = %v, want launch context and original error", err)
+	}
+}
+
+func TestMultipassLaunchSubprocessReadsCloudInitUntilEOF(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("subprocess fixture uses a POSIX shell")
+	}
+	dir := t.TempDir()
+	fixture := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$MULTIPASS_ARG_TRACE\"\ncat > \"$MULTIPASS_INPUT_TRACE\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "multipass"), []byte(fixture), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argsPath, inputPath := filepath.Join(dir, "args"), filepath.Join(dir, "input")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MULTIPASS_ARG_TRACE", argsPath)
+	t.Setenv("MULTIPASS_INPUT_TRACE", inputPath)
+	t.Setenv("TMPDIR", filepath.Join(dir, "missing"))
+	cloudInit, err := BuildCloudInit(CloudInitOptions{Username: "ubuntu"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = NewMultipassClient().Launch(ctx, LaunchOptions{
+		Name: "vm-test", CPUs: 6, Memory: "8G", Disk: "40G",
+		Timeout: 20 * time.Minute, CloudInit: cloudInit,
+	})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	input, err := os.ReadFile(inputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(input) != cloudInit {
+		t.Fatalf("stdin = %q, want %q", input, cloudInit)
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "launch\n24.04\n--name\nvm-test\n--cpus\n6\n--memory\n8G\n--disk\n40G\n--timeout\n1200\n--cloud-init\n-\n"
+	if string(args) != want {
+		t.Fatalf("argv = %q, want %q", args, want)
+	}
+}
+
+func TestMultipassLaunchCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dir := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Skip("subprocess fixture uses a POSIX shell")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "multipass"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	err := NewMultipassClient().Launch(ctx, LaunchOptions{Name: "vm-test", CloudInit: "#cloud-config\n"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Launch() error = %v, want context.Canceled", err)
 	}
 }

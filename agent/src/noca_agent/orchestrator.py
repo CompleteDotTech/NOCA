@@ -167,6 +167,10 @@ class Orchestrator:
         # must still reject continuation against incompatible execution settings.
         if self.execution_context:
             data["execution_context"] = self.execution_context
+        # A pre-upgrade approval in pixels cannot authorize a grid action.
+        scale = self.settings.compatibility_for("computer_use").coordinate_scale
+        if scale is not None:
+            data["computer_coordinate_scale"] = scale
         for model in data["models"].values():
             if model.get("profile_model") is None:
                 model.pop("profile_model", None)
@@ -416,7 +420,10 @@ class Orchestrator:
             # Check every continuation before consuming responses or launching siblings.
             for step_id, result in self.continuations.items():
                 try:
-                    pending = pending_approvals(result.history, step_id, result.profile)
+                    pending = pending_approvals(
+                        result.history, step_id, result.profile,
+                        coordinate_scale=self.settings.compatibility_for(result.profile).coordinate_scale,
+                    )
                 except ValueError as error:
                     raise StoreError("invalid_continuation") from error
                 expected = result.human_request.approvals if result.human_request else []

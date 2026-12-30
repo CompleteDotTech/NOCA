@@ -738,9 +738,9 @@
       "scope": "Exact distribution copyright file; preserve its per-file license applicability. This is a defined license-text reference, not an unknown-license fallback."
     },
     {
-      "id": "LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.9",
-      "name": "Ubuntu expat 2.6.1-2ubuntu0.9 per-file license terms",
-      "text": "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.9.txt",
+      "id": "LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.10",
+      "name": "Ubuntu expat 2.6.1-2ubuntu0.10 per-file license terms",
+      "text": "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.10.txt",
       "sha256": "60919fe1a156395ff14511bb6ff79756c50ade2fff59ac60c9bae1d8a7fe6292",
       "scope": "Exact distribution copyright file; preserve its per-file license applicability. This is a defined license-text reference, not an unknown-license fallback."
     },
@@ -752,9 +752,9 @@
       "scope": "Exact distribution copyright file; preserve its per-file license applicability. This is a defined license-text reference, not an unknown-license fallback."
     },
     {
-      "id": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.12",
-      "name": "Ubuntu krb5 1.20.1-6ubuntu2.12 per-file license terms",
-      "text": "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.12.txt",
+      "id": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13",
+      "name": "Ubuntu krb5 1.20.1-6ubuntu2.13 per-file license terms",
+      "text": "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13.txt",
       "sha256": "936728f4181718f42951b881c1e8f1386bf6b2723c4fbc533c374d6f42c71816",
       "scope": "Exact distribution copyright file; preserve its per-file license applicability. This is a defined license-text reference, not an unknown-license fallback."
     },
@@ -787,9 +787,9 @@
       "scope": "Exact distribution copyright file; preserve its per-file license applicability. This is a defined license-text reference, not an unknown-license fallback."
     },
     {
-      "id": "LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.12",
-      "name": "Ubuntu sqlite3 3.45.1-1ubuntu2.12 per-file license terms",
-      "text": "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.12.txt",
+      "id": "LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.15",
+      "name": "Ubuntu sqlite3 3.45.1-1ubuntu2.15 per-file license terms",
+      "text": "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.15.txt",
       "sha256": "78e9df8f8153c91c762ec970b82d224ac4d30f05aa7773e7e17e268141e53873",
       "scope": "Exact distribution copyright file; preserve its per-file license applicability. This is a defined license-text reference, not an unknown-license fallback."
     },
@@ -1045,11 +1045,11 @@
     {
       "kind": "python",
       "name": "dnspython",
-      "version": "2.9.1",
+      "version": "2.9.2",
       "expression": "ISC",
       "upstream_declaration": "ISC",
       "source_package": "dnspython",
-      "source_version": "2.9.1",
+      "source_version": "2.9.2",
       "evidence": [
         "third_party/licenses/python/dnspython@2.9.1/licenses/LICENSE"
       ]
@@ -1273,13 +1273,13 @@
     {
       "kind": "ubuntu",
       "name": "libexpat1",
-      "version": "2.6.1-2ubuntu0.9",
-      "expression": "LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.9",
+      "version": "2.6.1-2ubuntu0.10",
+      "expression": "LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.10",
       "upstream_declaration": "Per-file declarations: MIT",
       "source_package": "expat",
-      "source_version": "2.6.1-2ubuntu0.9",
+      "source_version": "2.6.1-2ubuntu0.10",
       "evidence": [
-        "third_party/licenses/ubuntu/libexpat1@2.6.1-2ubuntu0.9/copyright"
+        "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-expat-2.6.1-2ubuntu0.10.txt"
       ]
     },
     {
@@ -1297,25 +1297,25 @@
     {
       "kind": "ubuntu",
       "name": "libgssapi-krb5-2",
-      "version": "1.20.1-6ubuntu2.12",
-      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.12",
+      "version": "1.20.1-6ubuntu2.13",
+      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13",
       "upstream_declaration": "See retained Ubuntu copyright",
       "source_package": "krb5",
-      "source_version": "1.20.1-6ubuntu2.12",
+      "source_version": "1.20.1-6ubuntu2.13",
       "evidence": [
-        "third_party/licenses/ubuntu/libgssapi-krb5-2@1.20.1-6ubuntu2.12/copyright"
+        "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13.txt"
       ]
     },
     {
       "kind": "ubuntu",
       "name": "libk5crypto3",
-      "version": "1.20.1-6ubuntu2.12",
-      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.12",
+      "version": "1.20.1-6ubuntu2.13",
+      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13",
       "upstream_declaration": "See retained Ubuntu copyright",
       "source_package": "krb5",
-      "source_version": "1.20.1-6ubuntu2.12",
+      "source_version": "1.20.1-6ubuntu2.13",
       "evidence": [
-        "third_party/licenses/ubuntu/libk5crypto3@1.20.1-6ubuntu2.12/copyright"
+        "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13.txt"
       ]
     },
     {
@@ -1333,25 +1333,25 @@
     {
       "kind": "ubuntu",
       "name": "libkrb5-3",
-      "version": "1.20.1-6ubuntu2.12",
-      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.12",
+      "version": "1.20.1-6ubuntu2.13",
+      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13",
       "upstream_declaration": "See retained Ubuntu copyright",
       "source_package": "krb5",
-      "source_version": "1.20.1-6ubuntu2.12",
+      "source_version": "1.20.1-6ubuntu2.13",
       "evidence": [
-        "third_party/licenses/ubuntu/libkrb5-3@1.20.1-6ubuntu2.12/copyright"
+        "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13.txt"
       ]
     },
     {
       "kind": "ubuntu",
       "name": "libkrb5support0",
-      "version": "1.20.1-6ubuntu2.12",
-      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.12",
+      "version": "1.20.1-6ubuntu2.13",
+      "expression": "LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13",
       "upstream_declaration": "See retained Ubuntu copyright",
       "source_package": "krb5",
-      "source_version": "1.20.1-6ubuntu2.12",
+      "source_version": "1.20.1-6ubuntu2.13",
       "evidence": [
-        "third_party/licenses/ubuntu/libkrb5support0@1.20.1-6ubuntu2.12/copyright"
+        "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-krb5-1.20.1-6ubuntu2.13.txt"
       ]
     },
     {
@@ -1405,13 +1405,13 @@
     {
       "kind": "ubuntu",
       "name": "libsqlite3-0",
-      "version": "3.45.1-1ubuntu2.12",
-      "expression": "LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.12",
+      "version": "3.45.1-1ubuntu2.15",
+      "expression": "LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.15",
       "upstream_declaration": "Per-file declarations: GPL-2+; public-domain",
       "source_package": "sqlite3",
-      "source_version": "3.45.1-1ubuntu2.12",
+      "source_version": "3.45.1-1ubuntu2.15",
       "evidence": [
-        "third_party/licenses/ubuntu/libsqlite3-0@3.45.1-1ubuntu2.12/copyright"
+        "third_party/licenses/ubuntu-sources/LicenseRef-Ubuntu-sqlite3-3.45.1-1ubuntu2.15.txt"
       ]
     },
     {

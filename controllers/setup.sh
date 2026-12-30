@@ -62,7 +62,7 @@ check_python_version() {
 echo "Checking for Python 3.11 or higher..."
 PYTHON_CMD=""
 
-# Check if PYTHON_CMD is provided by environment (from linux_ssh_setup.py)
+# Check whether a Python command was provided.
 if [ ! -z "$PYTHON_CMD" ]; then
     echo "Checking provided Python command: $PYTHON_CMD"
     if check_python_version "$PYTHON_CMD"; then

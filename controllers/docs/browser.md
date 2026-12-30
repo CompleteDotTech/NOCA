@@ -1,6 +1,6 @@
 # Browser controller
 
-The browser controller serves HTTPS on port 8001. FastAPI route modules call `BrowserUseUtil`, which wraps `browser_use.Browser`, browser-use events, and CDP. Browser executable provisioning is separate from the controller package. Browser sessions are in-memory API objects; creating one does not itself prove Chromium is connected and ready.
+The browser controller serves HTTPS on port 8001 by default. FastAPI route modules call `BrowserUseUtil`, which wraps `browser_use.Browser`, browser-use events, and CDP. Browser executable provisioning is separate from the controller package. Browser sessions are in-memory API objects; creating one does not itself prove Chromium is connected and ready.
 
 For source-level request flow, state ownership, concurrency, and failure handling,
 see [Browser architecture and implementation](browser-architecture.md).
@@ -216,9 +216,26 @@ Refresh state after navigation, tab switching, or DOM changes. The controller
 has no computer-style state ID or epoch precondition for indexed browser actions.
 
 For dropdowns, first call `/interaction/get_dropdown_options` with the current
-index. `/interaction/select_dropdown_option` takes the chosen option index as a
-string in `option_index`. Use the option information from that specific control,
-then inspect state to check the resulting selection.
+index. Pass the chosen numeric position as a string in `option_index`, for
+example `"1"`. Use that control's option list even if the provider suggests a
+`text` argument. Inspect state to check the resulting selection.
+
+### Correctable interaction errors
+
+The controller can return an `X-NOCA-Browser-Rejection` header alongside the
+usual HTTP status and JSON `detail`. The following combinations indicate that
+the controller did not dispatch the requested action.
+
+| Interaction route | HTTP | Header value | Next step |
+|---|---|---|---|
+| `click_element`, `input_text`, `select_dropdown_option`, `copy_element_text`, `paste_text` | 404 | `element_not_found` | Read state and locate the element again. |
+| `copy_element_text` | 422 | `no_copyable_text` | The clipboard still holds its previous contents. Check the field value in state or a screenshot. |
+| `select_dropdown_option` | 422 | `invalid_option_index` | Check the current options and supply the index as a string. |
+
+Browser setup can still change tab focus. A missing session also returns 404.
+Looking up options may focus or click a custom combobox, so a subsequent 422
+can follow page events. Without a matching header, route and status, inspect
+the outcome before repeating a potentially mutating request.
 
 ### Shared-CDP recovery and cleanup
 

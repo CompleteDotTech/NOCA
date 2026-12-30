@@ -30,6 +30,7 @@ Use absolute credential paths. The certificate must cover the hostname/IP used b
 | `PUBLIC_JSON_REQUEST_MAX_BYTES` | 16777216 | JSON admission ceiling |
 | `SEMANTIC_STATE_TTL_MS` | 30000 | Retained semantic snapshot TTL |
 | `VISUAL_STATE_TTL_MS` | 30000 | Retained visual snapshot TTL |
+| `LINUX_VISUAL_SUCCESSOR_DELAY_MS` | 350 | Maximum wait in milliseconds for X11 screen updates before the final action screenshot. Accepts 0 through 1000. Set to 0 to disable monitoring. Capture proceeds immediately if XDamage is unavailable. |
 | `SEMANTIC_STATES_GLOBAL` | 128 | Semantic state-count bound |
 | `SEMANTIC_STATES_PER_ROOT` | 8 | Per-root semantic state-count bound |
 | `SEMANTIC_BYTES_MAX` | 67108864 | Semantic store byte budget |
@@ -65,6 +66,7 @@ capacity constraints, not switches that enable additional API behavior.
 
 | Setting | Behavior |
 | --- | --- |
+| `BROWSER_HOST`, `BROWSER_PORT` | Source and packaged launcher HTTPS listener, default `0.0.0.0:8001` |
 | `[app].max_sessions`, `MAX_SESSIONS` | Ordered registry capacity; default 5, oldest session cleaned at capacity |
 | `BROWSER_HEADLESS` | Overrides browser headless setting |
 | `BROWSER_DISABLE_SECURITY` | Overrides browser security setting; shipped TOML sets true |
@@ -79,7 +81,7 @@ capacity constraints, not switches that enable additional API behavior.
 | `BROWSER_USE_LOG_LEVEL` | Runtime logging level |
 | `BROWSER_USE_HIDE_CONSOLE` | Windows console visibility |
 
-Boolean environment overrides in the browser config loader use the string `true`. The launcher's listener is fixed at port 8001. TOML `extra_chromium_args` and session-specific `browser_args` affect browser launch; do not assume they reconfigure an already running shared browser. The configuration loader accepts `BROWSER_KEEP_ALIVE`, but `_ensure_browser` does not copy that field into its browser profile arguments.
+Boolean environment overrides in the browser config loader use the string `true`. TOML `extra_chromium_args` and session-specific `browser_args` affect browser launch; do not assume they reconfigure an already running shared browser. The configuration loader accepts `BROWSER_KEEP_ALIVE`, but `_ensure_browser` does not copy that field into its browser profile arguments.
 
 ## Terminal configuration
 
@@ -87,7 +89,7 @@ The source TOML is `terminal_controller/config/config.toml`. Supported environme
 
 | Setting | Effective behavior |
 | --- | --- |
-| `TERMINAL_HOST`, `TERMINAL_PORT` | Source runner listener; defaults `0.0.0.0`, 8002. Packaged launcher fixes `0.0.0.0:8002`. |
+| `TERMINAL_HOST`, `TERMINAL_PORT` | Source runner and packaged launcher HTTPS listener, default `0.0.0.0:8002` |
 | `TERMINAL_LOG_LEVEL` | Source runner Uvicorn logging level from app configuration; packaged launcher uses `info` |
 | `TERMINAL_WORKING_DIRECTORY` | Initial tracked directory, applied during lifespan |
 | `TERMINAL_ENCODING` | Default service file encoding; request encoding can override |

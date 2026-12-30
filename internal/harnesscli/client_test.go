@@ -81,6 +81,7 @@ func TestCurrentLiteReturnsRuntimeErrors(t *testing.T) {
 }
 
 func TestStartResumeMissingTaskReturnsHelpfulError(t *testing.T) {
+	t.Setenv("NOCA_CREDENTIAL_ROOT", t.TempDir())
 	client := &Client{AgentRuntime: sandboxpkg.RuntimeNative, Runtime: nativeTestRunner(func(args []string) (openshell.Result, error) {
 		command, _ := nativeTestCommand(args)
 		switch command {

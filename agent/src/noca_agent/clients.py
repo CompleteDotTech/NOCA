@@ -39,6 +39,35 @@ class ServiceError(Exception):
         self.uncertain = uncertain
 
 
+INDEXED_BROWSER_ACTIONS = {
+    "click": "/interaction/click_element",
+    "input": "/interaction/input_text",
+    "select_dropdown": "/interaction/select_dropdown_option",
+    "copy_text": "/interaction/copy_element_text",
+    "paste": "/interaction/paste_text",
+}
+
+
+# Only these controller checks establish that the requested action was not
+# dispatched. Never infer that from a status or forward a provider diagnostic.
+_BROWSER_REJECTIONS = {
+    (404, "element_not_found"): (
+        frozenset(INDEXED_BROWSER_ACTIONS.values()),
+        "Element index unavailable. Use state to locate the intended element again before acting.",
+    ),
+    (422, "no_copyable_text"): (
+        {INDEXED_BROWSER_ACTIONS["copy_text"]},
+        "Element has no copyable text. The clipboard was not updated. "
+        "Check the field value in state or its screenshot instead of pasting the previous clipboard.",
+    ),
+    (422, "invalid_option_index"): (
+        {INDEXED_BROWSER_ACTIONS["select_dropdown"]},
+        "Invalid option_index. Check the intended control and pass the option's numeric index "
+        "from dropdown_options as a string. Listing options may open a custom control.",
+    ),
+}
+
+
 def required(**values: Any) -> dict[str, Any]:
     missing = [
         key
@@ -165,6 +194,13 @@ class ServiceClients:
                     raise ModelRetry(f"Computer Interaction rejected the request: {code}. {guidance}")
                 raise ServiceError(f"service_http_{response.status_code}", uncertain=False)
         if not 200 <= response.status_code < 300:
+            if service == "browser" and method == "POST" and mutating:
+                reason = response.headers.get("X-NOCA-Browser-Rejection")
+                rejection = _BROWSER_REJECTIONS.get((response.status_code, reason))
+                if rejection:
+                    routes, guidance = rejection
+                    if route in routes:
+                        raise ModelRetry("Browser action rejected before dispatch. " + guidance)
             # A failed server response is not proof that a submitted action did not happen.
             raise ServiceError(f"service_http_{response.status_code}", uncertain=mutating) from None
         try:
@@ -250,6 +286,9 @@ class ServiceClients:
         """Use the task's browser session. Retain download IDs and verify completion and paths.
 
         A download being started is not completion. State/content provide fresh page observations.
+        select_dropdown expects option_index, the option's numeric position from dropdown_options
+        encoded as a string. Labels are rejected. The provider's text= hint refers to a different API.
+        copy_text copies descendant text only.
         """
         routes = {
             "navigate": (
@@ -260,33 +299,22 @@ class ServiceClients:
             "refresh": ("/navigation/refresh", {}),
             "content": ("/state/get_page_content", {}),
             "state": ("/state/get_current_state", {}),
-            "click": ("/interaction/click_element", {}),
-            "input": ("/interaction/input_text", {}),
+            **{name: (route, {}) for name, route in INDEXED_BROWSER_ACTIONS.items()},
             "scroll": ("/interaction/scroll", {"x": x, "y": y}),
             "scroll_to_text": ("/navigation/scroll_to_text", {}),
             "dropdown_options": ("/interaction/get_dropdown_options", {}),
-            "select_dropdown": ("/interaction/select_dropdown_option", {}),
             "new_tab": ("/navigation/create_new_tab", {"url": url}),
             "switch_tab": ("/navigation/switch_tab", {}),
             "close_tab": ("/navigation/close_tab", {}),
             "download_status": ("/download/get_status", {}),
             "download_progress": ("/download/get_progress", {}),
             "downloads": ("/download/get_all", {}),
-            "copy_text": ("/interaction/copy_element_text", {}),
-            "paste": ("/interaction/paste_text", {}),
             "cleanup": ("/session/cleanup", {}),
         }
         if command not in routes and command not in ("init", "clipboard_read", "clipboard_clear"):
             raise ModelRetry("Unknown browser command")
         data = routes.get(command, ("", {}))[1].copy()
-        if command in (
-            "click",
-            "input",
-            "dropdown_options",
-            "select_dropdown",
-            "copy_text",
-            "paste",
-        ):
+        if command in INDEXED_BROWSER_ACTIONS or command == "dropdown_options":
             data.update(required(index=index))
         if command in ("input", "scroll_to_text"):
             data.update(required(text=text))

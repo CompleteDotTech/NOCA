@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,17 +10,80 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import yaml
 
 from scripts import controller_release as release
+from scripts import controller_runtime_sbom as runtime_sbom
 from scripts import stage_package
 from scripts.service_package_manifest import ManifestError, verify_manifest
 
 
 class ControllerReleaseTests(unittest.TestCase):
+    def test_runtime_sbom_extracts_wheel_sbom_using_archive_member_name(self):
+        component = {"name": "example", "version": "1.0", "purl": "pkg:generic/example@1.0"}
+        payload = json.dumps({"bomFormat": "CycloneDX", "components": [component]}).encode()
+        for separator in ("/", "\\"):
+            with self.subTest(separator=separator):
+                member = separator.join(("example-1.0.dist-info", "sboms", "sbom.json"))
+                contents = {member: payload}
+                bundle = Mock(toc=contents)
+                bundle.extract.side_effect = contents.__getitem__
+                document = {"packages": [], "relationships": [], "files": []}
+                tables = ({}, [], [(member, "sbom.json", "DATA")])
+                with patch("PyInstaller.archive.readers.CArchiveReader", return_value=bundle), \
+                        patch.object(runtime_sbom, "read_tables", return_value=tables):
+                    runtime_sbom.add_executable(document, {}, Path("browser_controller.exe"), Path("build"),
+                                                ("browser_controller",), {}, "0" * 64)
+                bundle.extract.assert_called_once_with(member)
+                [package] = [item for item in document["packages"] if item["name"] == "example"]
+                self.assertEqual(package["versionInfo"], "1.0")
+
+    def test_runtime_sbom_index_requires_matching_archive_identities(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archives, sboms = root / 'archives', root / 'sboms'
+            archives.mkdir()
+            sboms.mkdir()
+            for target in release.TARGETS:
+                name = release.archive_name(target, 'v1.2.3')
+                archive = archives / name
+                archive.write_bytes(name.encode())
+                (archives / f'{name}.manifest.json').write_text('{}', encoding='utf-8')
+                document = {
+                    'spdxVersion': 'SPDX-2.3',
+                    'packages': [{
+                        'SPDXID': 'SPDXRef-Archive', 'name': name,
+                        'checksums': [{'algorithm': 'SHA256',
+                                       'checksumValue': hashlib.sha256(name.encode()).hexdigest()}],
+                    }],
+                    'relationships': [{
+                        'spdxElementId': 'SPDXRef-DOCUMENT', 'relationshipType': 'DESCRIBES',
+                        'relatedSpdxElement': 'SPDXRef-Archive',
+                    }],
+                }
+                (sboms / f'{name}.spdx.json').write_text(json.dumps(document), encoding='utf-8')
+                (sboms / f'{name}.coverage.json').write_text('{}', encoding='utf-8')
+
+            runtime_sbom.index('v1.2.3', archives, sboms)
+            index_path = sboms / 'controller-sboms.json'
+            index = json.loads(index_path.read_text(encoding='utf-8'))
+            self.assertEqual(len(index['archives']), len(release.TARGETS))
+            self.assertEqual(index['archives'][-1]['archive'], name)
+            runtime_sbom.index('v1.2.3', archives, sboms)
+            self.assertEqual(json.loads(index_path.read_text(encoding='utf-8')), index)
+            index_path.unlink()
+
+            archive.write_bytes(b'different archive')
+            with self.assertRaisesRegex(ValueError, 'archive identity mismatch'):
+                runtime_sbom.index('v1.2.3', archives, sboms)
+            self.assertFalse(index_path.exists())
+            (sboms / f'{name}.spdx.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'each of the four controller archives'):
+                runtime_sbom.index('v1.2.3', archives, sboms)
+
     @unittest.skipIf(os.name == 'nt' or shutil.which('git') is None, 'requires POSIX Git fixture')
     def test_linux_build_trusts_only_its_checkout_for_signing_metadata(self):
         workflow = yaml.safe_load((release.ROOT.parent / '.github/workflows/build-controllers.yml').read_text())

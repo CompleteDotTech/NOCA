@@ -154,6 +154,22 @@ The task database is normally `/app/.noca_runs/tasks.sqlite3`. Per-task `agent.l
 
 Uploaded inputs, task workspaces, target files, and transferred artifacts have different locations and lifetimes; use [Artifacts and Skills](/docs/docs/artifacts-and-skills) for the supported file workflows.
 
+## Poll for new events
+
+For native and Codex tasks, `--after SEQ` returns events with `seq > SEQ` in ascending order:
+
+```bash
+# Start at the beginning.
+noca task events cua-1 --task-id report-1 --after 0 --limit 100
+
+# Resume if the last returned seq was 1000.
+noca task events cua-1 --task-id report-1 --after 1000 --limit 100
+```
+
+Use the last returned `seq` as the next cursor; sequence numbers can have gaps. Keep the cursor unchanged when `events` is empty.
+
+`--after` must be non-negative. With it, a positive `--limit N` selects the first N matches; without it, the latest N. Omit `--limit` for all matches. `task logs --limit N` always selects the latest N events.
+
 ## Recover an interrupted run
 
 1. Identify the sandbox instance and task ID. Inspect status, recent events, saved result, and any pending request.

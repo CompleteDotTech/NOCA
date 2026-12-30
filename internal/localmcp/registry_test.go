@@ -13,6 +13,36 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+func TestLocalhostPlacementAndHTTPOAuth(t *testing.T) {
+	for _, tc := range []struct {
+		host         string
+		relay, oauth bool
+	}{
+		{"localhost", true, true},
+		{"LOCALHOST", true, true},
+		{"LocalHost", true, true},
+		{"127.0.0.1", true, true},
+		{"[::1]", true, true},
+		{"127.0.0.2", true, false},
+		{"localhost.example", false, false},
+		{"localho\u017ft", false, false}, // Unicode long s folds to ASCII s.
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			server := RegistryServer{URL: "http://" + tc.host + ":8080/mcp", ExecutionHost: "auto"}
+			if err := ValidateServer("docs", server); err != nil {
+				t.Fatal(err)
+			}
+			if got := HostExecution(server); got != tc.relay {
+				t.Errorf("HostExecution = %t, want %t", got, tc.relay)
+			}
+			server.OAuth = &OAuthConfig{}
+			if err := ValidateServer("docs", server); (err == nil) != tc.oauth {
+				t.Errorf("OAuth validation error = %v, want accepted = %t", err, tc.oauth)
+			}
+		})
+	}
+}
+
 func TestLoadRegistryMissingFileReturnsInitializedEmptyRegistry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing", "servers.yaml")
 

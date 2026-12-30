@@ -73,6 +73,19 @@ for env_file in .env config.env config.env.linux; do
     fi
 done
 
+# Bundle lifecycle checks use fixed ports. Validate before touching running services.
+if [[ "${BROWSER_PORT-8001}" != 8001 || "${TERMINAL_PORT-8002}" != 8002 ]]; then
+    echo "Bundle requires BROWSER_PORT=8001 and TERMINAL_PORT=8002. Run individual controllers for custom ports." >&2
+    exit 2
+fi
+export TERMINAL_PORT=8002
+for variable in BROWSER_HOST TERMINAL_HOST; do
+    if [[ ! "${!variable-0.0.0.0}" =~ [^[:space:]] ]]; then
+        echo "$variable must be a non-empty host." >&2
+        exit 2
+    fi
+done
+
 if [ "${NOCA_SECURE_CREDENTIALS:-0}" = 1 ]; then
     : "${CREDENTIALS_DIRECTORY:?secure service credentials are missing}"
     export NOCA_SERVICE_CREDENTIAL_FORMAT=sha256-v1

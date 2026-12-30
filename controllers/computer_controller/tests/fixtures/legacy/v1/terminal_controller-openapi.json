@@ -308,14 +308,34 @@
           "output": {
             "anyOf": [
               {
+                "maxLength": 1048576,
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Operation output",
+            "description": "Complete text or the retained beginning. Combined with output_tail, at most 1 MiB in UTF-8.",
             "title": "Output"
+          },
+          "output_tail": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last up to 4096 UTF-8 bytes of a truncated command, separated from the beginning by omitted text.",
+            "title": "Output Tail"
+          },
+          "output_truncated": {
+            "default": false,
+            "description": "Whether output was omitted due to the size limit.",
+            "title": "Output Truncated",
+            "type": "boolean"
           },
           "return_code": {
             "anyOf": [
@@ -723,6 +743,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "description": "File or decoded text exceeds the 1 MiB limit."
           },
           "422": {
             "content": {

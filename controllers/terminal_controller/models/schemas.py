@@ -2,9 +2,16 @@
 Pydantic models for terminal use request validation and response schemas.
 """
 
-from typing import Any, Dict, Optional
+from typing import Annotated, Any, Dict, Optional
 
 from pydantic import BaseModel, Field
+
+OUTPUT_LIMIT = 1024 * 1024
+TAIL_LIMIT = 4096
+
+
+def utf8_size(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 class CommandRequest(BaseModel):
@@ -52,7 +59,16 @@ class TerminalResponse(BaseModel):
     success: bool = Field(
         default=True, description="Whether the operation was successful"
     )
-    output: Optional[str] = Field(default=None, description="Operation output")
+    output: Optional[Annotated[str, Field(json_schema_extra={"maxLength": OUTPUT_LIMIT})]] = Field(
+        default=None, description="Complete text or the retained beginning. Combined with output_tail, at most 1 MiB in UTF-8.",
+    )
+    output_truncated: bool = Field(
+        default=False, description="Whether output was omitted due to the size limit."
+    )
+    output_tail: Optional[str] = Field(
+        default=None, max_length=TAIL_LIMIT,
+        description="Last up to 4096 UTF-8 bytes of a truncated command, separated from the beginning by omitted text.",
+    )
     error: Optional[str] = Field(
         default=None, description="Error message if operation failed"
     )
@@ -62,6 +78,13 @@ class TerminalResponse(BaseModel):
     working_directory: Optional[str] = Field(
         default=None, description="Current working directory"
     )
+
+    def model_post_init(self, __context: Any) -> None:
+        # Check the byte budget at construction. A model validator would re-encode
+        # large strings again on every FastAPI response, including repeated polls.
+        tail_size = utf8_size(self.output_tail or "")
+        if tail_size > TAIL_LIMIT or tail_size + utf8_size(self.output or "") > OUTPUT_LIMIT:
+            raise ValueError("Output exceeds the 1 MiB limit")
 
 
 class AsyncOperationResponse(BaseModel):

@@ -210,9 +210,13 @@ func TestGitHubReleaseQualifiesBothNativeAgentImages(t *testing.T) {
 	if !reflect.DeepEqual(got, want) || len(agent.Strategy.Matrix.Include) != 2 {
 		t.Fatalf("native agent targets = %#v", got)
 	}
-	assertWorkflowFragments(t, actionsJobScript(t, workflow, "agent"), []string{
-		"docker tag noca-agent:release", "docker push", "release-image.py record", "--revision",
+	script := actionsJobScript(t, workflow, "agent")
+	assertWorkflowFragments(t, script, []string{
+		"release-image.py stage --image noca-agent:release", "--architecture", "--revision",
 	})
+	if strings.Contains(script, "docker push") {
+		t.Fatal("native image staging must avoid Docker's post-upload blob checks")
+	}
 }
 
 func TestAgentImagePublisherMatchesCLIRepositoryAndPermissions(t *testing.T) {

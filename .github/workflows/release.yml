@@ -27,6 +27,7 @@ jobs:
     with:
       platform: all
       release_tag: ${{ github.event.release.tag_name }}
+      runtime_sboms: true
 
   agent:
     if: startsWith(github.event.release.tag_name, 'v')
@@ -67,15 +68,12 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Push the exact tested image as a build candidate
+      - name: Stage the tested native image with Skopeo
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           ARCH: ${{ matrix.arch }}
         run: |
-          image="$AGENT_IMAGE_REPOSITORY:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
-          docker tag noca-agent:release "$image"
-          docker push "$image"
-          python agent/scripts/release-image.py record --image "$image" --architecture "$ARCH" \
+          python agent/scripts/release-image.py stage --image noca-agent:release --architecture "$ARCH" \
             --tag "$RELEASE_TAG" --revision "$GITHUB_SHA" \
             --output "$RUNNER_TEMP/agent-image-digests/$ARCH.json"
       - name: Retain the tested native digest
@@ -260,6 +258,13 @@ jobs:
           path: controller-release
           merge-multiple: true
 
+      - name: Download controller runtime SBOMs
+        uses: actions/download-artifact@v5
+        with:
+          pattern: controller-sbom-*
+          path: controller-sboms
+          merge-multiple: true
+
       - name: Download the signed image reference
         if: needs.agent_publish.result == 'success'
         uses: actions/download-artifact@v5
@@ -281,7 +286,14 @@ jobs:
             --tag "$RELEASE_TAG" --directory controller-release \
             --public-key security/service-package-signing-public.pub
           mkdir -p dist
-          mv controller-release/* dist/
+
+      - name: Verify and index controller runtime SBOMs
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 controllers/scripts/controller_runtime_sbom.py index \
+            --tag "$RELEASE_TAG" --archives controller-release --sboms controller-sboms
+          mv controller-release/* controller-sboms/*.spdx.json controller-sboms/controller-sboms.json dist/
 
       - name: Package skill and installers
         if: needs.build.result == 'success'
@@ -300,7 +312,8 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           shopt -s nullglob
-          assets=(dist/*.tar.gz dist/*.zip dist/*.manifest.json dist/*checksums.txt dist/*.sh dist/*image.json)
+          assets=(dist/*.tar.gz dist/*.zip dist/*.manifest.json dist/*checksums.txt dist/*.sh
+                  dist/*image.json dist/*.spdx.json dist/controller-sboms.json)
           gh release upload "${RELEASE_TAG}" "${assets[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
 
       - name: Set the public release name

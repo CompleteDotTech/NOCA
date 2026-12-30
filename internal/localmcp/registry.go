@@ -150,6 +150,18 @@ func validateServerTransport(name string, server RegistryServer) error {
 
 const SandboxRelaySocket = "/sandbox/.noca/mcp/relay/socket"
 
+// IsLocalhost matches ASCII case variants of the literal hostname. The byte
+// length check excludes non-ASCII characters that EqualFold maps to ASCII.
+func IsLocalhost(host string) bool {
+	return len(host) == len("localhost") && strings.EqualFold(host, "localhost")
+}
+
+// IsOAuthLoopbackHost limits the HTTP exception to localhost and the two
+// explicit loopback addresses. Placement accepts a broader range of IPs.
+func IsOAuthLoopbackHost(host string) bool {
+	return IsLocalhost(host) || host == "127.0.0.1" || host == "::1"
+}
+
 // HostExecution keeps authentication and host-local endpoints on the CLI host.
 // An explicit agent selection permits independently provisioned sandbox auth.
 func HostExecution(server RegistryServer) bool {
@@ -170,8 +182,9 @@ func HostExecution(server RegistryServer) bool {
 	if parsed == nil {
 		return false
 	}
-	address, _ := netip.ParseAddr(parsed.Hostname())
-	return parsed.Hostname() == "localhost" || address.IsLoopback()
+	host := parsed.Hostname()
+	address, _ := netip.ParseAddr(host)
+	return IsLocalhost(host) || address.IsLoopback()
 }
 
 // SandboxRegistry contains invocation routes and public discovery metadata only.
@@ -249,8 +262,7 @@ func validateServerOAuth(server RegistryServer) error {
 	if err != nil {
 		return errors.New("OAuth requires HTTPS or a loopback HTTP endpoint")
 	}
-	loopback := parsed.Hostname() == "localhost" || parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "::1"
-	if parsed.Scheme != "https" && !loopback {
+	if parsed.Scheme != "https" && !IsOAuthLoopbackHost(parsed.Hostname()) {
 		return errors.New("OAuth requires HTTPS or a loopback HTTP endpoint")
 	}
 	if server.Authorization != "" || server.AuthorizationRef != "" || hasAuthorizationHeader(server.HeadersRef) {

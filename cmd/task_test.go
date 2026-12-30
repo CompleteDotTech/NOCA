@@ -1054,6 +1054,9 @@ func TestTaskStartHelpMentionsConditionalQueryRequirement(t *testing.T) {
 	if !strings.Contains(output, "--approve-tools") {
 		t.Fatalf("tool approval option missing from help: %q", output)
 	}
+	if !strings.Contains(output, "--model-config") || !strings.Contains(output, "future tasks") {
+		t.Fatalf("persistent model config option missing from help: %q", output)
+	}
 	if strings.Contains(output, "--runs-dir") {
 		t.Fatalf("help = %q", output)
 	}
@@ -1087,7 +1090,7 @@ func TestTaskEventsHelpMentionsRequiredTaskIDAndPositiveLimit(t *testing.T) {
 	}
 
 	output := stdout.String()
-	if !strings.Contains(output, "events <target> --task-id <id> [--limit N]") {
+	if !strings.Contains(output, "events <target> --task-id <id> [--after SEQ] [--limit N]") {
 		t.Fatalf("help = %q", output)
 	}
 	if !strings.Contains(output, "Stable harness task identifier (required)") {
@@ -1347,5 +1350,56 @@ func TestTaskSessionStatusRejectsInvalidLimitBeforeRuntime(t *testing.T) {
 	err := taskSessionStatusCmd.RunE(taskSessionStatusCmd, []string{"sbx_lite"})
 	if err == nil || !strings.Contains(err.Error(), "--limit must be between 1 and 1000") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestTaskEventsRejectsNegativeAfter(t *testing.T) {
+	setTaskFlag(t, taskEventsCmd, "after", "-1")
+	t.Cleanup(func() {
+		_ = taskEventsCmd.Flags().Set("after", "0")
+		taskEventsCmd.Flags().Lookup("after").Changed = false
+	})
+	if err := runTaskEvents(taskEventsCmd, "sbx"); err == nil || !strings.Contains(err.Error(), "--after must be a non-negative integer") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestTaskEventsForwardsExplicitAfter(t *testing.T) {
+	for _, after := range []string{"0", "1000"} {
+		t.Run(after, func(t *testing.T) {
+			testTaskEventsForwardsExplicitAfter(t, after)
+		})
+	}
+}
+
+func testTaskEventsForwardsExplicitAfter(t *testing.T, after string) {
+	t.Helper()
+	stubManagedGatewayManifest(t)
+	t.Setenv("HOME", t.TempDir())
+	oldResolver := resolveGatewayRuntime
+	t.Cleanup(func() { resolveGatewayRuntime = oldResolver })
+	fakeRuntime := &fakeGatewayRuntime{currentAgent: true, result: openshell.Result{Stdout: `{"ok":true,"data":{"events":[{"seq":1001,"kind":"progress","data":{}},{"seq":1002,"kind":"progress","data":{}}]}}`}}
+	resolveGatewayRuntime = func(io.Writer) (gatewayCommandRunner, error) { return fakeRuntime, nil }
+	store := sandbox.NewStore(config.SandboxesPath())
+	if err := store.UpsertSandbox(sandbox.Record{ID: "sbx_123", Mode: "managed", AgentRuntime: sandboxpkg.RuntimeNative}); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"task-id": "t1", "after": after, "limit": "1"} {
+		flag := taskEventsCmd.Flags().Lookup(name)
+		oldValue, oldChanged := flag.Value.String(), flag.Changed
+		t.Cleanup(func() { _ = flag.Value.Set(oldValue); flag.Changed = oldChanged })
+		setTaskFlag(t, taskEventsCmd, name, value)
+	}
+	var stdout bytes.Buffer
+	taskEventsCmd.SetOut(&stdout)
+	t.Cleanup(func() { taskEventsCmd.SetOut(nil) })
+	if err := runTaskEvents(taskEventsCmd, "sbx_123"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(fakeRuntime.args, " "), "--after "+after+" --limit") {
+		t.Fatalf("args = %v", fakeRuntime.args)
+	}
+	if !strings.Contains(stdout.String(), `"seq": 1001`) || strings.Contains(stdout.String(), `"seq": 1002`) {
+		t.Fatalf("output = %s", stdout.String())
 	}
 }

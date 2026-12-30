@@ -13,11 +13,11 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx2
-from pydantic_ai import ModelRetry
+from pydantic_ai import ModelRetry, Tool
 
 from noca_agent.clients import ServiceClients
 from noca_agent.config import load_settings, TransferSettings
-from noca_agent.profiles import profile_tools
+from noca_agent.profiles import PROFILE_INSTRUCTIONS, profile_instructions, profile_tools
 from noca_agent.task_command import prepare_workspace
 from test_config import VALID
 
@@ -89,6 +89,26 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("planner", self.tools)
         self.assertNotIn("verifier", self.tools)
+
+    async def test_grid_instructions_and_tool_examples_are_local_to_the_computer_model(self):
+        pixels = profile_tools("computer_use", self.clients, self.identity)
+        self.settings.models["computer_use"] = self.settings.models["default"].model_copy(
+            update={"coordinate_scale": 1})
+        grid = profile_tools("computer_use", self.clients, self.identity)
+        instructions = profile_instructions("computer_use", 1)
+        self.assertIn("0-1 grid", instructions)
+        self.assertIn("Do not convert to pixels", instructions)
+        self.assertNotIn("screenshot's pixels", instructions)
+        self.assertIn("screenshot's pixels", profile_instructions("computer_use"))
+        self.assertEqual(profile_instructions("browser_use", 1), PROFILE_INSTRUCTIONS["browser_use"])
+        for raw, scaled in zip(pixels[:2], grid[:2]):
+            self.assertEqual(raw.__name__, scaled.__name__)
+            self.assertEqual(Tool(raw).function_schema.json_schema, Tool(scaled).function_schema.json_schema)
+        self.assertIn("screenshot pixels", Tool(pixels[0]).description)
+        self.assertIn('"x":30,"y":14', Tool(pixels[1]).description)
+        self.assertIn("0-1 screenshot grid", Tool(grid[0]).description)
+        self.assertIn("0-1 grid", Tool(grid[1]).description)
+        self.assertIn('"x":0.5,"y":0.25', Tool(grid[1]).description)
 
     async def test_both_command_names_use_the_same_write_guard(self):
         with patch("noca_agent.profiles.run_local_command", new_callable=AsyncMock) as run:

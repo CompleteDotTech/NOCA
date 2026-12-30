@@ -141,6 +141,9 @@ noca sandbox log abc123
 # Or print persisted task events for native and Codex sandboxes
 noca task logs abc123 --task-id demo-task --limit 100
 
+# Poll events after the last sequence received (use --after 0 to start)
+noca task events abc123 --task-id demo-task --after 1000 --limit 100
+
 # Tear down when done
 noca sandbox destroy abc123
 ```
@@ -379,7 +382,7 @@ See [docs/cli-protocol-spec.md](../cli-protocol-spec.md) for the implemented tas
 | **Task (protocol-stable)** | |
 | `noca task start <target> --task-id <id> [--query "..."]` | Start or resume a persisted agent task |
 | `noca task status <target> --task-id <id>` | Query persisted task state |
-| `noca task events <target> --task-id <id> [--limit N]` | Read persisted task events |
+| `noca task events <target> --task-id <id> [--after SEQ] [--limit N]` | Read persisted task events; with `--after`, return sequences strictly greater than SEQ in ascending order and the first N matches; otherwise return the latest N. Omit `--limit` for all matches. Resume from the last returned sequence, which may have gaps |
 | `noca task logs <target> --task-id <id> [--limit N]` | Read persisted task log events |
 | `noca task stop <target> --task-id <id>` | Stop a running task cooperatively |
 | `noca task session start <target> [--session-id <id>] [--force]` | Start a Lite session |
@@ -392,6 +395,9 @@ See [docs/cli-protocol-spec.md](../cli-protocol-spec.md) for the implemented tas
 | `noca sandbox destroy <target>` | Tear down a sandbox pair |
 | `noca sandbox edit <target> --parser` | Enable parser in the sandbox agent config |
 | `noca sandbox edit <target> --no-parser` | Disable parser in the sandbox agent config without removing parser endpoint settings |
+| `noca sandbox config view <target>` | Show routed models and effective compatibility settings by role |
+| `noca sandbox config set <target> --file <file.toml>` | Replace the sandbox's saved compatibility overrides |
+| `noca sandbox config reset <target>` | Remove saved compatibility overrides |
 | `noca sandbox info <target>` | Show sandbox config and interface mode |
 | `noca sandbox link <sandbox> <vm>` | Link a sandbox to a registered VM and make its tool-server host sticky |
 | `noca sandbox list` | List all sandboxes with their states |
@@ -788,6 +794,18 @@ The `noca sandbox log` command opens a TUI with:
 - **Arrow key navigation** for scrolling through log history
 - **Search/filter** to find specific entries
 - **Auto-scroll** with toggle
+
+### Sandbox model settings
+
+Automatic model selection requires no extra steps. For a regular native-agent
+sandbox, inspect the active settings with `noca sandbox config view <target>`.
+Save an optional [model TOML](../../agent/examples/models/) for a new task and
+future tasks with `noca task start <target> --task-id <id> --query "Open Settings" --model-config <file.toml>`.
+You can also use `sandbox config set` before starting a task. Each file replaces
+the saved overrides. The model field checks the selected route and cannot
+reroute it. When the upstream changes, saved settings for the previous model
+become inactive. Finish or stop active tasks before changing settings.
+Global `--config` selects the host CLI YAML.
 
 ### Task Concurrency Model
 

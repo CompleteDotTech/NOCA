@@ -26,6 +26,7 @@ NOTES = {
     "vm remove": "Unlinks associated sandboxes and removes registration and local controller trust/credential state. Leaves the target machine running.",
     "vm destroy": "Deletes a managed Multipass instance and removes its registration. External BYOVM and local machines are not deleted.",
     "task start": "`--query` creates a task with an unused ID; omit it to resume. Completed, failed, and stopped tasks cannot resume. Native `--approve-tools` affects creation only. Codex rejects any explicit `--approve-tools`. Lite uses sessions instead. Startup acknowledgement is asynchronous; inspect persisted status/results.",
+    "task events": "Poll from the last returned `seq`; keep the cursor unchanged when `events` is empty. See [Polling](/docs/cua-task-management#poll-for-new-events).",
     "task feedback list": "Lists input requests. Pending tool approvals are inspected through `task status`.",
     "task respond": "Use `--message` for an input request or `--decision approve|deny` for an approval. Inspect the request ID before answering; resume the task when appropriate.",
     "task send": "Lite only. Requires a linked target and running Lite session. Select a route from `sandbox tools` and inspect the response's `status_code`; HTTP errors may be returned as data.",
@@ -43,6 +44,7 @@ NOTES = {
 }
 
 DESCRIPTIONS = {
+    "task events": "Read persisted events in ascending `seq` order. Omit `--limit` for all matching events.",
     "sandbox create": "Create an agent sandbox. Register and link a target separately.",
     "sandbox destroy": "Destroy the selected sandbox and its filesystem.",
     "sandbox log": "Inspect persisted sandbox task events, interactively or as recent formatted rows.",
@@ -51,6 +53,9 @@ DESCRIPTIONS = {
 }
 
 FLAG_DESCRIPTIONS = {
+    ("task events", "--after"): "Return events strictly after SEQ. Must be non-negative; 0 starts at the beginning.",
+    ("task events", "--limit"): "Return the first N matches with `--after`, or the latest N without it. Must be positive.",
+    "task events": "Read persisted events in ascending `seq` order. Omit `--limit` for all matching events.",
     ("sandbox log", "--tail"): "Print the most recent N formatted persisted task-event rows without opening the viewer.",
 }
 

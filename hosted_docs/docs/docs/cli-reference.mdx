@@ -655,7 +655,45 @@ Manage sandboxes (provisioning, lifecycle, task execution)
 noca sandbox [command]
 ```
 
-Subcommands: `create`, `destroy`, `edit`, `info`, `link`, `list`, `log`, `mcp`, `skill`, `status`, `tools`, `unlink`, `upload`.
+Subcommands: `config`, `create`, `destroy`, `edit`, `info`, `link`, `list`, `log`, `mcp`, `skill`, `status`, `tools`, `unlink`, `upload`.
+
+### sandbox config
+
+Manage model compatibility settings for a native-agent sandbox
+
+```text
+noca sandbox config [command]
+```
+
+Subcommands: `reset`, `set`, `view`.
+
+### sandbox config reset
+
+Remove saved model compatibility overrides for future tasks
+
+```text
+noca sandbox config reset <sandbox> [flags]
+```
+
+### sandbox config set
+
+Save model compatibility overrides from a local TOML file for future tasks
+
+```text
+noca sandbox config set <sandbox> --file <path> [flags]
+```
+
+| Option | Meaning and default |
+| --- | --- |
+| `--file string` | TOML file with model compatibility overrides |
+
+### sandbox config view
+
+Show the routed models, overrides and effective settings by role as JSON
+
+```text
+noca sandbox config view <sandbox> [flags]
+```
 
 ### sandbox create
 
@@ -831,16 +869,19 @@ Subcommands: `events`, `feedback`, `inject`, `list`, `logs`, `pause`, `respond`,
 
 ### task events
 
-Read persisted task events. --task-id is required. If --limit is provided, it must be a positive integer.
+Read persisted events in ascending `seq` order. Omit `--limit` for all matching events.
 
 ```text
-noca task events <target> --task-id <id> [--limit N] [flags]
+noca task events <target> --task-id <id> [--after SEQ] [--limit N] [flags]
 ```
 
 | Option | Meaning and default |
 | --- | --- |
-| `--limit int` | Return only the most recent N events (must be positive if provided) |
+| `--after int` | Return events strictly after SEQ. Must be non-negative; 0 starts at the beginning. |
+| `--limit int` | Return the first N matches with `--after`, or the latest N without it. Must be positive. |
 | `--task-id string` | Stable harness task identifier (required) |
+
+Poll from the last returned `seq`; keep the cursor unchanged when `events` is empty. See [Polling](/docs/cua-task-management#poll-for-new-events).
 
 ### task feedback
 
@@ -1034,6 +1075,7 @@ noca task start <target> --task-id <id> [--query "..."] [flags]
 | Option | Meaning and default |
 | --- | --- |
 | `--approve-tools` | Pre-approve tools for a new native-agent task; unavailable for Codex, which runs without approval prompts by default |
+| `--model-config string` | Save model compatibility overrides from a local TOML file for this and future tasks (requires --query) |
 | `--query string` | Task description for a brand-new task (required for new tasks, omit for resume) |
 | `--task-id string` | Stable harness task identifier (required) |
 

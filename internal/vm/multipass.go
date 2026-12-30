@@ -89,12 +89,12 @@ const (
 )
 
 type LaunchOptions struct {
-	Name          string
-	CPUs          int
-	Memory        string
-	Disk          string
-	Timeout       time.Duration
-	CloudInitPath string
+	Name      string
+	CPUs      int
+	Memory    string
+	Disk      string
+	Timeout   time.Duration
+	CloudInit string
 }
 
 type MultipassClient struct {
@@ -114,8 +114,15 @@ func (c *MultipassClient) Check(ctx context.Context) error {
 }
 
 func (c *MultipassClient) Launch(ctx context.Context, opts LaunchOptions) error {
-	_, err := c.runner().Run(
+	runner, ok := c.runner().(interface {
+		RunWithStdin(context.Context, io.Reader, string, ...string) (string, error)
+	})
+	if !ok {
+		return errors.New("multipass command runner does not support stdin")
+	}
+	_, err := runner.RunWithStdin(
 		ctx,
+		strings.NewReader(opts.CloudInit),
 		"multipass",
 		"launch", "24.04",
 		"--name", opts.Name,
@@ -123,7 +130,7 @@ func (c *MultipassClient) Launch(ctx context.Context, opts LaunchOptions) error 
 		"--memory", opts.Memory,
 		"--disk", opts.Disk,
 		"--timeout", strconv.Itoa(int(opts.Timeout/time.Second)),
-		"--cloud-init", opts.CloudInitPath,
+		"--cloud-init", "-",
 	)
 	if err != nil {
 		if isMultipassLaunchTimeout(err) || isMultipassLaunchTimeoutText(commandErrorText(err)) {

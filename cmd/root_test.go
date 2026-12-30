@@ -114,7 +114,7 @@ func TestTaskSubcommands(t *testing.T) {
 func TestSandboxSubcommands(t *testing.T) {
 	expected := []string{
 		"create", "destroy", "edit", "list", "status",
-		"info", "model", "log", "tools",
+		"info", "model", "config", "log", "tools",
 	}
 	names := make(map[string]bool)
 	for _, c := range sandboxCmd.Commands() {

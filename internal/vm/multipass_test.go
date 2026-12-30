@@ -34,16 +34,16 @@ func TestMultipassCheckRunsVersion(t *testing.T) {
 }
 
 func TestMultipassLaunchBuildsUbuntu2404Command(t *testing.T) {
-	runner := &recordingCommandRunner{}
+	runner := &stdinCommandRunner{}
 	client := &MultipassClient{Runner: runner}
 
 	err := client.Launch(context.Background(), LaunchOptions{
-		Name:          "vm-alpha",
-		CPUs:          6,
-		Memory:        "8G",
-		Disk:          "40G",
-		Timeout:       20 * time.Minute,
-		CloudInitPath: "/tmp/cloud-init.yaml",
+		Name:      "vm-alpha",
+		CPUs:      6,
+		Memory:    "8G",
+		Disk:      "40G",
+		Timeout:   20 * time.Minute,
+		CloudInit: "#cloud-config\nusers: [default]\n",
 	})
 	if err != nil {
 		t.Fatalf("Launch() error = %v", err)
@@ -53,6 +53,9 @@ func TestMultipassLaunchBuildsUbuntu2404Command(t *testing.T) {
 		t.Fatalf("len(calls) = %d, want 1", len(runner.calls))
 	}
 
+	if runner.input != "#cloud-config\nusers: [default]\n" {
+		t.Fatalf("stdin = %q, want exact cloud-init YAML", runner.input)
+	}
 	got := strings.Join(runner.calls[0].Args, " ")
 	for _, want := range []string{
 		"launch 24.04",
@@ -61,7 +64,7 @@ func TestMultipassLaunchBuildsUbuntu2404Command(t *testing.T) {
 		"--memory 8G",
 		"--disk 40G",
 		"--timeout 1200",
-		"--cloud-init /tmp/cloud-init.yaml",
+		"--cloud-init -",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("launch command missing %q in %q", want, got)
@@ -70,20 +73,16 @@ func TestMultipassLaunchBuildsUbuntu2404Command(t *testing.T) {
 }
 
 func TestMultipassLaunchWrapsTimeoutFailuresWithTimeoutMessage(t *testing.T) {
-	runner := &recordingCommandRunner{
-		results: []runnerResult{{
-			err: errors.New("exit status 5: launch failed: Timed out waiting for instance launch."),
-		}},
-	}
+	runner := &stdinCommandRunner{err: errors.New("exit status 5: launch failed: Timed out waiting for instance launch.")}
 	client := &MultipassClient{Runner: runner}
 
 	err := client.Launch(context.Background(), LaunchOptions{
-		Name:          "vm-alpha",
-		CPUs:          6,
-		Memory:        "8G",
-		Disk:          "40G",
-		Timeout:       20 * time.Minute,
-		CloudInitPath: "/tmp/cloud-init.yaml",
+		Name:      "vm-alpha",
+		CPUs:      6,
+		Memory:    "8G",
+		Disk:      "40G",
+		Timeout:   20 * time.Minute,
+		CloudInit: "#cloud-config\nusers: [default]\n",
 	})
 	if err == nil {
 		t.Fatal("Launch() error = nil, want timeout failure")

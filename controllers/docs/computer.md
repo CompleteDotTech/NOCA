@@ -319,6 +319,10 @@ hold. Ordinary `/actions` requests still require balanced input.
 
 A successful envelope has `ok`, `request_id`, `data`, and `warnings`. Mutation data contains per-action execution, verification, cleanup, resource-epoch transitions, and successor information. An accepted transaction can still contain a refused, failed, or uncertain action. Native API acceptance is not application-level verification.
 
+On Linux with X11, the controller uses XDamage to watch for screen updates around the last action in a visual batch. It takes the final screenshot once updates settle or the wait limit is reached. The default 350 ms limit includes up to 50 ms for setup before input. The controller reserves 100 ms for capture and spends at most half the remaining time on monitoring.
+
+If monitoring fails or a previous X11 monitor is still busy, the controller skips the wait. Set `LINUX_VISUAL_SUCCESSOR_DELAY_MS` to `0` to disable monitoring. A slow application may still be updating, so check a fresh screenshot before repeating an uncertain action.
+
 | Result field | Interpretation |
 | --- | --- |
 | `admitted`, `grounded`, `dispatched` | Separate admission, target-grounding, and dispatch facts. |

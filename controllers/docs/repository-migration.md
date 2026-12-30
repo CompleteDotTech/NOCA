@@ -2,12 +2,13 @@
 
 The services source was imported from `nemocua-services`, branch `main-ax`,
 commit `207603560390a17e18597ca8d32ab836ab57c7d2`, fetched on 2026-11-04.
-`IMPORT.json` records SHA-256 hashes for the 549 imported files before migration
-changes. The original repository, branch, and local edits were not changed.
+`IMPORT.json` records the original SHA-256 hashes for the imported files that
+remain in the monorepo. The original repository, branch, and local edits were
+preserved.
 
 The imported source now lives under `controllers/`. `IMPORT.json` retains the
-original file names and hashes; `path_map` maps all 549 original files to their
-current locations. License sidecars move with their source files.
+original file names and hashes. `path_map` maps those files to their current
+locations. License sidecars move with their source files.
 
 The import contains browser, terminal, legacy computer-use, and current Computer
 Interaction source, tests, contract fixtures, launchers, native build scripts,
@@ -74,10 +75,8 @@ that the terminal service denies an unauthenticated health request and accepts
 the same request with a test bearer token. These checks do not qualify real
 Windows UI Automation, macOS Accessibility, or Linux desktop sessions.
 
-Legacy SSH source installers now clone `github.com/NVIDIA/NOCA.git` into
-`TARGET_DIR` and run from `TARGET_DIR/controllers`. `REPO_SUBDIR` can select another
-relative path or be empty for a standalone layout. Package deployment through
-the Go CLI continues to use its signed release archives.
+For remote source deployment, follow the [SSH target guide](../README_SSH.md).
+Package deployment through the Go CLI uses signed release archives.
 
 ## Continuous integration and builds
 
