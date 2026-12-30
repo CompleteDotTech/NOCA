@@ -21,6 +21,9 @@ on:
         description: Package tag for archive versions; sources use the caller commit
         type: string
         default: ''
+      runtime_sboms:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -94,6 +97,21 @@ jobs:
           path: controllers/build/releases/*.tar.gz
           if-no-files-found: error
           retention-days: 7
+      - name: Generate controller runtime SBOM
+        if: inputs.runtime_sboms
+        env:
+          PACKAGE_TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: linux-${{ matrix.arch }}
+          LD_LIBRARY_PATH: /opt/noca-native/lib:/usr/local/lib
+        run: venv/bin/python scripts/controller_runtime_sbom.py generate --platform "$TARGET" --tag "$PACKAGE_TAG" --archives build/releases --dist dist --work build --output build/runtime-sbom
+      - name: Retain controller runtime SBOM
+        if: inputs.runtime_sboms
+        uses: actions/upload-artifact@v4
+        with:
+          name: controller-sbom-linux-${{ matrix.arch }}
+          path: controllers/build/runtime-sbom/*.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Retain security evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -153,6 +171,19 @@ jobs:
           path: controllers/build/releases/*.zip
           if-no-files-found: error
           retention-days: 7
+      - name: Generate controller runtime SBOM
+        if: inputs.runtime_sboms
+        env:
+          PACKAGE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: ./venv/Scripts/python.exe scripts/controller_runtime_sbom.py generate --platform windows --tag "$env:PACKAGE_TAG" --archives build/releases --dist dist --work build --output build/runtime-sbom
+      - name: Retain controller runtime SBOM
+        if: inputs.runtime_sboms
+        uses: actions/upload-artifact@v4
+        with:
+          name: controller-sbom-windows
+          path: controllers/build/runtime-sbom/*.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Retain security evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -187,6 +218,19 @@ jobs:
         with:
           name: controller-release-macos-arm64
           path: controllers/dist/noca-controllers-macos-arm64-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Generate controller runtime SBOM
+        if: inputs.runtime_sboms
+        env:
+          PACKAGE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: venv/bin/python scripts/controller_runtime_sbom.py generate --platform macos-arm64 --tag "$PACKAGE_TAG" --archives dist --dist dist --work build --output build/runtime-sbom
+      - name: Retain controller runtime SBOM
+        if: inputs.runtime_sboms
+        uses: actions/upload-artifact@v4
+        with:
+          name: controller-sbom-macos-arm64
+          path: controllers/build/runtime-sbom/*.json
           if-no-files-found: error
           retention-days: 7
       - name: Retain security evidence

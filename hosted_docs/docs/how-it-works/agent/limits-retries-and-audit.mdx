@@ -21,6 +21,8 @@ Each concurrent executor in `parallel` mode has its own `max_substeps` allowance
 
 Transient provider failures are retried within the same logical request, for planner, assessor, executor, vision, and compaction calls. Retried failures are HTTP 408, 409, 425, 429, 500, 502, 503, 504, and 529, plus connection errors and timeouts. HTTP 401 is eligible for the first two retries with at least 15 seconds of backoff. A response with `finish_reason = "content_filter"` can trigger up to two immediate retries. All retry reasons share the same limit and time window.
 
+The agent skips retries when the NOCA router marks a 502 response with `X-NOCA-Router-Error: response_too_large`. The provider's response exceeded the router's 50 MiB limit for buffered responses.
+
 `model_retries` sets how many retries follow the first attempt, and `model_retry_seconds` is the window after the first attempt in which a retry may start. For errors, backoff is exponential with jitter, honors a numeric `Retry-After` header within that window, and stops when the task is cancelled. Every retry reserves a request against `max_model_requests`. The provider SDK's own retries are off.
 
 Errors produce a `model_error` event before `model_retry`. For filtered responses, `model_retry` records the discarded response's usage. Step totals already include those tokens, even if the next attempt fails or the request budget runs out.
@@ -40,7 +42,7 @@ Tool failures are handled by what the tool could have changed:
 
 ## Audit trace
 
-Every model and tool exchange is recorded in the task's event log, in the sandbox's task store. No external tracing service is needed. Read it with `noca task events <sandbox> --task-id <id>`; `--limit N` returns the most recent N events, in `seq` order, and without it you get the whole log. See [Tasks](/docs/cua-task-management#logs-and-recovery). The trace is a log, not a token stream, and the audit fields sit under each event's `data`.
+Model and tool exchanges are recorded in the sandbox's task store, with audit fields under each event's `data`. Read the full log with `noca task events <sandbox> --task-id <id>`, or add `--limit N` for the latest N events. For [incremental polling](/docs/cua-task-management#poll-for-new-events), add `--after SEQ`; the limit then selects the first N newer events.
 
 Events with `kind = "audit"` include a UTC timestamp, the phase (`planner`, `executor`, `vision`, `compaction`, or `assessment`), the step ID when there is one, a request ID, and a turn number. Executor turns are cumulative substep numbers; planner and vision turn numbers are local to each invocation, so use the request ID to tell invocations apart.
 

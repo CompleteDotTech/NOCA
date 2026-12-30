@@ -209,8 +209,10 @@ If execution may have occurred but no response was saved, the call becomes `unkn
 cannot be automatically rearmed. Stopping a task revokes its scope; stopping the relay
 invalidates its lease. `mcp audit` exposes this host-owned evidence.
 
-Execution defaults to `auto`: OAuth, header/environment references and loopback URLs use
-the host relay. Relay URLs are resolved from the CLI host; use the host-reachable
+Execution defaults to `auto`. OAuth, header/environment references and loopback URLs use
+the host relay. In MCP server URLs, NOCA treats `localhost`, `LOCALHOST` and other
+ASCII case variants as the same loopback hostname for placement and HTTP OAuth validation.
+Relay URLs are resolved from the CLI host; use the host-reachable
 endpoint (for example `127.0.0.1` for a host-local server), rather than a sandbox-only
 DNS alias. `--execution-host host` explicitly selects host execution; `--execution-host
 agent` keeps execution in the sandbox with independently provisioned credentials.

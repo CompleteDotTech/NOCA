@@ -74,6 +74,6 @@ Run `credentials doctor`, `credentials inspect`, and `credentials generations` a
 
 A controller restart invalidates its in-memory identities: computer observations and idempotency records, browser sessions, and terminal operation records. Target application effects and files may remain. Rediscover state before new work. Computer idempotency can recover a lost response only while the matching record remains in the same service instance; browser and terminal mutations have no equivalent replay contract.
 
-Terminal async cancellation cancels the tracking coroutine without explicitly killing its native shell command. Browser cleanup does not establish that every external download or shared Chromium process stopped. Use target-side process/state inspection when subsequent work depends on termination.
+Terminal cancellation skips a command waiting for the lock. A command already submitted to the shell can continue running after its operation shows `cancelled`. Browser cleanup does not establish that every external download or shared Chromium process stopped. Use target-side process/state inspection when subsequent work depends on termination.
 
 Sandbox or gateway destruction removes task state and is not a diagnostic reset. Export required results before destructive cleanup; [Task lifecycle](/docs/docs/lifecycles#cleanup-scope) defines the removal boundaries.

@@ -108,14 +108,83 @@ Supported roles are `default`, `planner`, `computer_use`, `browser_use`, `termin
 | `stream` | Defaults to `false`. Set to `true` to receive chat responses in chunks and assemble them before processing. Ignored for `responses`. |
 | `profile_model` | Optional model profile used for capability/schema handling |
 | `schema_compatibility` | `native` (default) or `tagged_unions` |
+| `coordinate_scale` | Optional screenshot grid maximum from 1 to 1000000, or `"pixels"` for native pixels |
+| `flat_actions`, `omit_tool_patterns` | Optional booleans for a simpler action schema or omission of tool schema regexes. Local validation still applies. |
+| `constrained_planner_schema`, `repair_json_arguments` | Optional booleans to constrain proposed steps and decode JSON strings in fields that require arrays or objects |
+| `parallel_tool_calls`, `force_tool_calls` | Optional booleans controlling parallel calls and required tool choice |
 | `api_key`, `ca_file` | Optional authentication and CA trust for this connection |
 | `max_output_tokens`, `context_window` | Optional positive limits; context must exceed output tokens when both are set |
 | `temperature` | Optional value from 0 to 2 |
 | `reasoning_effort` | Optional nonblank provider-compatible value |
 
+Select a model as usual. The native agent uses the upstream `profile_model` or direct
+`model` ID to adjust tool schemas and screenshot units for recognized open-weight
+models. The agent matches the complete name after the last slash, ignoring case.
+For example, `GLM-5.3-Flash` and `team/models/glm-5.3-flash` match the same release.
+Each role resolves independently without a setup command or test request.
+GPT, Opus, Sonnet, Gemini, Qwen3.8 and unknown IDs keep their existing defaults.
+
+See the [recommended model configurations](https://github.com/NVIDIA/NOCA/tree/main/agent/examples/models)
+for example TOML files. Managed deployments select the defaults automatically.
+If you manually edit a standalone model entry, remove its overrides when switching models.
+
+Other releases in the Qwen3 and Qwen4 (except Qwen3.8), DeepSeek, Kimi, GLM,
+Gemma and Nemotron families keep their original first request. The agent
+can decode a JSON string when a tool field requires an array or object.
+Qwen, DeepSeek, Kimi and GLM can retry if a provider explicitly rejects
+regular expressions in tool schemas. Qwen can also recover from unsupported
+or malformed action formats. Recovery respects existing request limits,
+validation and approvals. Explicit settings override automatic choices.
+
+Finish active desktop tasks before upgrading a model that switches from
+pixels to a 0–1000 grid. This includes Qwen3.5 35B A3B. NOCA rejects
+incompatible checkpoints to prevent an approved click from moving.
+
 The agent stops a chat stream if the decoded response exceeds 50 MiB, including event framing. Keep the same streaming setting when resuming a chat task. Before downgrading to an agent that predates streaming, finish active streaming tasks or retain a compatible agent and the original configuration for recovery. Older agents reject the `stream` key, and removing it cannot restore a streaming chat checkpoint.
 
 Packaged model entries use the host router at `http://host.openshell.internal:8090/v1` and the placeholder key `dummy`. Upstream credentials remain with the host router.
+
+### Sandbox model settings
+
+Use `noca sandbox config view` to check which model and settings a new task
+will use. It shows the alias, upstream profile, explicit overrides and effective
+behavior for each configured role. It leaves the sandbox unchanged and omits
+credentials and endpoints.
+
+```bash
+noca sandbox config view desktop
+```
+
+To override automatic behavior, create a local TOML file such as `desktop.toml`.
+For example, if your Qwen deployment expects native screenshot pixels, set a
+model guard and the coordinate scale.
+
+```toml
+[models.default]
+model = "qwen/qwen3.6-35b-a3b"
+coordinate_scale = "pixels"
+```
+
+Save the file while starting a new task. The sandbox keeps the overrides for
+later tasks, so you can omit the flag on subsequent starts.
+
+```bash
+noca task start desktop --task-id first --query "Open Settings" --model-config desktop.toml
+```
+
+You can also configure an idle sandbox independently of task start.
+
+```bash
+noca sandbox config set desktop --file desktop.toml
+noca sandbox config view desktop
+noca sandbox config reset desktop
+```
+
+- Each file replaces the previous set of saved overrides. Reset removes only these overrides. Existing model settings, routing, service connections and credentials stay in place.
+- The optional `model` must match the route alias or upstream model ID. To select a different model, change the router route. An override applies only to the role and upstream profile it was saved for. If the route changes, the view reports `inactive_overrides_for`. Returning to that profile reactivates the override.
+- Use existing managed model entries, normally `[models.default]` and `[models.planner]`. Accepted fields are `coordinate_scale`, `flat_actions`, `omit_tool_patterns`, `constrained_planner_schema`, `repair_json_arguments`, `parallel_tool_calls` and `force_tool_calls`. Agent environment overrides take precedence.
+- Files are limited to 64 KiB. The bundled examples' endpoint and VM placeholders are ignored. Other endpoint, service, credential and unrelated fields are rejected.
+- Use a regular native sandbox with an agent supporting `config --model-settings`. Finish or stop any active task before saving or resetting. Resume without `--model-config` to keep the task's settings. Global `--config` still selects host CLI YAML.
 
 ### Execution limits
 

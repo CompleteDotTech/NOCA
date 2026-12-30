@@ -1,7 +1,8 @@
 # Terminal controller
 
 An independent FastAPI HTTPS service for shell commands and text-file operations.
-It runs on port 8002 and requires no desktop, browser, agent, or NOCA CLI.
+It requires no desktop, browser, agent, or NOCA CLI. The default port is 8002.
+Set `TERMINAL_PORT` for a standalone launch.
 One `TerminalService` owns a persistent shell shared by all clients: Bash on
 Linux/macOS and PowerShell on Windows. Commands execute with the server account's
 permissions and share shell variables and working-directory state.
@@ -36,15 +37,17 @@ and `$env:TERMINAL_USE_RELOAD = 'false'`. The same Python entrypoint runs PowerS
 `terminal_controller/config/config.toml` supplies app/terminal settings. Process
 environment overrides include `TERMINAL_HOST`, `TERMINAL_PORT`,
 `TERMINAL_WORKING_DIRECTORY`, `TERMINAL_ENCODING`, and `TERMINAL_LOG_LEVEL`.
-The source runner defaults to `0.0.0.0:8002`; for localhost-only source operation use
-`TERMINAL_HOST=127.0.0.1`. The packaged launcher fixes `0.0.0.0:8002`.
+The source runner and packaged launcher default to `0.0.0.0:8002`. Set
+`TERMINAL_HOST=127.0.0.1` for local access only. Use `TERMINAL_PORT` to change
+the HTTPS port when launching the controller directly.
 Direct launches do not load `.env` automatically.
 
-Set an explicit positive `timeout` in command requests. The HTTP default is
-300 seconds; null reaches the service's 30-second fallback. Parsed TOML/environment
-settings for `default_timeout`, `max_operations`, and `shell` are not execution
-controls: shell choice is fixed in code and no operation-count admission limit
-is enforced. See [effective configuration](../docs/configuration.md#terminal-configuration).
+Set an explicit positive `timeout` in command requests. The timer includes
+command submission and execution, excluding lock waits and shell setup.
+The HTTP default is 300 seconds. Null or zero selects the 30-second fallback.
+The service selects the shell in code and ignores the parsed `default_timeout`,
+`max_operations`, and `shell` settings during execution. It imposes no limit on
+the number of admitted operations. See [effective configuration](../docs/configuration.md#terminal-configuration).
 
 ## Direct synchronous and asynchronous commands
 
@@ -92,6 +95,13 @@ with httpx.Client(base_url="https://localhost:8002", verify=trust,
 through the same shell lock; they do not provide isolated concurrent shells.
 Check both HTTP status and command `success`/`return_code`.
 
+Each command returns up to 1 MiB of combined stdout and stderr as UTF-8 text.
+If it fits, `output` contains the full text and `output_tail` is null. Otherwise,
+`output` contains the beginning and `output_tail` holds up to 4,096 bytes from
+the end, both within the same limit. Check `output_truncated` for an omitted
+middle section. The async `result` and `POST /operation/output` use the same
+fields. Truncation leaves the command's exit status and shell state intact.
+
 ## Files and working directory
 
 `POST /file/write` accepts `path`, `content`, and optional `encoding`; for example:
@@ -100,8 +110,12 @@ Check both HTTP status and command `success`/`return_code`.
 {"path":"/absolute/existing/directory/report.txt","content":"Hello\n","encoding":"utf-8"}
 ```
 
-`POST /file/read` accepts `path` and optional `encoding`. Writes replace text
-contents and do not create missing parent directories. Relative paths are resolved
+`POST /file/read` accepts `path` and optional `encoding`. If the file or the
+UTF-8 representation of its decoded text exceeds 1 MiB, the route returns
+HTTP 413 without partial content.
+
+Writes replace text contents and do not create missing parent directories.
+Relative paths are resolved
 against the service's tracked working directory; `~` is expanded for the server
 account. `/file/exists` and `/file/is-directory` return string boolean values in
 `output`. There are no dedicated file-delete or directory-create HTTP routes;
@@ -114,9 +128,14 @@ the completion protocol; PowerShell does not report cwd in its completion marker
 
 ## Cancellation, shutdown, and diagnostics
 
-`DELETE /operation/{operation_id}` cancels the Python background task; it does not
-prove the command or descendants stopped. An execution timeout terminates the shell
-and a later command creates a replacement, but this is not process-tree containment.
+`DELETE /operation/{operation_id}` immediately marks the operation `cancelled`.
+It prevents a command waiting for the lock from starting. After dispatch, the
+service keeps the lock and drains output until completion, shell exit, or the
+original timeout. The cancelled command can still affect the target, but its
+output never replaces the previous result at `POST /operation/output`.
+
+An execution timeout terminates the shell, and a later command creates a
+replacement. Detached children may survive.
 Inspect effects before retrying a timed-out mutation. Records are held in memory
 and expire through periodic cleanup; restart loses operation IDs and shell state.
 

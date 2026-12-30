@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 import json
 import mimetypes
 from pathlib import Path
@@ -21,12 +22,13 @@ from pydantic_ai import Agent, BinaryContent, ToolOutput, UsageLimits
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.models import Model
 
+from .argument_repair import DuplicateKeyError, unique_object
 from .audit import AuditHooks, ModelRetryPolicy
 from .chatgpt_errors import ChatGPTPlanError
 from .config import ConfigurationError, Settings
 from .mcp import server_summary
 from .executor import Profile, configured_model, model_image_limit, output_truncated
-from .skill_library import check_assignment
+from .skill_library import MAX_ASSIGNED, check_assignment, load_library
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
 Nonblank = Annotated[str, Field(min_length=1, pattern=r"\S")]
@@ -117,11 +119,15 @@ _LEAKED_PARAMETER = re.compile(r'\s*<parameter name="([^"]+)">')
 _POSITION = re.compile(r"\$?(\d+)")
 
 
+def _plan_json(text: str):
+    return json.loads(text, object_pairs_hook=unique_object)
+
+
 def _leaked_value(field: str, text: str):
     """Parse one leaked fragment: a JSON list or step object, or a requirement string."""
     text = text.strip().removesuffix("</parameter>").strip()
     if field == "steps" or text[:1] in "[{":
-        return json.loads(text)
+        return _plan_json(text)
     return text
 
 
@@ -136,8 +142,8 @@ def repair_plan_arguments(args):
     """
     if isinstance(args, str):
         try:
-            args = json.loads(args)
-        except ValueError:
+            args = _plan_json(args)
+        except (ValueError, RecursionError):
             return None
     if not isinstance(args, dict) or not any(
             (isinstance(v, str) and "<parameter name=" in v) or _POSITION.fullmatch(k)
@@ -147,7 +153,10 @@ def repair_plan_arguments(args):
     try:
         for key, value in args.items():
             if match := _POSITION.fullmatch(key):
-                positional[int(match.group(1))] = value
+                index = int(match.group(1))
+                if index in positional:
+                    return None  # Aliases such as "$1" and "1" must not overwrite a step.
+                positional[index] = value
                 repaired = True
                 continue
             if key not in ("steps", "requirements"):
@@ -174,12 +183,12 @@ def repair_plan_arguments(args):
         for index in sorted(positional):
             item = positional[index]
             if isinstance(item, str) and item.strip()[:1] == "{":
-                item = json.loads(item)
+                item = _plan_json(item)
             target = "steps" if isinstance(item, dict) else "requirements"
             if not isinstance(fields.get(target), list) or len(fields[target]) != index:
                 return None  # Positions must continue a list started at item 0.
             fields[target].append(item)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not repaired or set(lost) & set(fields):
         return None
@@ -190,9 +199,48 @@ class _PlanningInterrupted(Exception):
     """Yield to a queued control without consuming it or starting another request."""
 
 
+def _constrained_plan_schema(schema: dict, settings: Settings, replacement: bool) -> dict:
+    """Narrow the advertised proposal. Plan and the orchestrator still validate every reply."""
+    schema = deepcopy(schema)
+    steps = schema["properties"]["steps"]
+    steps["maxItems"] = settings.limits.max_steps
+    if settings.compatibility_for("planner").verify_in_place:
+        steps["description"] = (
+            "One step per distinct goal. For a single desktop operation, return exactly one step "
+            "covering observation, action and verification together."
+        )
+    step = schema["$defs"]["PlanStep"]
+    fields = step["properties"]
+    for name in ("description", "profile"):
+        fields[name], = (option for option in fields[name]["anyOf"] if option["type"] != "null")
+        step["required"].append(name)
+    fields.pop("reuse")
+    names = sorted(load_library()) if settings.skills.enabled else []
+    if names:
+        fields["skills"].update(maxItems=MAX_ASSIGNED, uniqueItems=True)
+        fields["skills"]["items"]["enum"] = names
+    else:
+        fields.pop("skills")
+    if replacement:
+        # Reused steps are references. Only the orchestrator knows which results are eligible.
+        reference = {
+            "type": "object", "additionalProperties": False, "required": ["id", "reuse"],
+            "properties": {"id": fields["id"], "dependencies": fields["dependencies"],
+                           "reuse": {"type": "boolean", "const": True}},
+        }
+        steps["items"] = {"anyOf": [steps["items"], reference]}
+    return schema
+
+
 class _PlanningRequests(AuditHooks):
-    def __init__(self, limit: int | None, on_request=None, audit=None, retry=None, control_pending=None):
+    def __init__(self, limit: int | None, on_request=None, audit=None, retry=None, control_pending=None,
+                 *, settings, context):
         super().__init__(audit, retry=retry)
+        compatibility = settings.compatibility_for("planner")
+        self.compatibility = compatibility
+        self.repair_json_arguments = compatibility.repair_json_arguments
+        self.plan_settings = settings if compatibility.constrained_planner_schema else None
+        self.replacement = context.get("plan") is not None
         self.limit = limit
         self.on_request = on_request
         self.control_pending = control_pending
@@ -210,6 +258,13 @@ class _PlanningRequests(AuditHooks):
             self.check_controls()
             await super().pause(min(seconds, 0.1))
             seconds = deadline - time.monotonic()
+
+    async def prepare_output_tools(self, ctx, tool_defs):
+        if self.plan_settings is None:
+            return tool_defs
+        return [replace(tool, parameters_json_schema=_constrained_plan_schema(
+                    tool.parameters_json_schema, self.plan_settings, self.replacement))
+                if tool.name == "propose_plan" else tool for tool in tool_defs]
 
     def reserve_retry(self):
         # Count attempted requests too, including provider failures and retries.
@@ -229,13 +284,27 @@ class _PlanningRequests(AuditHooks):
         self.rejection = None
         call = output_context.tool_call
         if call is not None and call.tool_name == "propose_plan":
-            repaired = repair_plan_arguments(output)
+            # Even an otherwise valid plan can lose a step if the schema
+            # validator receives duplicate keys and keeps only the last value.
+            try:
+                args = _plan_json(output) if isinstance(output, str) else output
+            except DuplicateKeyError as error:
+                self.emit("planning_validation_error", error=type(error).__name__)
+                raise ModelRetry("Return corrected plan arguments without duplicate JSON keys. "
+                                 "Put all steps and requirements in their respective arrays.") from None
+            except (ValueError, RecursionError):
+                return output  # Let the schema validator report malformed JSON.
+            if not isinstance(args, dict):
+                return output
+            repaired = repair_plan_arguments(args)
             if repaired is not None:
                 output, lost = repaired
                 # Record the repair without free-form plan content.
                 steps = output.get("steps")
                 self.emit("plan_arguments_repaired", lost_fields=lost,
                           steps=len(steps) if isinstance(steps, list) else None)
+        if self.repair_json_arguments and call is not None:
+            return self.repair_arguments(output, output_context.tool_def, "plan_arguments_repaired")
         return output
 
     async def on_output_validate_error(self, ctx, *, output_context, output, error):
@@ -338,10 +407,23 @@ async def create_plan(
     transient provider failures are retried within the configured model retry
     policy. All attempts respect the request budget, and no fallback plan is accepted.
     """
+    instructions = INSTRUCTIONS + (
+        "\nFor replacements, retain all user requirements. To reuse a completed step, give its id with "
+        "reuse=true; its recorded description, profile and skills are kept. Use new IDs for changed work. "
+        "Never repeat the same failed action without an actionable correction. Ask a concrete question "
+        "when information is missing."
+    )
+    if settings.compatibility_for("planner").verify_in_place:
+        instructions += (
+            "\nFor a single desktop change, use one computer_use step. Include initial observation, "
+            "the action and its immediate verification in that step. Do not split them into separate "
+            "steps. Preserve distinct goals and dependencies. On recovery, check what already happened "
+            "before proposing another change."
+        )
     return await _propose(
         query, settings=settings, request_budget=request_budget, model=model,
         output_types=[ToolOutput(Plan, name="propose_plan"), ToolOutput(Clarification, name="clarify")],
-        instructions=INSTRUCTIONS + "\nFor replacements, retain all user requirements. To reuse a completed step, give its id with reuse=true; its recorded description, profile and skills are kept. Use new IDs for changed work. Never repeat the same failed action without an actionable correction. Ask a concrete question when information is missing.",
+        instructions=instructions,
         context=context or {}, review=review, on_request=on_request, audit=audit, control_pending=control_pending,
     )
 
@@ -469,7 +551,8 @@ async def _propose(query, *, settings, request_budget, model, output_types, inst
     limit = min((n for n in (request_budget, settings.limits.max_model_requests) if n is not None), default=None)
     if limit == 0:
         return PlanningResult(None, "model_request_budget_exhausted", 0)
-    hooks = _PlanningRequests(limit, on_request, audit, ModelRetryPolicy.from_limits(settings.limits), control_pending)
+    hooks = _PlanningRequests(limit, on_request, audit, ModelRetryPolicy.from_limits(settings.limits),
+                              control_pending, settings=settings, context=context)
 
     async def run(selected: Model, note: str = "", effort: str | None = None) -> PlanningResult:
         agent = Agent(

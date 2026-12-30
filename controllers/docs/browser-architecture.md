@@ -13,7 +13,7 @@ traces the implementation and links the source files that define its behavior.
 
 | File | Responsibility |
 | --- | --- |
-| [launcher.py](../browser_controller/launcher.py) | Source/executable startup, browser-profile defaults, Windows runtime setup, fixed HTTPS listener. |
+| [launcher.py](../browser_controller/launcher.py) | Source/executable startup, browser-profile defaults, Windows runtime setup, HTTPS listener. |
 | [main.py](../browser_controller/main.py) | FastAPI application, middleware, router registration, health/debug endpoints. |
 | [core/config.py](../browser_controller/core/config.py) | Process-cached TOML configuration and environment overrides. |
 | [config/config.toml](../browser_controller/config/config.toml) | Shipped browser and session-capacity settings. |
@@ -38,8 +38,8 @@ service file; it supports arbitrary output values and an error status code.
 policy when needed, prepares source/PyInstaller imports, and sets browser-root
 and profile environment defaults. It imports `main.app`, loads mandatory TLS
 arguments through [service_transport.py](../service_transport.py), and starts
-one Uvicorn process at `0.0.0.0:8001`. It does not construct a browser connection
-at startup. There is no configurable worker pool or listener port in this launcher.
+one Uvicorn process. `BROWSER_HOST` and `BROWSER_PORT` set its HTTPS listener,
+which defaults to `0.0.0.0:8001`. Startup does not open a browser connection.
 
 `main.py` registers the five route groups above and installs
 [http_auth/middleware.py](../http_auth/middleware.py). Middleware reads nonempty
@@ -204,10 +204,14 @@ DOM entry through `get_dom_element_by_index()`. Missing elements produce explici
 404 results. There is no retained observation ID or epoch check binding a later
 index to a previous state response.
 
-Text input dispatches `TypeTextEvent`. Dropdown selection first requests options,
-accepts dictionary or JSON-string representations, resolves the requested string
-index to its text, and dispatches `SelectDropdownOptionEvent(text=...)`. Invalid
-options or missing indices produce 422 results. `scroll()` dispatches vertical
+Text input dispatches `TypeTextEvent`. Dropdown selection rejects nonnumeric
+labels before the options lookup, which may click or focus an ARIA combobox.
+For an ASCII decimal index it requests options, accepts dictionary or JSON-string
+representations, resolves the index to its text, and dispatches
+`SelectDropdownOptionEvent(text=...)`. Invalid options or missing indices
+produce 422 results. After lookup, only a well-formed list from a direct native
+select can establish a [correctable index error](browser.md#correctable-interaction-errors).
+`scroll()` dispatches vertical
 then horizontal `ScrollEvent`s; it uses the supplied signed values and the
 `scroll_y or 500` fallback. Explicit zero/null values are not a general no-op
 contract: zero vertical input selects the fallback, and null can fail the

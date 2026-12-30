@@ -27,6 +27,8 @@ Registrations default to `~/.noca/mcp/servers.yaml`. Registry-oriented commands 
 | `host` | Execute or connect from the operator machine through the relay |
 | `agent` | Execute or connect inside the sandbox, subject to credential-placement constraints |
 
+In MCP server URLs, NOCA treats `localhost`, `LOCALHOST`, and other ASCII case variants as the same loopback hostname for placement and HTTP OAuth validation.
+
 Stored credential references and literal Authorization values require host execution. Once those forced-host credential sources are excluded, explicit `agent` placement takes precedence over automatic OAuth, environment-binding, and loopback placement. It requires independently provisioned authentication, variables, executables, and endpoint access inside the sandbox. Host environment variables and OAuth state are not automatically copied into it. A loopback URL in agent placement refers to the sandbox itself.
 
 | Binding | Use |

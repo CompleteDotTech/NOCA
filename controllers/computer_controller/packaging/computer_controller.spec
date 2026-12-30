@@ -93,6 +93,7 @@ if sys.platform.startswith("linux"):
         "Xlib.display",
         "Xlib.X",
         "Xlib.XK",
+        "Xlib.ext.damage",
         "Xlib.ext.randr",
         "Xlib.ext.xfixes",
         "Xlib.ext.xtest",

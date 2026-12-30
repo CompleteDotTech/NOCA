@@ -91,7 +91,17 @@ python browser_controller/launcher.py
 python terminal_controller/run_server.py
 ```
 
-The computer listener defaults to `0.0.0.0:8000`; set `COMPUTER_INTERACTION_HOST=127.0.0.1` and/or `COMPUTER_INTERACTION_PORT` to change it. Browser's launcher binds `0.0.0.0:8001`. The terminal source runner defaults to `0.0.0.0:8002`; `TERMINAL_HOST` and `TERMINAL_PORT` override it. Its packaged launcher fixes `0.0.0.0:8002`. Use an interface reachable by intended clients. Run each application in its own process: browser and terminal both use service-local `core`, `models`, and `services` module names.
+Source entrypoints and individual packaged executables support these listener settings.
+
+| Controller | Default listener | Host variable | Port variable |
+| --- | --- | --- | --- |
+| Computer | `0.0.0.0:8000` | `COMPUTER_INTERACTION_HOST` | `COMPUTER_INTERACTION_PORT` |
+| Browser | `0.0.0.0:8001` | `BROWSER_HOST` | `BROWSER_PORT` |
+| Terminal | `0.0.0.0:8002` | `TERMINAL_HOST` | `TERMINAL_PORT` |
+
+Set the corresponding host to `127.0.0.1` for local clients only. Run each application in its own process because browser and terminal both use service-local `core`, `models`, and `services` module names.
+
+The source startup scripts `start.sh` and `start.bat` require the default browser port (8001). Use the individual browser launcher for a custom port.
 
 A browser service also needs a browser connection. Set `BROWSER_EXECUTABLE_PATH` to an installed Chrome/Chromium executable, or `BROWSER_CDP_URL` to a running browser's CDP endpoint. Set `BROWSER_HEADLESS=true` for headless launch. See [browser setup](browser.md#standalone-browser-setup). Starting the terminal service does not need either browser or computer service.
 
@@ -106,6 +116,8 @@ The token file contains nonempty token lines. Browser and terminal compare the s
 `NOCA_SERVICE_AUTH_PUBLIC_DOCS` controls access to `/docs`, `/redoc`, `/docs/oauth2-redirect`, and `/openapi.json`. Its default is false for computer and true for browser/terminal. Set it explicitly to `false` for consistent authentication across all three documentation surfaces. It does not make operational routes public.
 
 ## Packaged launchers
+
+For custom ports, run each executable directly with the [credentials and TLS settings](#standalone-credentials-and-tls) above. The browser and terminal executables require nonblank hosts and integer ports from 1 through 65535. Point clients at the selected addresses and ports. The packaged bundle runners check ports 8000–8002. They reject custom browser and terminal ports before starting or stopping any services.
 
 Linux archives include `noca-host-setup.sh` for privileged host prerequisite setup. Run it once with the required privilege, then use `run_executables.sh` as the desktop user. The runner prepares display/session variables, launches persistent Chromium, starts controllers, and records logs/PIDs.
 
@@ -173,9 +185,15 @@ must cover that name. The macOS runner loads the first existing `.env`,
 Run without sudo in the logged-in user's Aqua session. The launchd jobs carry
 selected environment variables explicitly because launchd does not inherit a
 shell environment. The runner forwards browser, NOCA, and computer-listener
-settings; it does not forward arbitrary terminal-specific environment variables.
-Use the terminal's configuration file for the settings consumed by its lifespan,
-or use the source runner for configurable listener host/port. Job definitions are `logs/<controller>.plist`, with launcher
+settings along with `TERMINAL_HOST` and the fixed `TERMINAL_PORT=8002`.
+All three services must be reachable at `NOCA_SERVICE_HEALTH_HOST`. For local
+clients, use `127.0.0.1` or `::1` with the default `localhost` health target.
+An explicit IP target must match each listener's address family. The
+`0.0.0.0` wildcard covers IPv4 and `::` covers IPv6. For IPv6 loopback, set
+`COMPUTER_INTERACTION_HOST`, `BROWSER_HOST` and `TERMINAL_HOST` to `::1`.
+The health target accepts either `::1` or `[::1]`. The certificate must
+cover the chosen target. Stop and then start the bundle after changing a listener because
+`start` reuses healthy jobs. Job definitions are `logs/<controller>.plist`, with launcher
 stdout/stderr in `logs/<controller>.stdout.log` and service PID files alongside.
 
 `status` reports authenticated service health and prints computer readiness
@@ -267,5 +285,5 @@ Inspect `logs/computer_controller.log`, `logs/browser_controller.log`, `logs/ter
 | Computer refuses a previously valid state | Check expiry, root/worker generation, epochs, focus/geometry changes, and cleanup; take a fresh observation. |
 
 Native diagnosis and fixture procedures are detailed in the platform guides
-linked from [computer execution](computer.md). Source SSH setup has additional
-host-environment side effects described in [SSH-accessible targets](../README_SSH.md).
+linked from [computer execution](computer.md). For remote deployment and
+startup, see [SSH-accessible targets](../README_SSH.md).

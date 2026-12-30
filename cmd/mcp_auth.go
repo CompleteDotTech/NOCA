@@ -131,7 +131,7 @@ func safeAuthorizationURL(value string) bool {
 	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || strings.ContainsAny(value, "\r\n") {
 		return false
 	}
-	loopbackHTTP := parsed.Scheme == "http" && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost" || parsed.Hostname() == "::1")
+	loopbackHTTP := parsed.Scheme == "http" && localmcp.IsOAuthLoopbackHost(parsed.Hostname())
 	if parsed.Scheme != "https" && !loopbackHTTP {
 		return false
 	}

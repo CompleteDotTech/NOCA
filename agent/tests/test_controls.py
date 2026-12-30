@@ -403,13 +403,29 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_pixels_with_changed_root_renew_action_approval(self):
         await self._state_bound_action_approval(change_root=True)
 
-    async def _state_bound_action_approval(self, change_root=False):
+    async def test_grid_action_approval_restores_the_observed_capture(self):
+        self.settings.models["computer_use"] = self.settings.models["default"].model_copy(
+            update={"coordinate_scale": 1000})
+        await self._state_bound_action_approval(grid=True)
+
+    async def test_recommended_configs_require_approval_before_clicking(self):
+        examples = Path(__file__).resolve().parents[1] / "examples" / "models"
+        for path in sorted(examples.glob("*.toml")):
+            with self.subTest(example=path.name):
+                self.settings = load_settings(path, environ={}, state_dir=self.root / path.stem)
+                self.store = Store(self.settings.state_dir, create=True)
+                self.plan_calls = 0
+                grid = self.settings.model_for("computer_use").coordinate_scale == 1000
+                await self._state_bound_action_approval(grid=grid)
+
+    async def _state_bound_action_approval(self, change_root=False, grid=False):
         self.plans[0]["steps"][0]["profile"] = "computer_use"
         self.settings.parser.enabled = True
         self.settings.parser.base_url = "https://parser.example"
         clicks = []
         captures = 0
         root = "root-original"
+        observed_state = None
 
         def service(request):
             nonlocal captures
@@ -421,16 +437,22 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             captures += 1
             response = screenshot()
             response["data"]["state"]["header"].update(state_id=f"capture-{captures}", root_id=root)
+            if grid:
+                response["data"]["state"]["geometry"] = {"image_width_px": 1280, "image_height_px": 800}
             return httpx2.Response(200, json=response)
 
         async def model(messages, info):
+            nonlocal observed_state
             observed = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)
                         and isinstance(p.content, dict) and "observation_id" in p.content]
             if not observed:
                 return ModelResponse(parts=[ToolCallPart("computer", {"action": "screenshot"}, "screen")])
             if len(observed) == 1:
-                return ModelResponse(parts=[ToolCallPart("computer_action", {"state_id": "capture-1", "actions": [
-                    {"action": "click", "target": {"point": {"space": "capture_px", "x": 0, "y": 0}}}]}, "click")])
+                # Background target checks also acquire captures. Act on the one shown to the model.
+                observed_state = observed[0]["result"]["observation"]["data"]["state"]["header"]["state_id"]
+                x, y = (467, 386) if grid else (0, 0)
+                return ModelResponse(parts=[ToolCallPart("computer_action", {"state_id": observed_state, "actions": [
+                    {"action": "click", "target": {"point": {"space": "capture_px", "x": x, "y": y}}}]}, "click")])
             return await self.executing(messages, info)
 
         async def run(resume=False):
@@ -455,21 +477,30 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         final = await run(resume=True)
         self.assertEqual(final["status"], "succeeded", final["final"])
         self.assertEqual(len(clicks), 1)
-        self.assertEqual(clicks[0]["state_id"], "capture-1")
+        self.assertEqual(clicks[0]["state_id"], observed_state)
+        x, y = (598, 309) if grid else (0, 0)
+        self.assertEqual(clicks[0]["actions"][0]["target"]["point"], {"space": "capture_px", "x": x, "y": y})
 
     async def test_model_api_change_rejects_resume_and_chat_keeps_old_fingerprint(self):
-        import hashlib
         self.planner_question = True
         current = await self.invoke()
-        historical = self.settings.model_dump(mode="json", exclude={"state_dir", "limits", "mcp"})
-        for model in historical["models"].values():
-            model.pop("api", None)
-            model.pop("profile_model", None)
-            model.pop("schema_compatibility", None)
-            model.pop("stream", None)
-        expected = hashlib.sha256(json.dumps(historical, sort_keys=True).encode()).hexdigest()
-        self.assertIn(expected, json.dumps(current["checkpoint"]))
+        # Frozen from VALID on ccf20b8, before model compatibility options were added.
+        self.assertEqual(current["checkpoint"]["configuration"],
+                         "b53429b851e3720af06a989ab44a0d33b437d5fa7630f4afe1fb9947ad271852")
         self.settings.models["default"].api = "responses"
+        with self.assertRaisesRegex(StoreError, "configuration_changed"):
+            await self.invoke(resume=True)
+        self.assertEqual(self.actions, [])
+
+    async def test_automatic_grid_cannot_reinterpret_a_pixel_checkpoint(self):
+        self.planner_question = True
+        model = self.settings.models["default"]
+        model.model = "nvidia/Gemma-4-31B-IT-NVFP4"
+        current = await self.invoke()
+        # The same config previously used pixels. Pending actions must keep their units.
+        self.assertNotEqual(current["checkpoint"]["configuration"],
+                            "80c1cc0aaaaadbb7dc7d3c863a7b6e0390c9f8382f4c50bb369fd10d7b0f37e0")
+        model.coordinate_scale = 1
         with self.assertRaisesRegex(StoreError, "configuration_changed"):
             await self.invoke(resume=True)
         self.assertEqual(self.actions, [])

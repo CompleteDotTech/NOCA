@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 
 from pydantic import ValidationError
 
@@ -307,6 +308,7 @@ class CoordinatorFixture:
         *,
         actions=None,
         visual_successor=False,
+        watch_repaint=None,
         root_kind=RootKind.WINDOW,
         stage_observer=None,
         fault_control=None,
@@ -397,6 +399,7 @@ class CoordinatorFixture:
             visual_binding = VisualExecutionBinding(
                 provider="synthetic",
                 platform=AdapterPlatform.LINUX,
+                watch_repaint=watch_repaint,
                 adapter=self.adapter,
                 preflight=VisualPreflightService(
                     adapter=self.adapter,
@@ -1505,6 +1508,142 @@ class CoordinatorTests(unittest.TestCase):
                     ),
                     failed_index + 1,
                 )
+
+    def test_linux_watches_only_the_last_dispatch_before_successor_capture(self):
+        events = []
+        watch = Mock()
+
+        def watch_repaint(deadline_ns, click, cancellation):
+            events.append((deadline_ns, click, cancellation))
+            return watch
+
+        def observe(event):
+            if event.stage in (
+                CoordinatorStage.INPUT_ACQUIRE,
+                CoordinatorStage.NATIVE_DISPATCH,
+                CoordinatorStage.INPUT_RELEASE,
+            ):
+                events.append(event.stage)
+
+        fixture = CoordinatorFixture(
+            actions=[visual_key_press(), visual_click()],
+            visual_successor=True,
+            watch_repaint=watch_repaint,
+            stage_observer=observe,
+        )
+        watch.wait.side_effect = lambda _: events.append(
+            ("wait", len(fixture.successor_capture.calls))
+        )
+        watch.close.side_effect = lambda: events.append("close")
+
+        result = fixture.coordinator.execute(fixture.plan, fixture.cancellation)
+
+        self.assertIsInstance(result, CoordinatorCompleted)
+        point = fixture.plan.actions[-1].grounded_target.desktop_point
+        self.assertEqual(
+            events,
+            [
+                CoordinatorStage.INPUT_ACQUIRE,
+                CoordinatorStage.NATIVE_DISPATCH,
+                (
+                    fixture.plan.context.absolute_deadline_monotonic_ns,
+                    (point.x, point.y),
+                    fixture.cancellation,
+                ),
+                CoordinatorStage.NATIVE_DISPATCH,
+                ("wait", 0),
+                "close",
+                CoordinatorStage.INPUT_RELEASE,
+            ],
+        )
+        watch.wait.assert_called_once_with(fixture.cancellation)
+        self.assertEqual(len(fixture.successor_capture.calls), 1)
+        self.assertNotIsInstance(result.data.final_successor, UnsetType)
+
+    def test_unavailable_or_failing_repaint_watch_preserves_capture(self):
+        for failure in ("unavailable", "start", "wait"):
+            with self.subTest(failure=failure):
+                watch_repaint = Mock()
+                if failure == "unavailable":
+                    watch_repaint.return_value = None
+                elif failure == "start":
+                    watch_repaint.side_effect = OSError("no display")
+                else:
+                    watch_repaint.return_value.wait.side_effect = OSError("disconnected")
+                fixture = CoordinatorFixture(
+                    actions=[visual_key_press()],
+                    visual_successor=True,
+                    watch_repaint=watch_repaint,
+                )
+
+                result = fixture.coordinator.execute(fixture.plan, fixture.cancellation)
+
+                self.assertIsInstance(result, CoordinatorCompleted)
+                watch_repaint.assert_called_once_with(
+                    fixture.plan.context.absolute_deadline_monotonic_ns,
+                    None,
+                    fixture.cancellation,
+                )
+                if failure == "wait":
+                    watch_repaint.return_value.wait.assert_called_once_with(fixture.cancellation)
+                    watch_repaint.return_value.close.assert_called_once_with()
+                self.assertEqual(len(fixture.successor_capture.calls), 1)
+                self.assertNotIsInstance(result.data.final_successor, UnsetType)
+
+    def test_stopped_batch_closes_repaint_watch_without_waiting(self):
+        watch_repaint = Mock()
+        fixture = CoordinatorFixture(
+            actions=[visual_click(), visual_click()],
+            visual_successor=True,
+            watch_repaint=watch_repaint,
+        )
+        refusal = successful_dispatch().model_copy(
+            update={
+                "call_started": False,
+                "call_returned": False,
+                "provider_accepted": False,
+                "system_pointer_moved": False,
+            }
+        )
+        fixture.adapter.responses["dispatch_pointer"] = [successful_dispatch(), refusal]
+
+        result = fixture.coordinator.execute(fixture.plan, fixture.cancellation)
+
+        self.assertIsInstance(result, CoordinatorCompleted)
+        self.assertEqual(
+            [item.execution.status for item in result.data.results],
+            [DispatchStatus.DISPATCHED, DispatchStatus.NOT_DISPATCHED],
+        )
+        watch_repaint.return_value.wait.assert_not_called()
+        watch_repaint.return_value.close.assert_called_once_with()
+        self.assertEqual(len(fixture.successor_capture.calls), 1)
+
+    def test_interrupted_repaint_skips_capture_and_releases_input(self):
+        for reason in ("cancel", "deadline"):
+            with self.subTest(reason=reason):
+                watch_repaint = Mock()
+                fixture = CoordinatorFixture(
+                    visual_successor=True, watch_repaint=watch_repaint
+                )
+
+                def interrupt(cancellation):
+                    if reason == "cancel":
+                        cancellation.cancel()
+                    else:
+                        fixture.clock.advance_ms(30_001)
+
+                watch_repaint.return_value.wait.side_effect = interrupt
+                result = fixture.coordinator.execute(fixture.plan, fixture.cancellation)
+
+                self.assertIsInstance(result, CoordinatorCompleted)
+                watch_repaint.return_value.wait.assert_called_once_with(fixture.cancellation)
+                watch_repaint.return_value.close.assert_called_once_with()
+                self.assertIsInstance(result.data.final_successor, UnsetType)
+                self.assertEqual(fixture.successor_capture.calls, [])
+                self.assertIn("successor_unavailable", [w.code for w in result.warnings])
+                methods = [call.method for call in fixture.scheduler.calls]
+                self.assertEqual(methods.count("release_physical_token"), 1)
+                self.assertEqual(methods.count("release"), 1)
 
     def test_final_visual_successor_is_same_lane_related_and_attached_once(self):
         fixture = CoordinatorFixture(Lane.VISUAL, visual_successor=True)

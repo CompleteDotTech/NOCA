@@ -84,6 +84,8 @@ A route maps an alias to a provider registration, upstream model ID, request-han
 | `/v1/embeddings` | Forwarded to a compatible upstream |
 | `/v1/completions` | OpenAI-format completions for chat-capability routes; the parser handler for parser-capability routes |
 
+The router accepts buffered inference and parser responses up to and including 50 MiB. If a provider sends a larger body, the router returns HTTP 502 with code `upstream_error` and header `X-NOCA-Router-Error: response_too_large`. The native agent uses that header to skip automatic model retries. This limit also applies to provider error bodies, including errors on streaming requests. Successful inference streams bypass the router's buffer limit.
+
 The router does not translate between Responses and Chat Completions. Anthropic providers reject the other API paths. A route's capability selects the router handler; it does not add vision, tool calling, or another ability to the upstream model. API availability is a provider/model property, and a successful router health check does not establish compatibility.
 
 Remove aliases with `router route remove <alias>`. `router provider delete <name>` is rejected while routes reference that provider. Provider and route changes do not require sandbox recreation. Configuration reloads are handled by the managed router; credential environment changes may require an owned-process restart.

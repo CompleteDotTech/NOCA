@@ -5881,6 +5881,12 @@
           "source_url": "https://raw.githubusercontent.com/asweigart/mouseinfo/master/LICENSE.txt",
           "source_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
           "source_member": "LICENSE.txt"
+        },
+        {
+          "inventory": "third_party/inventories/controllers/V0.0.1_RELEASE_REVIEW.md",
+          "source_url": "https://raw.githubusercontent.com/asweigart/mouseinfo/3f5768ca48b162c7de779e2c215b9e1fad83c781/LICENSE.txt",
+          "source_sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+          "source_member": "LICENSE.txt"
         }
       ]
     },
@@ -6655,6 +6661,12 @@
           "source_url": "https://raw.githubusercontent.com/asweigart/pygetwindow/master/LICENSE.txt",
           "source_sha256": "f8c2193c7e92df1a8335548a69653fa56b0ea3536586d93932f8c79c206df9fd",
           "source_member": "LICENSE.txt"
+        },
+        {
+          "inventory": "third_party/inventories/controllers/V0.0.1_RELEASE_REVIEW.md",
+          "source_url": "https://raw.githubusercontent.com/asweigart/PyGetWindow/4fbb595c63a490e5e39acf926ebfca6746e63c80/LICENSE.txt",
+          "source_sha256": "f8c2193c7e92df1a8335548a69653fa56b0ea3536586d93932f8c79c206df9fd",
+          "source_member": "LICENSE.txt"
         }
       ]
     },
@@ -6883,6 +6895,24 @@
           "source_url": "https://raw.githubusercontent.com/asweigart/pymsgbox/master/LICENSE.txt",
           "source_sha256": "a72b0acc9389e4c17ced890ef1b03455e04978d39e25636099b93efb76b74ead",
           "source_member": "LICENSE.txt"
+        },
+        {
+          "inventory": "third_party/inventories/controllers/V0.0.1_RELEASE_REVIEW.md",
+          "source_url": "https://files.pythonhosted.org/packages/6f/3e/08c8cac81b2b2f7502746e6b9c8e5b0ec6432cd882c605560fc409aaf087/pymsgbox-2.0.1-py3-none-any.whl",
+          "source_sha256": "5de8ec19bca2ca7e6c09d39c817c83f17c75cee80275235f43a9931db699f73b",
+          "source_member": "pymsgbox-2.0.1.dist-info/licenses/LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "path": "third_party/licenses/python/pymsgbox@2.0.1/pymsgbox-2.0.1.dist-info/licenses/AUTHORS.txt",
+      "sha256": "e499dfc9988dae4b71c4ffd49efc076bb5efb036d117edbccc6b52c9e3287b33",
+      "sources": [
+        {
+          "inventory": "third_party/inventories/controllers/V0.0.1_RELEASE_REVIEW.md",
+          "source_url": "https://files.pythonhosted.org/packages/6f/3e/08c8cac81b2b2f7502746e6b9c8e5b0ec6432cd882c605560fc409aaf087/pymsgbox-2.0.1-py3-none-any.whl",
+          "source_sha256": "5de8ec19bca2ca7e6c09d39c817c83f17c75cee80275235f43a9931db699f73b",
+          "source_member": "pymsgbox-2.0.1.dist-info/licenses/AUTHORS.txt"
         }
       ]
     },

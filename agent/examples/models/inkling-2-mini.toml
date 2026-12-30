@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Optional native agent example. Use your endpoint's model ID and URL.
+[models.default]
+model = "thinkingmachines/inkling-2-mini"
+base_url = "https://your-model-endpoint.example/v1"
+constrained_planner_schema = true
+
+[services]
+base_host = "target.example"

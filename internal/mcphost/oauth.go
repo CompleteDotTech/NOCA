@@ -239,7 +239,7 @@ func (s *persistentTokens) Token() (*oauth2.Token, error) {
 	if session == nil {
 		return nil, relay.Failure("auth_required")
 	}
-	client := oauthHTTPClient(&resourceTransport{base: http.DefaultTransport, tokenURL: session.Config.Endpoint.TokenURL, resource: session.Resource})
+	client := oauthHTTPClient(&resourceTransport{base: hostHTTPTransport, tokenURL: session.Config.Endpoint.TokenURL, resource: session.Resource})
 	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, client)
@@ -272,7 +272,19 @@ func (s *oauthStore) lock(parent context.Context) (func(), error) {
 	return func() { _ = lock.Unlock() }, nil
 }
 
+// The SDK installs its discovery dial checks only on a concrete HTTP
+// transport with no custom dialer. Keep its proxy policy in sync with MCP.
+var oauthDiscoveryTransport = func() *http.Transport {
+	transport := hostHTTPTransport.Clone()
+	transport.DialContext = nil
+	transport.DialTLSContext = nil
+	return transport
+}()
+
 func oauthHTTPClient(transport http.RoundTripper) *http.Client {
+	if transport == nil {
+		transport = oauthDiscoveryTransport
+	}
 	return &http.Client{Timeout: 20 * time.Second, Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		// Token POST bodies can carry refresh tokens and client secrets.
 		// A 307/308 must never forward those values to another origin.

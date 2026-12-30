@@ -5,12 +5,15 @@ from __future__ import annotations
 import logging
 import traceback
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+from typing import Protocol
 
 from computer_controller.contracts.actions import (
     ActionTransactionRequest,
     BrowserJavascriptAction,
+    ClickAction,
     ClipboardWriteAndPasteAction,
     DragAction,
     HoldKeyAction,
@@ -130,12 +133,21 @@ _TRACEBACK_FRAMES_MAX = 32
 _TRACEBACK_CHARS_MAX = 4_096
 
 
+class RepaintWatch(Protocol):
+    def wait(self, cancellation: Cancellation) -> None: ...
+
+    def close(self) -> None: ...
+
+
 @dataclass(frozen=True)
 class VisualExecutionBinding:
     provider: str
     platform: AdapterPlatform
     adapter: VisualAdapter
     preflight: VisualPreflightService
+    watch_repaint: Callable[
+        [int, tuple[int, int] | None, Cancellation], RepaintWatch | None
+    ] | None = None
 
 
 VisualBindingSource = (
@@ -349,6 +361,7 @@ class ActionCoordinator:
         final_successor: SuccessorSummary | None = None
         visual_binding: VisualExecutionBinding | None = None
         visual_platform: AdapterPlatform | None = None
+        watch: RepaintWatch | None = None
         stop_reason: str | None = None
         pre_dispatch_error: ErrorObject | None = None
         final_cleanup = _not_needed_cleanup()
@@ -434,6 +447,28 @@ class ActionCoordinator:
                             self._clock,
                         )
                     break
+                # Arm before the last dispatch so even an immediate repaint is visible.
+                # Observation is optional and must never prevent input or capture.
+                if (
+                    visual_binding is not None
+                    and visual_platform == AdapterPlatform.LINUX
+                    and visual_binding.watch_repaint is not None
+                    and action_plan is plan.actions[-1]
+                    and action_plan.successor_policy.create
+                ):
+                    click = None
+                    target = action_plan.grounded_target
+                    if isinstance(action_plan.normalized_action, ClickAction) and isinstance(
+                        target, GroundedVisualTarget
+                    ):
+                        point = target.desktop_point
+                        click = (point.x, point.y)
+                    with suppress(Exception):
+                        watch = visual_binding.watch_repaint(
+                            plan.context.absolute_deadline_monotonic_ns,
+                            click,
+                            cancellation,
+                        )
                 execution = self._execute_action(
                     plan,
                     action_plan,
@@ -495,6 +530,9 @@ class ActionCoordinator:
                 try:
                     current_stage = CoordinatorStage.SUCCESSOR_CAPTURE
                     self._stage(CoordinatorStage.SUCCESSOR_CAPTURE)
+                    if watch is not None and stop_reason is None:
+                        with suppress(Exception):
+                            watch.wait(cancellation)
                     successor = self._successors.capture(
                         plan,
                         lease_id=lease.lease_id,
@@ -553,6 +591,9 @@ class ActionCoordinator:
                     )
                 )
         finally:
+            if watch is not None:
+                with suppress(Exception):
+                    watch.close()
             if token_id is not None:
                 stage_failure = self._cleanup_stage(
                     CoordinatorStage.INPUT_RELEASE

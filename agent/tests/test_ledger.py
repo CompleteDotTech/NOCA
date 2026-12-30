@@ -45,6 +45,31 @@ class LedgerUnitTests(unittest.TestCase):
         self.assertEqual(summary["omitted_observations"], 4)
         self.assertLess(len(json.dumps(summary)), len(json.dumps(full)) / 10)
 
+    def test_terminal_truncation_survives_shortening_of_direct_and_polled_results(self):
+        r = result("a", observations=4, evidence=(0, 1, 2, 3))
+        direct, poll, complete, other = r.observations
+        direct.result.update(output_truncated=True, output_tail="y" * 3000 + "final error")
+        poll.result = {"status": "completed", "result": direct.result}
+        complete.result["output_truncated"] = False
+        other.tool, other.result = "browser", direct.result
+        for detail, budget in (("summary", BRIEF), ("dependency", EVIDENCE)):
+            with self.subTest(detail=detail):
+                entries = record(r, None, detail)["observations"]
+                for entry in entries[:2]:
+                    self.assertNotIn("output_truncated", entry["result"])
+                    self.assertIs(entry["output_truncated"], True)
+                    self.assertTrue(entry["output_tail"].endswith("final error"))
+                    self.assertLessEqual(len(entry["result"]) + len(entry["output_tail"]), budget + 60)
+                for entry in entries[2:]:
+                    self.assertNotIn("output_truncated", entry)
+                    self.assertNotIn("output_tail", entry)
+        full = record(r, None, "full")["observations"]
+        self.assertEqual(len(full[1]["result"]["result"]["output"]), 4096)
+        self.assertTrue(full[1]["result"]["result"]["output_tail"].endswith("final error"))
+        self.assertIn("gap", full[1]["notice"])
+        self.assertEqual(full[3]["result"], other.result)
+        self.assertGreater(len(poll.result["result"]["output"]), 4096)
+
     def test_failed_step_keeps_its_latest_observations(self):
         summary = record(result("f", status="failed", observations=6, evidence=()), None, "summary")
         self.assertEqual([o["id"] for o in summary["observations"]], ["f-o3", "f-o4", "f-o5"])

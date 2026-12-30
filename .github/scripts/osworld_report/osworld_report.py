@@ -5,7 +5,7 @@
 
 The report documents the model versions, task set, environment, settings, scoring rules and commands
 behind the run's result, compares it task by task with the latest earlier full run of the same
-benchmark (any model), and explains every task below 1.0 with an LLM failure analysis.
+benchmark and evaluation models (any agent), and explains every task below 1.0 with an LLM failure analysis.
 
 Usage (on the runner host, after the run):
   osworld_report.py --benchmark 2.1 --run-dir ~/osworld/weekly-2.1/results_noca/<run> \
@@ -33,17 +33,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from failure_analysis import CATEGORIES, TaskContext, analyse_all, gateway_from_env  # noqa: E402
+from failure_analysis import CATEGORIES, TaskContext, analyse_all, gateway_from_env, redact  # noqa: E402
 from run_data import Run, TaskResult, load_run  # noqa: E402
 
 BUCKET = os.environ.get("OSWORLD_REPORT_BUCKET", "").rstrip("/")
 RUN_PREFIX = {"1.0": "results/osworld-1.0", "2.1": "results"}
-# Tokens, keys and cookies must never reach the report, even if a log or finding quotes one.
-_SECRET = re.compile(r"(nvapi-[\w-]{20,}|sk-[\w-]{20,}|glpat-[\w-]{20,}|ghp_\w{20,}|AKIA[0-9A-Z]{16}|\b[0-9a-f]{40}\b)")
-
-
-def redact(text: str) -> str:
-    return _SECRET.sub("[redacted]", text or "")
 
 
 def cell(text: str) -> str:
@@ -74,9 +68,21 @@ def read_index() -> list[dict]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+def evaluation_models(run: Run) -> dict[str, str] | None:
+    """OSWorld 1.0 uses fixed graders. For 2.1 both models can affect the outcome."""
+    if run.benchmark == "1.0":
+        return None
+    return {"judge": run.settings.get("OSWORLD_EVAL_MODEL_NAME", ""),
+            "simulator": run.settings.get("OSWORLD_USER_SIM_MODEL", "")}
+
+
 def previous_entry(index: list[dict], run: Run) -> dict | None:
-    """The latest full run of the same benchmark that started before this one, any model."""
+    """Compare across agents only when the benchmark and evaluation models match."""
+    models = evaluation_models(run)
+    if models and not all(models.values()):
+        return None
     earlier = [e for e in index if e.get("benchmark") == run.benchmark and e.get("mode") == "full"
+               and e.get("evaluation_models") == models
                and e.get("run") != run.name and e.get("start", "") < run.start.isoformat()]
     return max(earlier, key=lambda e: e["start"], default=None)
 
@@ -185,7 +191,7 @@ def duration(run: Run) -> str:
 
 def comparison(run: Run, scores: dict[str, float | None], prev: dict | None, prev_scores: dict) -> list[str]:
     if not prev:
-        return ["No earlier full run of this benchmark is in the report index, so there is no comparison."]
+        return ["No earlier full run with matching benchmark and evaluation settings was found in the report index."]
     same = [t for t in run.tasks if t.task_id in prev_scores]
     if not same:
         return [f"The previous run ({prev['run']}) shares no tasks with this one."]
@@ -356,10 +362,12 @@ def render(run: Run, scores: dict, prev: dict | None, prev_scores: dict, finding
         "The run was started by NOCA's `osworld-weekly` GitHub workflow (a schedule, a manual dispatch, or a "
         "pushed commit whose message starts with `[osworld-full]` or `[osworld-2.1-full]`). On the self-hosted "
         "`osworld` runner it ran:", "", "```bash",
+        *(["source .github/scripts/osworld_openrouter.sh", f"BENCHMARK={run.benchmark}",
+           "configure_osworld_models", "load_openrouter_key || exit 1"]
+          if s.get("OSWORLD_AGENT_MODEL") == "astra-openrouter" else []),
         f"OSWORLD_AGENT_MODEL={setting(run, 'OSWORLD_AGENT_MODEL', 'opus')} bash {harness}/scripts/launch/weekly_run.sh "
         f"\"$GITHUB_WORKSPACE\" {run.mode} <concurrency>", "```", "",
         f"- **Driver arguments:** `{setting(run, 'driver_args')}`.",
-        f"- **Model key:** {setting(run, 'NVIDIA_API_KEY_SOURCE', 'the workflow secret')}.",
         f"- **Results:** `{run_s3(run)}/`.",
         "", "## Known failures", "",
         *failure_section(run, scores, prev_scores, findings, decisions), "",
@@ -420,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"analysing {len(contexts)} tasks with {gateway.model} ({args.workers} at a time)")
         findings = analyse_all(contexts, gateway, args.budget_tokens, args.workers)
     elif below:
-        print("no failure analysis: " + ("--no-analysis" if args.no_analysis else "NVIDIA_API_KEY is not set"))
+        print("no failure analysis: " + ("--no-analysis" if args.no_analysis else "OPENROUTER_API_KEY is not set"))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     name = run.report_name
@@ -432,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     passes = sum((s or 0) >= 1 - 1e-9 for s in scores.values())
     mean = sum(s or 0 for s in scores.values()) / run.total_tasks if run.total_tasks else 0
     data = {"run": run.name, "benchmark": run.benchmark, "report": name, "model_slug": run.model_slug,
-            "model_label": run.model_label, "start": run.start.isoformat(),
+            "model_label": run.model_label, "start": run.start.isoformat(), "evaluation_models": evaluation_models(run),
             "end": run.end.isoformat() if run.end else None, "finished": run.finished,
             "agent_ref": run.agent_ref, "agent_sha": run.agent_sha, "tasks": run.total_tasks,
             "pass": passes, "mean": round(mean, 6), "previous_run": (prev or {}).get("run"),
@@ -449,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         s3_write(f"{BUCKET}/reports/{name}.json", args.out_dir / f"{name}.json")
         s3_write(f"{run_s3(run)}/REPORT.md", args.out_dir / f"{name}.md")
         entry = {k: data[k] for k in ("run", "benchmark", "report", "model_slug", "model_label", "start",
-                                      "finished", "agent_ref", "agent_sha", "tasks", "pass", "mean")}
+                                      "evaluation_models", "finished", "agent_ref", "agent_sha", "tasks", "pass", "mean")}
         entry["mode"] = "full"
         fresh = [e for e in read_index() if e.get("run") != run.name] + [entry]
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:

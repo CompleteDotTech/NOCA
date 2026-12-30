@@ -5,13 +5,13 @@
 #   - OSWorld 1.0: every Sunday, 06:00 UTC = 00:00 CST (01:00 CDT); 360 tasks, ~7 h.
 #   - OSWorld 2.1: every other Monday, 06:00 UTC, from 2026-11-23; 108 tasks, ~11 h.
 # The host holds the benchmark harnesses (cua_benchmarking branches benchmarking_os_1.0_weekly and
-# benchmarking_os_2.1_weekly), the AWS role that launches task VMs, and a fallback model key in AWS
+# benchmarking_os_2.1_weekly), the AWS role that launches task VMs, and the OpenRouter benchmark key in AWS
 # Secrets Manager. The job builds the agent from this checkout, runs the tasks, streams each finished
 # task into the log and writes the results to the job summary. Traces sync to S3 every 5 minutes.
 # The agent runs on GPT 6.2 Astra, with OSWorld's accessibility tree on by default (both versions).
 # After a full run, .github/scripts/osworld_report writes the run report
 # (osworld<benchmark>_<model><version>_<effort>_<date>.md): the settings and commands behind the
-# result, a task-by-task comparison with the latest earlier full run of the same benchmark, and an
+# result, a task-by-task comparison with the latest compatible full run, and an
 # LLM failure analysis of every task below 1.0. It is uploaded as an artifact and to S3 (reports/).
 # A pushed commit whose message starts with "[osworld-report] <1.0|2.1> <run name>" rebuilds the
 # report of that run (e.g. after a counting decision in its S3 decisions.json) without running tasks.
@@ -64,7 +64,7 @@ permissions:
 jobs:
   plan:
     name: Plan
-    # Ordinary pushes (no marker) skip both jobs without starting a machine.
+    # Ordinary pushes without a marker skip all three jobs, so check names must not depend on plan outputs.
     if: >-
       github.event_name != 'push'
       || startsWith(github.event.head_commit.message, '[osworld-full]')
@@ -119,13 +119,11 @@ jobs:
           { echo "run=$run"; echo "benchmark=$benchmark"; echo "mode=$mode"; echo "report_run=${report_run:-}"; } >> "$GITHUB_OUTPUT"
 
   osworld:
-    name: OSWorld ${{ needs.plan.outputs.benchmark }} (${{ needs.plan.outputs.mode }}, GPT 6.2 Astra)
+    name: OSWorld benchmark
     needs: plan
     if: github.repository == 'NVIDIA/NOCA' && needs.plan.outputs.run == 'true'
     runs-on: [self-hosted, osworld]
-    # The model gateway key is the environment secret NVIDIA_API_KEY. Limit the environment's
-    # deployment branches so only approved branches can read it. Without the secret, the host
-    # falls back to its AWS Secrets Manager key.
+    # The dedicated runner reads the benchmark key from AWS Secrets Manager.
     environment: model-gateway
     # One run at a time on the host. Job level, so skipped runs never queue behind a run.
     concurrency:
@@ -146,14 +144,11 @@ jobs:
           BENCHMARK: ${{ needs.plan.outputs.benchmark }}
           MODE: ${{ needs.plan.outputs.mode }}
           CONCURRENCY: ${{ inputs.concurrency || '12' }}
-          # Every run of this workflow uses GPT 6.2 Astra (the harness's astra.env role settings).
-          OSWORLD_AGENT_MODEL: astra
           # 1 unless a manual run turned it off (schedules and pushes have no input, so they get 1).
           # format(): a missing input is '' here, while `inputs.accessibility == false` would be true.
           OSWORLD_ACCESSIBILITY: ${{ format('{0}', inputs.accessibility) != 'false' && '1' || '0' }}
           NOCA_REF: ${{ github.ref_name }}
           NOCA_SHA: ${{ github.sha }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         # exec: the script itself gets the cancel signal, so it can stop the run and its VMs cleanly.
         run: |
           [[ $CONCURRENCY =~ ^([1-9]|[12][0-9]|30)$ ]] || { echo "::error::concurrency must be 1-30"; exit 1; }
@@ -164,6 +159,9 @@ jobs:
                    || { echo "::error::OSWorld 2.1 always runs with the accessibility tree; it can only be turned off for 1.0"; exit 1; } ;;
             *) echo "::error::unknown benchmark '$BENCHMARK'"; exit 1 ;;
           esac
+          source .github/scripts/osworld_openrouter.sh
+          configure_osworld_models
+          load_openrouter_key || { echo "::error::Cannot load the OSWorld OpenRouter key"; exit 1; }
           exec bash "$harness/scripts/launch/weekly_run.sh" "$GITHUB_WORKSPACE" "$MODE" "$CONCURRENCY"
 
       # The run report: after a full run, even a failed one, unless the workflow was cancelled.
@@ -175,7 +173,6 @@ jobs:
         env:
           BENCHMARK: ${{ needs.plan.outputs.benchmark }}
           RUN: ${{ steps.osworld.outputs.run }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash .github/scripts/osworld_report/run_report.sh
 
@@ -192,7 +189,7 @@ jobs:
 
   # Rebuild one run's report ("[osworld-report] <1.0|2.1> <run name>"), queued behind any running benchmark.
   report:
-    name: OSWorld ${{ needs.plan.outputs.benchmark }} report (${{ needs.plan.outputs.report_run }})
+    name: OSWorld report
     needs: plan
     if: github.repository == 'NVIDIA/NOCA' && needs.plan.outputs.report_run != ''
     runs-on: [self-hosted, osworld]
@@ -211,7 +208,6 @@ jobs:
         env:
           BENCHMARK: ${{ needs.plan.outputs.benchmark }}
           RUN: ${{ needs.plan.outputs.report_run }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash .github/scripts/osworld_report/run_report.sh
 

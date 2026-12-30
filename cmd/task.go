@@ -20,6 +20,7 @@ import (
 	"github.com/NVIDIA/NOCA/internal/mcpbroker"
 	"github.com/NVIDIA/NOCA/internal/router"
 	"github.com/NVIDIA/NOCA/internal/sandbox"
+	"github.com/NVIDIA/NOCA/internal/sandboxcfg"
 	"github.com/NVIDIA/NOCA/internal/sandboxpkg"
 )
 
@@ -31,8 +32,10 @@ var taskCmd = &cobra.Command{
 var taskRunsDir = harnesscli.DefaultRunsDir
 
 const (
+	afterFlagName        = "after"
 	approveToolsFlagName = "approve-tools"
 	limitFlagName        = "limit"
+	modelConfigFlagName  = "model-config"
 	listTargetUse        = "list <target>"
 	requestIDFlagName    = "request-id"
 	sessionIDFlagName    = "session-id"
@@ -95,9 +98,9 @@ var taskResultCmd = &cobra.Command{
 }
 
 var taskEventsCmd = &cobra.Command{
-	Use:   "events <target> --task-id <id> [--limit N]",
+	Use:   "events <target> --task-id <id> [--after SEQ] [--limit N]",
 	Short: "Read persisted task events for a required --task-id",
-	Long:  "Read persisted task events. --task-id is required. If --limit is provided, it must be a positive integer.",
+	Long:  "Read persisted task events. --task-id is required. If --limit is provided, it must be a positive integer. With --after, return events strictly after the non-negative sequence number in ascending order, limited to the first N matches. Without --after, --limit returns the latest N events. Omit --limit to return all matching events.",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runTaskEvents(cmd, args[0])
@@ -246,6 +249,8 @@ var taskPlanShowCmd = &cobra.Command{
 func init() {
 	addTaskIDFlag(taskStartCmd, true)
 	taskStartCmd.Flags().String("query", "", "Task description for a brand-new task (required for new tasks, omit for resume)")
+	taskStartCmd.Flags().String(modelConfigFlagName, "", "Save model compatibility overrides from a local TOML file for this and future tasks (requires --query)")
+	_ = taskStartCmd.MarkFlagFilename(modelConfigFlagName, "toml")
 	taskStartCmd.Flags().Bool(approveToolsFlagName, false, "Pre-approve tools for a new native-agent task; unavailable for Codex, which runs without approval prompts by default")
 
 	for _, command := range []*cobra.Command{
@@ -266,7 +271,8 @@ func init() {
 		addTaskIDFlag(command, true)
 	}
 
-	taskEventsCmd.Flags().Int(limitFlagName, 0, "Return only the most recent N events (must be positive if provided)")
+	taskEventsCmd.Flags().Int(afterFlagName, 0, "Return events strictly after this sequence number (non-negative; 0 starts at the beginning)")
+	taskEventsCmd.Flags().Int(limitFlagName, 0, "Return the latest N events, or first N matches with --after (must be positive if provided)")
 	taskLogsCmd.Flags().Int(limitFlagName, 0, "Return only the most recent N events (must be positive if provided)")
 	taskInjectCmd.Flags().String("message", "", "Injected user correction (required)")
 	taskSendCmd.Flags().String("action", "", "Deprecated Lite action string; use --service, --method, --path, and --json")
@@ -335,8 +341,26 @@ func runTaskList(cmd *cobra.Command, target string) error {
 	return writeJSONPayload(cmd.OutOrStdout(), raw)
 }
 
+func newTaskStartClient(cmd *cobra.Command, target string) (*harnesscli.Client, error) {
+	if !cmd.Flags().Changed(modelConfigFlagName) {
+		return newHarnessClient(target)
+	}
+	if strings.TrimSpace(mustGetString(cmd, "query")) == "" {
+		return nil, errors.New("--model-config requires --query for a new task")
+	}
+	client, err := newModelConfigClient(target)
+	if err != nil {
+		return nil, err
+	}
+	client.ModelOverrides, err = sandboxcfg.ReadModelOverrides(mustGetString(cmd, modelConfigFlagName))
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
 func runTaskStart(cmd *cobra.Command, target string) error {
-	client, err := newHarnessClient(target)
+	client, err := newTaskStartClient(cmd, target)
 	if err != nil {
 		return err
 	}
@@ -429,11 +453,22 @@ func runTaskEvents(cmd *cobra.Command, target string) error {
 	if limit < 0 || limit == 0 && cmd.Flags().Changed(limitFlagName) {
 		return errors.New("task events --limit must be a positive integer")
 	}
+	after, _ := cmd.Flags().GetInt(afterFlagName)
+	if after < 0 {
+		return errors.New("task events --after must be a non-negative integer")
+	}
 	client, err := newHarnessClient(target)
 	if err != nil {
 		return err
 	}
-	raw, err := client.Events(cmd.Context(), target, mustGetString(cmd, taskIDFlagName), limit, taskRunsDirForExistingTask(target))
+	taskID := mustGetString(cmd, taskIDFlagName)
+	runsDir := taskRunsDirForExistingTask(target)
+	var raw json.RawMessage
+	if cmd.Flags().Changed(afterFlagName) {
+		raw, err = client.EventsAfter(cmd.Context(), target, taskID, after, limit, runsDir)
+	} else {
+		raw, err = client.Events(cmd.Context(), target, taskID, limit, runsDir)
+	}
 	if err != nil {
 		return err
 	}
@@ -681,6 +716,10 @@ func newHarnessClient(target string) (*harnesscli.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newHarnessClientForRecord(record)
+}
+
+func newHarnessClientForRecord(record sandbox.Record) (*harnesscli.Client, error) {
 	runtime, err := resolveRuntimeForSandboxRecord(record, io.Discard)
 	if err != nil {
 		return nil, err

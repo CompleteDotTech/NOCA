@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -132,12 +133,31 @@ class PublishingChecks(unittest.TestCase):
         plan, *_ = self.checks.check_config(root)
         self.assertIn(f"FROM {plan['base_image']} AS base", (root / "Dockerfile").read_text().splitlines())
 
+    def test_python_package_records_match_locked_sources(self):
+        """Catch dependency bumps that leave the image's source or license records behind."""
+        root = SCRIPT.parents[1]
+        plan, registry, *_ = self.checks.check_config(root)
+        lock = tomllib.loads((root / "uv.lock").read_text())
+        locked = {(p["name"], p["version"]): p for p in lock["package"]}
+        sources = {s["source_package"]: s for s in plan["primary_sources"] if s["kind"] == "python"}
+        for package in registry["packages"]:
+            if package["kind"] != "python":
+                continue
+            with self.subTest(package=package["name"]):
+                name = package["name"].lower().replace("_", "-")
+                sdist = locked[name, package["version"]]["sdist"]
+                source = sources[package["source_package"]]
+                self.assertEqual(package["version"], package["source_version"])
+                self.assertEqual(source["source_version"], package["source_version"])
+                self.assertEqual(source["source_reference"], sdist["url"])
+                self.assertEqual(source["source_sha256"], sdist["hash"])
+
     def test_install_pins_match_reviewed_binaries_and_sources(self):
-        """Keep both image stages on the exact reviewed Expat and Python revisions."""
+        """Keep both image stages on the reviewed Expat, Python and SQLite revisions."""
         root = SCRIPT.parents[1]
         plan, registry, *_ = self.checks.check_config(root)
         pins = []
-        for source, count in (("expat", 1), ("python3.12", 5)):
+        for source, count in (("expat", 1), ("python3.12", 5), ("sqlite3", 1)):
             packages = [p for p in registry["packages"] if p["kind"] == "ubuntu" and p.get("source_package") == source]
             sources = [p for p in plan["primary_sources"] if p["kind"] == "ubuntu" and p["source_package"] == source]
             self.assertEqual(len(packages), count)

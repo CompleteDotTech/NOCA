@@ -18,6 +18,7 @@ func TestSandboxRegistryPreservesRoutesWithoutHostCredentials(t *testing.T) {
 		"literal":  {URL: "https://docs.example/mcp", Authorization: "Bearer secret", ExecutionHost: "agent"},
 		"stdio":    {Command: "helper", EnvVars: map[string]string{"KEY": "HOST_SECRET"}},
 		"local":    {URL: "http://[::1]:8000/mcp"},
+		"override": {URL: "http://LOCALHOST:8080/mcp", ExecutionHost: "agent"},
 		"explicit": {Command: "helper", ExecutionHost: "host"},
 		"public":   {URL: "https://public.example/mcp"},
 		"sandbox":  {URL: "https://docs.example/mcp", HeadersEnv: map[string]string{"Authorization": "SANDBOX_SECRET"}, ExecutionHost: "agent"},
@@ -25,7 +26,7 @@ func TestSandboxRegistryPreservesRoutesWithoutHostCredentials(t *testing.T) {
 	original := Registry{Servers: registrations}
 	copy := SandboxRegistry(original)
 	for name, server := range registrations {
-		if name == "public" || name == "sandbox" {
+		if name == "public" || name == "sandbox" || name == "override" {
 			if !reflect.DeepEqual(copy.Servers[name], server) {
 				t.Fatalf("agent registration changed: %s", name)
 			}

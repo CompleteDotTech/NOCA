@@ -151,7 +151,7 @@ Stop a foreground server with Ctrl-C. Browser shutdown cleans up registered brow
 | Service | Configuration source | Common settings |
 | --- | --- | --- |
 | Computer | Validated environment settings and entrypoint options | `COMPUTER_INTERACTION_HOST`, `COMPUTER_INTERACTION_PORT`, state TTL/capacity limits |
-| Browser | `browser_controller/config/config.toml` and supported environment overrides | `BROWSER_EXECUTABLE_PATH`, `BROWSER_CDP_URL`, `BROWSER_HEADLESS`, `MAX_SESSIONS` |
+| Browser | `browser_controller/config/config.toml` and supported environment overrides | `BROWSER_HOST`, `BROWSER_PORT`, `BROWSER_EXECUTABLE_PATH`, `BROWSER_CDP_URL`, `BROWSER_HEADLESS`, `MAX_SESSIONS` |
 | Terminal | `terminal_controller/config/config.toml` and supported environment overrides | `TERMINAL_HOST`, `TERMINAL_PORT`, `TERMINAL_WORKING_DIRECTORY`, `TERMINAL_USE_RELOAD` |
 
 For a visible Linux desktop, preserve its actual `DISPLAY`, `XAUTHORITY`, and

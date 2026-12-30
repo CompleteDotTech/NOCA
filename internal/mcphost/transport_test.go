@@ -106,7 +106,8 @@ func newOAuthTestServer(t *testing.T) *oauthTestServer {
 	mcpServer := testMCPServer(&f.calls)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, &mcp.StreamableHTTPOptions{Stateless: true})
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		base := f.server.URL
+		// Advertise discovery URLs using the hostname the client sent.
+		base := "http://" + r.Host
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp":
@@ -145,6 +146,40 @@ func newOAuthTestServer(t *testing.T) *oauthTestServer {
 	}))
 	t.Cleanup(f.server.Close)
 	return f
+}
+
+func TestSafeOAuthURLLocalhost(t *testing.T) {
+	if !safeOAuthURL(&url.URL{Scheme: "http", Host: "LOCALHOST:8080"}) {
+		t.Fatal("rejected localhost HTTP discovery URL")
+	}
+	if safeOAuthURL(&url.URL{Scheme: "http", Host: "localhost.example:8080"}) {
+		t.Fatal("accepted non-loopback HTTP discovery URL")
+	}
+}
+
+func TestOAuthLoginMixedCaseLocalhost(t *testing.T) {
+	f := newOAuthTestServer(t)
+	u, err := url.Parse(f.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := localmcp.RegistryServer{URL: "http://LoCaLhOsT:" + u.Port() + "/mcp", OAuth: &localmcp.OAuthConfig{}}
+	path := writeRegistry(t, "docs", server)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	_, err = Check(ctx, path, "docs", ConnectOptions{Interactive: true, OpenBrowser: func(address string) bool {
+		return completeTestOAuth(t, address)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openOAuthStore(ctx, path, "docs", server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session, err := store.load(); err != nil || session == nil {
+		t.Fatalf("expected a session bound to the original registration, error = %v", err)
+	}
 }
 
 func TestNativeOAuthLoginRefreshLogoutAndSecretStorage(t *testing.T) {

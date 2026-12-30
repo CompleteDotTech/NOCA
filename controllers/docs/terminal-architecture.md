@@ -12,7 +12,7 @@ explains the implementation and the files involved in changing it.
 | File | Responsibility and useful entry points |
 | --- | --- |
 | [run_server.py](../terminal_controller/run_server.py) | Source Uvicorn startup; configured host/port, reload, console behavior, TLS. |
-| [launcher.py](../terminal_controller/launcher.py) | Packaged startup, multiprocessing initialization, executable import paths, fixed listener. |
+| [launcher.py](../terminal_controller/launcher.py) | Packaged startup, multiprocessing initialization, executable import paths, HTTPS listener. |
 | [main.py](../terminal_controller/main.py) | FastAPI application, bearer middleware, routers, health/configuration endpoints. |
 | [core/config.py](../terminal_controller/core/config.py) | TOML loading and environment overrides. |
 | [core/lifespan.py](../terminal_controller/core/lifespan.py) | Singleton construction, directory/encoding configuration, periodic record cleanup. |
@@ -33,8 +33,8 @@ On Windows this entrypoint selects the Proactor event-loop policy.
 
 `launcher.py` calls `multiprocessing.freeze_support()`, prepares bundle imports,
 and passes the application object directly to Uvicorn. It starts a single server
-process at fixed `0.0.0.0:8002`. `TERMINAL_HOST` and `TERMINAL_PORT` affect the
-source runner; the executable launcher does not consume them. Both entrypoints
+process. Both entrypoints honor `TERMINAL_HOST` and `TERMINAL_PORT`, default
+to `0.0.0.0:8002` with the shipped configuration, and
 require certificate/key files through [service_transport.py](../service_transport.py).
 
 The lifespan constructs `TerminalService`, whose constructor immediately creates
@@ -53,8 +53,8 @@ flowchart TD
     Service --> Lock[Async command lock]
     Lock --> Shell[Persistent Bash or PowerShell]
     Shell --> Reader[Daemon reader thread]
-    Reader --> Queue[Thread-safe line queue]
-    Queue --> Service
+    Reader --> Output[Bounded command output]
+    Output --> Service
     File --> Files[Python filesystem calls]
     Operation --> Records[Operation records and tasks]
     Records --> Service
@@ -82,17 +82,17 @@ OS identity.
 | Service field | Owner and lifetime |
 | --- | --- |
 | `_process` | Persistent shell, replaced after exit or timeout. |
-| `_reader_thread`, `_output_queue` | Reader and queue associated with one shell; replacement gets a fresh queue. |
+| `_reader_thread` | Reads from one shell and feeds the current command's output buffer. |
 | `_command_lock` | Serializes `run_command()`, including background operations. |
 | `_working_directory`, `_shell_directory_stale` | Shared tracked directory and pending shell-directory adjustment. |
-| `_last_output` | Last normally assembled command output, not a live/per-operation stream. |
+| `_last_output`, `_last_output_tail` | Last normally assembled command output and its optional ending. A non-null tail indicates truncation. |
 | `_active_operations` | UUID-to-operation records, including finished records awaiting cleanup. |
 | `_background_tasks` | UUID-to-asyncio-task mapping for async execution/cancellation. |
 | `_operation_count` | Activity counter, not an admission limit. |
 
 `AsyncOperation` records command text, creation-time directory, timeout, status,
-timestamps, and result. Its captured directory is metadata: the execution task
-calls `run_command(command, timeout)` without restoring that captured directory.
+timestamps, and result. The service tracks submission internally to handle
+cancellation. It runs the command without restoring the captured directory.
 
 ## Command execution and directory handling
 
@@ -106,22 +106,28 @@ sequenceDiagram
     participant Route as Command route
     participant Service as TerminalService
     participant Shell
-    participant Reader as Reader thread and queue
+    participant Reader as Reader thread
     Client->>Route: CommandRequest
     Route->>Service: run_command(command, timeout, directory)
     Service->>Service: Lock; ensure shell; resolve directory
     Service->>Shell: Command plus unique completion marker
-    Shell->>Reader: Combined stdout/stderr lines
     loop Until marker, shell exit, or timeout
-        Service->>Reader: Consume queued output
+        Shell->>Reader: Combined stdout/stderr
+        Reader->>Reader: Retain beginning and end, scan for marker
     end
-    Service->>Service: Store output and release lock
+    alt Command completed or shell exited
+        Reader-->>Service: Signal completion
+        Service->>Service: Store output
+    else Timeout
+        Service->>Service: Close shell and discard partial output
+    end
+    Service->>Service: Release lock
     Service-->>Route: TerminalResponse
     Route-->>Client: Command outcome
 ```
 
-`_ensure_session()` detects shell exit, closes pipes, replaces the output queue,
-and starts a shell. If the tracked directory was removed, initialization falls
+`_ensure_session()` detects shell or reader exit, closes the pipes, and starts a new
+shell and reader. If the tracked directory was removed, initialization falls
 back to the user's home directory. A new shell loses shell-local variables and
 functions; target files remain.
 
@@ -162,21 +168,24 @@ handler emits failure. PowerShell markers do not report the working directory.
 
 ### Output assembly and concurrency
 
-`_start_output_reader()` captures the current process and queue in its closure.
-Its daemon thread blocks in `stdout.readline()`, strips line endings, and queues
-lines. `_run_command()` clears stale queued output before submission and consumes
-until its marker, exit, or timeout. The marker can share the last output line;
-text preceding it is preserved. Lines are joined with `\n` for the response.
+The reader thread reads up to 64 KiB at a time from the shell's combined
+stdout and stderr. It feeds each chunk directly into the current command's
+`_CommandOutput` buffer. Large input writes run off the event loop so the
+reader can drain output during submission. The command coroutine awaits
+completion without polling for chunks.
 
-A normal result records `_last_output` and returns `success`, `output`, `error`,
-`return_code`, and `working_directory`. Status zero makes `success=true`.
+The reader scans until the completion marker, shell exit, or timeout. A marker
+can cross read boundaries or share an unterminated final line. Up to 1 MiB of
+normalized UTF-8 text fits in `output` with `output_tail` set to null. For
+longer results, `output` holds the beginning and `output_tail` holds up to
+4,096 bytes from the end. Together they fit within 1 MiB and preserve complete
+characters. The controller sets `output_truncated=true` for the omitted middle.
+
+The command result, async `result`, and `/operation/output` all expose these
+fields. The total size of retained records has no fixed limit. Status zero
+makes `success=true`.
 Shell exit before the marker can supply a process return code. There is no
 separate stderr channel, PTY protocol, or byte-preserving command-output stream.
-
-The queue and collected output list have no explicit size ceiling. Queue polling
-can block the event loop for 0.1 seconds at a time; pipe writes and shell closing
-are synchronous too. File methods also perform synchronous filesystem I/O inside
-async methods. Async routes do not make all underlying work nonblocking.
 
 ## Async operation lifecycle
 
@@ -190,13 +199,15 @@ The submit response uses `started`; tracked statuses are `pending`, `running`,
 `completed`, `failed`, and `cancelled`. Polling returns command text and the nested
 result. Listing includes completed records still retained. Polling computes
 `elapsed_time` as current wall time minus `started_at`, even after completion.
-For completed duration, subtract the stored timestamps.
+For completed commands, subtract the stored timestamps. For a cancelled
+operation, `completed_at` records cancellation and the shell may still be busy.
 
-`cancel_operation()` requests `task.cancel()` and immediately stores a cancelled
-result. It does not call `_close_session()` or signal the shell command.
-Cancellation can release the coroutine's lock while native execution continues;
-its later output can overlap the next request's protocol. A cancelled record is
-not evidence that the shell is ready for dependent work.
+`cancel_operation()` immediately records `cancelled`. If the task is waiting
+for the command lock, cancellation prevents submission. Once submission has
+started, the service holds the lock and drains output until completion, shell
+exit, or the original timeout. The cancelled result stays in the record and
+the command's output never replaces `/operation/output`. Normal completion
+preserves shell state, including any changes the command made.
 
 ## Timeouts and shutdown
 
@@ -205,12 +216,13 @@ not evidence that the shell is ready for dependent work.
 | HTTP timeout omitted | `CommandRequest` defaults to 300 seconds. |
 | Null or zero timeout reaches the service | `timeout or 30` selects 30 seconds. |
 | Waiting for the command lock | Execution timer has not started; no separate queue-wait deadline. |
-| Execution timeout | Closes shell and replaces queue; later command starts another shell. |
-| Task cancellation | Writes cancelled result without explicitly terminating native execution. |
+| Execution timeout | Closes the shell and discards partial output. A later command starts another shell. |
+| Task cancellation | Prevents queued commands from starting. A dispatched command can still run and affect the target. |
 | Client disconnect/HTTP timeout | No service-specific disconnect monitor or guaranteed command cancellation. |
 | `/operation/cleanup` | Deletes records with completion timestamps; does not reset the shell. |
 
-The execution timer starts after directory preparation and command submission.
+The execution timer includes command submission and the wait for completion.
+It excludes waiting for the lock and preparing the shell and directory.
 `_close_session()` terminates the shell, waits up to two seconds, kills/waits if
 necessary, joins the reader with a timeout, and closes pipes. This can extend
 response time beyond the command's configured timeout. There is no contained
@@ -234,22 +246,26 @@ deterministic lifespan shutdown guarantee.
 relative paths. No shell interpolation or command lock is involved. Files,
 commands, and directory setters are not one serialized transaction.
 
-Reads use `newline=""` to preserve newline sequences. Writes encode text before
-opening, preventing invalid encoding from truncating the destination. Successful
-writes replace contents without creating parents or using atomic temporary-file
+Reads preserve newline sequences and check the 1 MiB limit on both the raw
+file and the UTF-8 representation of the decoded text. If either exceeds the
+limit, `/file/read` returns HTTP 413 with an error in `detail` and no file
+content. Other read failures return HTTP 404.
+
+Writes encode text before opening the destination so that invalid encoding
+cannot truncate the file. Successful writes replace contents without creating
+parents or using atomic temporary-file
 rename. Predicates return `"True"`/`"False"` strings. Request models default file
 encoding to UTF-8; null allows the service's configured encoding to apply.
 
-Expected filesystem errors become `TerminalResponse(success=false, error=...,
-return_code=1)` at HTTP success status. Unexpected route errors can become HTTP
-errors instead. The async-command route's broad exception handler also wraps
-its own invalid-directory HTTP exception as 500; route error handling is not
-uniform across the service.
+Write failures return HTTP 400. Path predicates can return HTTP 200 with
+`success=false` and `return_code=1`. The async-command route's broad exception
+handler also wraps its own invalid-directory HTTP exception as 500.
 
 ## Diagnostics and tests
 
 `/health` reports web-service health without a shell round trip.
-`/operation/output` reads `_last_output`; `/operation/state` puts its small state
+`/operation/output` reads the last assembled output, tail, and truncation flag.
+`/operation/state` puts its small state
 dictionary in a string. Neither streams per-operation progress. The service logs
 commands, directories, and exception details, and polling returns command text.
 It does not implement the computer service's redacted diagnostic contracts.
@@ -261,7 +277,7 @@ packaged child environments. Admission and TLS are covered by
 [test_service_auth.py](../tests/test_service_auth.py) and
 [test_service_transport.py](../tests/test_service_transport.py).
 
-When changing execution, review marker parsing, queue replacement, cancellation,
+When changing execution, review marker parsing, reader ownership, cancellation,
 and shared-directory behavior together. Verify the next command as well as the
 current command. Native PowerShell qualification is separate from Unix-shell
 checks.

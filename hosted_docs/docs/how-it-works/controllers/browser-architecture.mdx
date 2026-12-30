@@ -39,9 +39,9 @@ The launcher performs four startup steps:
 1. Initialize multiprocessing and select the Windows Proactor event-loop policy when needed.
 2. Establish browser-root and profile defaults.
 3. Load the application and mandatory TLS arguments.
-4. Start one Uvicorn process at fixed `0.0.0.0:8001`.
+4. Start one Uvicorn process using `BROWSER_HOST` and `BROWSER_PORT`, which default to `0.0.0.0` and `8001`.
 
-Startup does not construct a browser connection. This launcher does not configure a worker pool or alternate listener port.
+Startup does not construct a browser connection or configure a worker pool.
 
 The application registers session, navigation, interaction, state, and download routes. Bearer middleware reads nonempty
 literal token lines on each request and checks the bearer value using

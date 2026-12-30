@@ -33,6 +33,16 @@ for env_file in .env config.env config.env.linux; do
     fi
 done
 
+# The browser health check uses the default port.
+if [[ "${BROWSER_PORT-8001}" != 8001 ]]; then
+    echo "This script requires BROWSER_PORT=8001. Run the browser launcher directly for custom ports." >&2
+    exit 2
+fi
+if [[ ! "${BROWSER_HOST-0.0.0.0}" =~ [^[:space:]] ]]; then
+    echo "BROWSER_HOST must be a non-empty host." >&2
+    exit 2
+fi
+
 if [ -z "${NOCA_SERVICE_TLS_CERT_FILE:-}" ] || [ -z "${NOCA_SERVICE_TLS_KEY_FILE:-}" ]; then
     echo "ERROR: NOCA_SERVICE_TLS_CERT_FILE and NOCA_SERVICE_TLS_KEY_FILE are required."
     exit 1

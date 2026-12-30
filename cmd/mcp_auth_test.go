@@ -134,6 +134,15 @@ func stubMCPLogin(t *testing.T, opened bool, responseError error) {
 	}
 }
 
+func TestSafeAuthorizationURLLocalhost(t *testing.T) {
+	if !safeAuthorizationURL("http://LocalHost:8080/authorize?state=public") {
+		t.Fatal("rejected localhost authorization URL")
+	}
+	if safeAuthorizationURL("http://localhost.example/authorize") {
+		t.Fatal("accepted non-loopback HTTP authorization URL")
+	}
+}
+
 func TestSafeAuthorizationURLRejectsCredentials(t *testing.T) {
 	for _, value := range []string{"http://identity.example/authorize", "https://user:PRIVATE@identity.example/authorize", "https://identity.example/authorize?access_token=PRIVATE", "https://identity.example/authorize?code_verifier=PRIVATE", "https://identity.example/authorize\nPRIVATE"} {
 		if safeAuthorizationURL(value) {

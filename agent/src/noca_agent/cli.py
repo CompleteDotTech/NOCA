@@ -62,6 +62,19 @@ def request_timeout(value: str) -> float:
     return number
 
 
+def model_profiles(value: str) -> dict[str, str]:
+    try:
+        profiles = json.loads(value)
+    except (ValueError, RecursionError):
+        profiles = None
+    if not isinstance(profiles, dict) or any(
+        not isinstance(profile, str) or not re.fullmatch(r"[a-z0-9_-]+:[^\s]+", profile)
+        for profile in profiles.values()
+    ):
+        raise argparse.ArgumentTypeError("expected a JSON mapping of aliases to provider:model profiles")
+    return profiles
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = Parser(prog="noca-agent", description="NVIDIA-Labs Open Computer Agent (NOCA) agent CLI", allow_abbrev=False)
     parser.add_argument("--config", type=Path, help="Explicit TOML configuration file")
@@ -69,7 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mcp-registry", type=Path, help="Existing local MCP server registry file")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("config", help="Inspect validated configuration without network access", allow_abbrev=False)
-    inspect.add_argument("--check", action="store_true", help="Also require complete execution configuration")
+    mode = inspect.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Also require complete execution configuration")
+    mode.add_argument("--model-settings", action="store_true", help="Show the effective model settings by role")
+    inspect.add_argument("--model-profiles", type=model_profiles, help="Preview router profiles with --model-settings")
     mcp_check = commands.add_parser("mcp-check", help="Check one MCP connection and tool catalog without a model or tool call", allow_abbrev=False)
     mcp_check.add_argument("--server", required=True, type=identifier)
     mcp_login = commands.add_parser("mcp-login", help="Authenticate an MCP server in the local browser", allow_abbrev=False)
@@ -147,6 +163,8 @@ def emit(command: str | None, task_id: str | None, *, data: dict | None = None, 
 def main(argv: list[str] | None = None) -> int:
     try:
         args = build_parser().parse_args(argv)
+        if args.command == "config" and args.model_profiles is not None and not args.model_settings:
+            raise CommandError("--model-profiles requires --model-settings")
     except CommandError as error:
         emit(None, None, code="invalid_arguments", message=str(error))
         return 2
@@ -160,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             args.command == "secure-launch" and args.operation != "mcp-check")
         settings = load_settings(args.config, state_dir=args.state_dir,
                                  mcp_registry_file=args.mcp_registry,
+                                 model_profiles=getattr(args, "model_profiles", None),
                                  resolve_credentials=execution)
         if args.command in ("pause", "stop", "lite-request", "lite-view"):
             from .credentials import resolve_settings
@@ -170,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         emit(args.command, task_id, code="invalid_configuration", message=str(error))
         return 2
     if args.command == "config":
-        emit(args.command, None, data=settings.model_dump(mode="json"))
+        emit(args.command, None, data=settings.model_settings() if args.model_settings else settings.model_dump(mode="json"))
         return 0
     if args.command.startswith("lite-"):
         from noca_agent import lite

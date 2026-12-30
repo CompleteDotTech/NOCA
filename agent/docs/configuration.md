@@ -15,6 +15,7 @@ noca-agent [--config PATH] [--state-dir PATH] [--mcp-registry PATH] <command> ..
 | Command | Purpose |
 |---|---|
 | `config` | Show the resolved configuration with secrets redacted. Add `--check` to also verify that model and service settings are complete and the state directory is usable. Offline; creates nothing. |
+| `config --model-settings` | Show configured model roles, upstream IDs, explicit compatibility settings and effective behavior. The managed CLI uses `--model-profiles` with this option to preview the current routes without changing the file. |
 | `run --task-id ID --query TEXT --mode sequential\|parallel [--approve-tools]` | Create and run a task. A query and a mode are required; there is no default objective. Without `--approve-tools`, actions that could change the target pause for your approval. With it, tool execution is pre-approved for the whole task (the choice is saved, so `resume` keeps it), except file transfers that overwrite an existing destination. |
 | `list` | List saved tasks without running anything. |
 | `status`, `result --task-id ID` | Show a task's progress or final result. |
@@ -146,13 +147,89 @@ do not configure. It can be left out if every role has an entry.
   available for recovery. Older agents reject the `stream` key. Removing it lets
   them read the configuration but cannot restore a streaming chat checkpoint.
 - Authentication is optional for endpoints that accept anonymous requests.
-- **Tool schema compatibility.** By default tool schemas are sent in the model SDK's
-  native form. If an endpoint cannot handle tagged unions, set
+- **Tool schema compatibility.** The agent starts with the SDK's native schemas
+  and applies the model-specific adjustments below. If an endpoint cannot handle tagged unions, set
   `schema_compatibility = "tagged_unions"` on that model's entry (for example
   `models.computer_use`). It rewrites unions that carry distinct string tags from `oneOf`
   to `anyOf`, and lone `const` values to single-value `enum`, keeping array bounds and
   local validation. Changing this setting changes the execution configuration, so it
   applies to new tasks, not continuations of existing ones.
+
+### Open-weight models
+
+The [recommended model configurations](../examples/models/) show the settings
+for each covered release. These files are optional. Managed deployments already
+select the defaults below. Use `noca sandbox config view <sandbox>` to see
+the effective settings. The [managed CLI](../examples/models/README.md#use-the-managed-cli)
+can save overrides per sandbox. It owns the `sandbox_model_overrides` table in the
+sandbox TOML. Only matching upstream profiles use the saved settings, and explicit
+agent environment values take precedence.
+
+Select a model as usual. For each role, the native agent checks `profile_model`
+when available and otherwise uses `model`. It matches the complete release name
+after the last slash, ignoring capitalization. For example, `GLM-5.3-Flash`,
+`zai-org/GLM-5.3-Flash` and `team/models/glm-5.3-flash` get the same defaults.
+The agent keeps the routing alias and makes no discovery request. A custom
+alias such as `team/assistant` needs a recognizable upstream profile for
+automatic matching. GPT, Opus, Sonnet, Gemini and Qwen3.8 keep their existing defaults.
+
+For recognized variants of Nemotron 3.5 Super VL, Gemma 4 31B IT, Qwen3.6 35B
+A3B, Qwen4 35B A3B, GLM 5.3 Flash, Kimi K3.1 Pro and
+DeepSeek V4.1 Flash 1214, the planner advertises required step fields and
+available skills. Inkling 2 Mini uses the same planner schema and keeps its
+existing desktop tools and coordinate units.
+
+- Nemotron 3.5 Super VL, Gemma 4 31B IT, Qwen3.5 35B A3B, Qwen3.6 35B A3B
+  and Qwen3.6 27B use a 0–1000 grid for screenshot targets and zoom.
+  The agent converts targets with the referenced screenshot's dimensions.
+  Desktop coordinates and accessibility references retain their original units.
+- For Qwen3.6 35B A3B and 27B, the planner is asked to keep simple desktop
+  actions and their immediate verification in the same step. The computer
+  executor is prompted to check a fresh screenshot before retrying a change. The 27B model
+  keeps the standard planner and action schemas on its first request.
+- Nemotron disables parallel calls. Chat uses automatic tool choice on NVIDIA
+  Inference Hub and for its full `nvidia/nvidia/nemotron-3.5-super-vl` ID
+  behind the managed router.
+- Qwen3.6 35B A3B and Qwen4 35B A3B advertise one action object with an `action` selector.
+  Kimi, DeepSeek and GLM omit unsupported regular expressions in tool schemas.
+
+Other releases in the Qwen3 and Qwen4 (except Qwen3.8), DeepSeek, Kimi, GLM,
+Gemma and Nemotron families keep their original first request. For example,
+`GLM-5.3-FlashX` gets family recovery only. Across these families, the agent
+can decode a JSON array or object sent as a string when the tool field
+requires a container. Text fields and MCP arguments stay unchanged.
+
+For Qwen, DeepSeek, Kimi and GLM, if the provider explicitly rejects regular
+expressions in a tool schema, the agent can retry without those expressions.
+Qwen can also switch to a simpler action schema after a provider rejects the
+action union or during an existing correction turn for malformed actions.
+The agent switches schemas at most once per planning call or execution step.
+Retries use the existing request and retry limits. Local validation and
+approvals still apply.
+
+#### Compatibility settings
+
+Leave a setting out to follow the selected model's defaults. Explicit values
+override automatic matching for that role. Use a new task when changing settings.
+
+| Setting | Behavior |
+| --- | --- |
+| `coordinate_scale` | Use `"pixels"` for screenshot pixels or an integer from 1 to 1000000 for the grid maximum. Use 1 for fractional coordinates. |
+| `flat_actions` | `true` advertises a single action object with an `action` selector. `false` keeps the action union and disables automatic flattening. |
+| `omit_tool_patterns` | `true` removes regexes from advertised schemas. `false` keeps them even after a rejection. Local validation still applies. |
+| `constrained_planner_schema` | `true` advertises required fields for new steps and limits skill choices to available skills. |
+| `repair_json_arguments` | `true` decodes JSON strings where a tool expects an array or object. Text fields and MCP arguments are unchanged. |
+| `parallel_tool_calls` | `false` asks the provider to disable parallel tool calls. This is independent of task concurrency. |
+| `force_tool_calls` | `false` allows automatic tool choice. `true` lets the agent require tool calls when supported by the endpoint. |
+
+For example, the [Qwen4 configuration](../examples/models/qwen4-35b-a3b.toml)
+leaves `omit_tool_patterns` unset so the agent can retry if the server rejects
+regexes. The [Nemotron configuration](../examples/models/nemotron-3.5-super-vl.toml)
+leaves `force_tool_calls` unset so the endpoint determines the default.
+
+Finish active tasks before switching coordinate units or upgrading a pixel-based
+task to a model that now uses a grid. The agent rejects incompatible checkpoints
+so a previously approved click cannot move to a different location.
 
 ## Services
 

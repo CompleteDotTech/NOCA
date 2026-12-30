@@ -17,6 +17,7 @@ import json
 BRIEF = 240       # Characters kept from an observation that is not evidence.
 EVIDENCE = 2000   # Characters kept from cited evidence of a dependency step.
 TAIL = 3          # Latest observations shown for dependencies and unfinished steps.
+TERMINAL_PREVIEW = 4096  # Characters of each end shown when the controller truncated output.
 
 NOTE = ("Results are a compact ledger of earlier steps: outcome, state left, recorded facts and "
         "evidence. Long observation payloads are shortened and others omitted; nothing is lost. "
@@ -30,8 +31,46 @@ def _text(value, limit: int) -> str:
     return text[:limit] + f"... [{len(text) - limit} more characters]"
 
 
+def _truncated_command(tool: str, result) -> dict | None:
+    """Command and latest-output responses are direct, operation polls nest the result."""
+    if tool == "terminal" and isinstance(result, dict):
+        for command in (result, result.get("result")):
+            if isinstance(command, dict) and command.get("output_truncated") is True:
+                return command
+    return None
+
+
+def model_result(tool: str, result) -> dict:
+    """Limit only the model's view. Keep the original controller response in the observation."""
+    command = _truncated_command(tool, result)
+    if command is None:
+        return {"result": result}
+    preview = command.copy()
+    if isinstance(command.get("output"), str):
+        preview["output"] = command["output"][:TERMINAL_PREVIEW]
+    if isinstance(command.get("output_tail"), str):
+        preview["output_tail"] = command["output_tail"][-TERMINAL_PREVIEW:]
+    return {
+        "notice": (
+            f"Output is incomplete. output shows up to {TERMINAL_PREVIEW} initial characters. "
+            "output_tail, when present, shows the end after a gap. Use targeted read-only checks "
+            "for missing lines or errors. Do not repeat actions to recover output. Report remaining uncertainty."
+        ),
+        "result": preview if command is result else {**result, "result": preview},
+    }
+
+
 def _brief(observation, limit: int) -> dict:
-    entry = {"id": observation.id, "tool": observation.tool, "result": _text(observation.result, limit)}
+    entry = {"id": observation.id, "tool": observation.tool}
+    # Reserve space for final diagnostics that follow the long prefix in serialized results.
+    command = _truncated_command(observation.tool, observation.result)
+    if command is not None:
+        entry["output_truncated"] = True
+        tail = command.get("output_tail")
+        if isinstance(tail, str) and tail:
+            entry["output_tail"] = tail[-min(256, limit // 2):]
+            limit -= len(entry["output_tail"])
+    entry["result"] = _text(observation.result, limit)
     if observation.arguments:
         entry["arguments"] = _text(observation.arguments, 200)
     return entry
@@ -54,6 +93,8 @@ def record(result, step: dict | None, detail: str) -> dict:
     observations = [o for o in result.observations if o.tool != "load_capability"]
     if detail == "full":
         entry["observations"] = [asdict(o) for o in observations]
+        for item in entry["observations"]:
+            item.update(model_result(item["tool"], item["result"]))
         return entry
     evidence = set(result.output.evidence) if result.output else set()
     shown = []

@@ -29,7 +29,6 @@ type vmCreateWorkflow struct {
 	now                      time.Time
 	baseExists               bool
 	launchStarted            bool
-	cloudInitCleanup         func()
 	baseCreationStarted      time.Time
 	baseCreationDuration     time.Duration
 	baseCreationComplete     bool
@@ -141,7 +140,6 @@ func (w *vmCreateWorkflow) initialize(ctx context.Context) error {
 
 func (w *vmCreateWorkflow) run(ctx context.Context) (record Record, err error) {
 	defer w.rollback(&err)
-	defer w.removeCloudInitTemp()
 
 	if err = w.prepareInstance(ctx); err != nil {
 		return Record{}, err
@@ -209,13 +207,6 @@ func (w *vmCreateWorkflow) provisionBase(ctx context.Context) error {
 		return err
 	}
 
-	cloudInitPath, cleanup, err := writeTempCloudInit(cloudInit)
-	if err != nil {
-		return err
-	}
-	w.cloudInitCleanup = cleanup
-	w.progress(CreateProgressDetail, CreateProgressStagePrepareCloudInit, fmt.Sprintf("cloud-init temp file: %s", cloudInitPath))
-
 	launchLabel := "base VM"
 	if w.standaloneDevelopmentVM() {
 		launchLabel = "development VM"
@@ -223,12 +214,12 @@ func (w *vmCreateWorkflow) provisionBase(ctx context.Context) error {
 	w.progress(CreateProgressStart, CreateProgressStageLaunchVM, fmt.Sprintf("launching Multipass %s %s (this can take several minutes on first boot)", launchLabel, w.id))
 	w.launchStarted = true
 	if err := w.manager.Multipass.Launch(ctx, LaunchOptions{
-		Name:          w.id,
-		CPUs:          defaultCreateCPUs,
-		Memory:        defaultCreateMemory,
-		Disk:          defaultCreateDisk,
-		Timeout:       defaultCreateTimeout,
-		CloudInitPath: cloudInitPath,
+		Name:      w.id,
+		CPUs:      defaultCreateCPUs,
+		Memory:    defaultCreateMemory,
+		Disk:      defaultCreateDisk,
+		Timeout:   defaultCreateTimeout,
+		CloudInit: cloudInit,
 	}); err != nil {
 		return err
 	}
@@ -566,12 +557,6 @@ func (w *vmCreateWorkflow) reportPerformance() {
 	}
 	w.progress(CreateProgressStatistic, CreateProgressStageCloneVM, fmt.Sprintf("clone VM: %s", formatCreatePerformanceDuration(w.cloneDuration)))
 	w.progress(CreateProgressStatistic, CreateProgressStageCloneVM, fmt.Sprintf("start cloned VM: %s", formatCreatePerformanceDuration(w.startCloneDuration)))
-}
-
-func (w *vmCreateWorkflow) removeCloudInitTemp() {
-	if w.cloudInitCleanup != nil {
-		w.cloudInitCleanup()
-	}
 }
 
 func (w *vmCreateWorkflow) rollback(resultErr *error) {

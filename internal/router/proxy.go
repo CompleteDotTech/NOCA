@@ -210,7 +210,7 @@ func (p *Proxy) handleProbe(w http.ResponseWriter) {
 const (
 	// maxRequestBody is the maximum allowed request body size (25 MB).
 	maxRequestBody = 25 << 20
-	// maxResponseBody is the maximum allowed upstream response body size (50 MB).
+	// maxResponseBody limits buffered upstream responses to 50 MiB.
 	maxResponseBody = 50 << 20
 )
 
@@ -368,10 +368,26 @@ func streamInferenceResponse(w http.ResponseWriter, response *http.Response, tra
 	}
 }
 
-func forwardInferenceResponse(w http.ResponseWriter, response *http.Response, translator Translator) {
-	respBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBody))
+func readUpstreamBody(w http.ResponseWriter, r io.Reader, readError string) ([]byte, bool) {
+	// Read one extra byte to distinguish an exact fit from a truncated body.
+	body, err := io.ReadAll(io.LimitReader(r, maxResponseBody+1))
+	// A reader can report the extra byte and an error together.
+	if len(body) > maxResponseBody {
+		// Let the agent distinguish the fixed limit from a transient 502.
+		w.Header().Set("X-NOCA-Router-Error", "response_too_large")
+		writeError(w, http.StatusBadGateway, "upstream_error", "upstream response exceeds the 50 MiB limit")
+		return nil, false
+	}
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "upstream_error", "failed to read upstream response")
+		writeError(w, http.StatusBadGateway, "upstream_error", readError)
+		return nil, false
+	}
+	return body, true
+}
+
+func forwardInferenceResponse(w http.ResponseWriter, response *http.Response, translator Translator) {
+	respBody, ok := readUpstreamBody(w, response.Body, "failed to read upstream response")
+	if !ok {
 		return
 	}
 
@@ -469,9 +485,8 @@ func (p *Proxy) handleParserPayload(w http.ResponseWriter, r *http.Request, payl
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "upstream_error", "failed to read upstream parser response")
+	respBody, ok := readUpstreamBody(w, resp.Body, "failed to read upstream parser response")
+	if !ok {
 		return
 	}
 	w.Header().Set(contentTypeHeader, resp.Header.Get(contentTypeHeader))

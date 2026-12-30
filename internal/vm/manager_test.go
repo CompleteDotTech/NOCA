@@ -102,6 +102,7 @@ func assertMultipassNoVNCURL(t *testing.T, got string) {
 }
 
 func TestManagerCreatePersistsValidatedMultipassVM(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	store := NewFileStore(filepath.Join(t.TempDir(), "vms.yaml"))
 	mp := &fakeMultipass{
 		info: MultipassInfo{IPv4: "192.168.64.8"},
@@ -129,7 +130,6 @@ func TestManagerCreatePersistsValidatedMultipassVM(t *testing.T) {
 	assertMultipassCloudInit(t, mp)
 	assertCreatedMultipassUsername(t, record)
 	assertCreatedServiceDeployment(t, record, detector, packages, installer)
-	assertCloudInitRemoved(t, mp.launchCloudInitPath)
 	assertPersistedServiceToken(t, store, record)
 }
 
@@ -157,8 +157,8 @@ func assertMultipassCreationCalls(t *testing.T, mp *fakeMultipass, validator *fa
 	if mp.launchOpts.Name != defaultMultipassBaseName || mp.launchOpts.CPUs != defaultCreateCPUs || mp.launchOpts.Memory != defaultCreateMemory || mp.launchOpts.Disk != defaultCreateDisk {
 		t.Fatalf("launchOpts = %#v, want placeholder defaults", mp.launchOpts)
 	}
-	if mp.launchOpts.CloudInitPath == "" {
-		t.Fatalf("launchOpts.CloudInitPath is empty, want a real temp file path")
+	if mp.launchOpts.CloudInit == "" {
+		t.Fatalf("launchOpts.CloudInit is empty, want cloud-init YAML")
 	}
 	if got := strings.Join(mp.calls, ","); got != "check,state,launch,wait,exec,exec,exec,exec,exec,info,stop,clone,start,exec,exec,exec,exec,info" {
 		t.Fatalf("call order = %q, want base provisioning followed by clone", got)
@@ -229,13 +229,6 @@ func assertCreatedServiceDeployment(t *testing.T, record Record, detector *fakeP
 	}
 	if installer.lastConnection.Host != "192.168.64.8" || installer.lastConnection.Username != "ubuntu" || installer.lastConnection.Password != "secret123!" {
 		t.Fatalf("installer.lastConnection = %#v, want created VM SSH connection", installer.lastConnection)
-	}
-}
-
-func assertCloudInitRemoved(t *testing.T, path string) {
-	t.Helper()
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("cloud-init temp file still exists after Create(): %v", err)
 	}
 }
 
@@ -798,7 +791,6 @@ func TestManagerCreateEmitsDetailEventsForVerboseDiagnostics(t *testing.T) {
 	}
 
 	wantDetails := []CreateProgressEvent{
-		{Kind: CreateProgressDetail, Stage: CreateProgressStagePrepareCloudInit, Message: "cloud-init temp file: " + mp.launchCloudInitPath},
 		{Kind: CreateProgressDetail, Stage: CreateProgressStageDiscoverIP, Message: "resolved IP address: 192.168.64.8"},
 		{Kind: CreateProgressDetail, Stage: CreateProgressStageDeployServices, Message: "target platform detected: linux-x86_64"},
 		{Kind: CreateProgressDetail, Stage: CreateProgressStageDeployServices, Message: "NOCA services package resolved: noca-controllers-linux-x86_64-v0.0.60.tar.gz"},
@@ -2432,7 +2424,6 @@ type fakeMultipass struct {
 	execErr                error
 	deleteErr              error
 	launchOpts             LaunchOptions
-	launchCloudInitPath    string
 	launchCloudInitContent string
 	deleteNames            []string
 	deleteCalled           bool
@@ -2464,12 +2455,7 @@ func (f *fakeMultipass) Check(context.Context) error {
 func (f *fakeMultipass) Launch(_ context.Context, opts LaunchOptions) error {
 	f.calls = append(f.calls, "launch")
 	f.launchOpts = opts
-	data, err := os.ReadFile(opts.CloudInitPath)
-	if err != nil {
-		return err
-	}
-	f.launchCloudInitPath = opts.CloudInitPath
-	f.launchCloudInitContent = string(data)
+	f.launchCloudInitContent = opts.CloudInit
 	return f.launchErr
 }
 

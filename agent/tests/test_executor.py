@@ -181,6 +181,70 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 if profile == "computer_use":
                     self.assertTrue(Path(result.observations[0].artifacts[0]).is_file())
 
+    async def test_terminal_truncation_notice_preserves_evidence_without_replay(self):
+        prefix = "✓" * 4096 + "omitted middle" + "x" * 20000
+        tail = "z" * 4000 + "\nfinal error"
+        partial = {"success": True, "return_code": 0, "output": prefix, "output_truncated": True}
+        for args, payload, truncated in (
+            ({"command": "run", "shell_command": "build"}, {**partial, "output_tail": tail}, True),
+            ({"command": "operation", "operation_id": "op"},
+             {"status": "failed", "result": {**partial, "success": False, "return_code": 7, "output_tail": tail}}, True),
+            ({"command": "output"}, partial, True),  # Older controller without a tail.
+            ({"command": "output"}, {**partial, "output_truncated": False}, False),
+            ({"command": "run", "shell_command": "echo ok"}, {"success": True, "return_code": 0, "output": "ok"}, False),
+        ):
+            with self.subTest(args=args):
+                requests, returned = [], []
+
+                def service(request):
+                    requests.append(request)
+                    return httpx2.Response(200, json=payload)
+
+                def model(messages, info):
+                    returned.extend(p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart))
+                    if not returned:
+                        return ModelResponse(parts=[ToolCallPart("terminal", args, "cmd")])
+                    return self.finish(messages)
+
+                async with ServiceClients(self.settings, transport=httpx2.MockTransport(service)) as self.clients:
+                    result = await self.run_step(model)
+                self.assertEqual(result.status, "completed", result.error)
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(result.observations[0].result, payload)
+                if truncated:
+                    expected = deepcopy(payload)
+                    expected.get("result", expected)["output"] = prefix[:4096]
+                    self.assertEqual(returned[0]["result"], expected)
+                    self.assertNotIn("omitted middle", str(returned))
+                    self.assertIn("read-only", returned[0]["notice"])
+                    self.assertIn("Do not repeat actions", returned[0]["notice"])
+                else:
+                    self.assertEqual(returned[0]["result"], payload)
+                    self.assertNotIn("notice", returned[0])
+
+    async def test_oversize_guidance_only_for_terminal_file_read_413(self):
+        for command, status in (("read_file", 413), ("read_file", 404), ("exists", 413)):
+            with self.subTest(command=command, status=status):
+                requests, feedback = [], []
+
+                def service(request):
+                    requests.append(request)
+                    return httpx2.Response(status, json={"detail": "private diagnostic"})
+
+                def model(messages, info):
+                    feedback.extend(str(p.content) for m in messages for p in m.parts if isinstance(p, RetryPromptPart))
+                    if not feedback:
+                        return ModelResponse(parts=[ToolCallPart("terminal", {"command": command, "path": "log"}, "read")])
+                    return self.finish(messages)
+
+                async with ServiceClients(self.settings, transport=httpx2.MockTransport(service)) as self.clients:
+                    result = await self.run_step(model)
+                self.assertEqual(result.status, "completed", result.error)
+                self.assertEqual(len(requests), 1)
+                self.assertIn(f"service_http_{status}", feedback[0])
+                self.assertNotIn("private", feedback[0])
+                self.assertEqual("targeted read-only check" in feedback[0], command == "read_file" and status == 413)
+
     async def test_evidence_retry_identifies_exact_ids_without_accepting_prose(self):
         calls = 0
 
@@ -443,6 +507,123 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                             approval_request=request,
                             approval_decisions={"protected": approved, "sibling": True},
                         )
+
+    def use_browser_form(self):
+        def service(request):
+            self.requests.append(request)
+            if request.url.path == "/interaction/input_text" and json.loads(request.content)["index"] == 99:
+                return httpx2.Response(404, headers={"X-NOCA-Browser-Rejection": "element_not_found"},
+                                       json={"detail": "private diagnostic"})
+            if request.url.path == "/interaction/copy_element_text":
+                return httpx2.Response(422, headers={"X-NOCA-Browser-Rejection": "no_copyable_text"},
+                                       json={"detail": "private diagnostic"})
+            if request.url.path == "/interaction/paste_text":
+                return httpx2.Response(500, json={"detail": "paste failed after click"})
+            return httpx2.Response(200, json={"result": "ok"})
+
+        self.clients = ServiceClients(self.settings, transport=httpx2.MockTransport(service),
+                                      browser_session_id="form-session")
+        self.addAsyncCleanup(self.clients.aclose)
+
+    async def test_rejected_input_skips_queued_submit_until_model_corrects_it(self):
+        self.use_browser_form()
+        turns = iter([
+            [ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+             ToolCallPart("browser", {"command": "click", "index": 5}, "queued-save")],
+            [ToolCallPart("browser", {"command": "state"}, "refresh")],
+            [ToolCallPart("browser", {"command": "input", "index": 3, "text": "Taylor"}, "corrected"),
+             ToolCallPart("browser", {"command": "click", "index": 5}, "save")],
+        ])
+
+        def model(messages, info):
+            calls = next(turns, None)
+            return ModelResponse(parts=calls) if calls else self.finish(messages)
+
+        result = await self.run_step(model, profile="browser_use")
+        self.assertEqual(result.status, "completed", result.error)
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(result.browser_session_id, "form-session")
+        self.assertEqual([r.url.path for r in self.requests], [
+            "/interaction/input_text", "/state/get_current_state",
+            "/interaction/input_text", "/interaction/click_element"])
+        self.assertEqual([o.call_id for o in result.observations], ["refresh", "corrected", "save"])
+        self.assertEqual(result.output.evidence, [o.id for o in result.observations])
+        parts = [p for m in result.history for p in m.parts]
+        self.assertEqual([p.tool_call_id for p in parts if isinstance(p, RetryPromptPart)], ["stale"])
+        skipped = next(p for p in parts if isinstance(p, ToolReturnPart) and p.tool_call_id == "queued-save")
+        self.assertIn("Not executed", str(skipped.content))
+        self.assertNotIn("private diagnostic", str(result.history))
+
+    async def test_missing_option_index_blocks_queued_save_before_http(self):
+        self.use_browser_form()
+        calls = [ToolCallPart("browser", {"command": "select_dropdown", "index": 3, "text": "Ave"}, "missing"),
+                 ToolCallPart("browser", {"command": "click", "index": 5}, "queued-save")]
+        result = await self.run_step(lambda *_: ModelResponse(parts=calls), profile="browser_use", request_budget=1)
+        self.assertEqual(result.error, "model_request_budget_exhausted")
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(result.observations, [])
+
+    async def test_new_prediction_can_still_have_an_uncertain_action(self):
+        self.use_browser_form()
+        turns = iter([
+            ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+            ToolCallPart("browser", {"command": "input", "index": 3, "text": "Taylor"}, "corrected"),
+            ToolCallPart("browser", {"command": "paste", "index": 4}, "paste"),
+        ])
+        result = await self.run_step(lambda *_: ModelResponse(parts=[next(turns)]), profile="browser_use")
+        self.assertEqual((result.error, result.uncertain_call_id), ("service_http_500", "paste"))
+        self.assertEqual([o.call_id for o in result.observations], ["corrected"])
+
+    async def test_rejected_copy_skips_approved_paste_and_requests_fresh_approval(self):
+        self.use_browser_form()
+        calls = [ToolCallPart("browser", {"command": "copy_text", "index": 3}, "copy"),
+                 ToolCallPart("browser", {"command": "paste", "index": 4}, "paste")]
+        pending = await self.run_step(lambda *_: ModelResponse(parts=calls), profile="browser_use",
+                                      approval_required=lambda *_: True)
+        self.assertEqual(pending.status, "awaiting_input", pending.error)
+        self.assertEqual(self.requests, [])
+        corrected = ToolCallPart("browser", {"command": "copy_text", "index": 5}, "new-copy")
+        resumed = await self.run_step(
+            lambda *_: ModelResponse(parts=[corrected]), profile="browser_use",
+            approval_required=lambda *_: True, history=pending.history,
+            approval_request=pending.human_request, approval_decisions={"copy": True, "paste": True})
+        self.assertEqual(resumed.status, "awaiting_input", resumed.error)
+        self.assertIsNone(resumed.uncertain_call_id)
+        self.assertEqual([r.url.path for r in self.requests], ["/interaction/copy_element_text"])
+        self.assertEqual(resumed.observations, [])
+        self.assertEqual([a["call_id"] for a in resumed.human_request.approvals], ["new-copy"])
+
+    async def test_browser_rejection_obeys_tool_retry_limit_without_uncertainty(self):
+        self.use_browser_form()
+        self.settings.limits.tool_retries = 1
+
+        def model(messages, info):
+            return ModelResponse(parts=[
+                ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+                ToolCallPart("browser", {"command": "click", "index": 5}, "save")])
+
+        result = await self.run_step(model, profile="browser_use", request_budget=4)
+        self.assertEqual(result.error, "tool_retries_exhausted")
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(result.observations, [])
+        self.assertEqual([r.url.path for r in self.requests], ["/interaction/input_text"] * 2)
+
+    async def test_cancel_after_browser_rejection_leaves_no_uncertain_action(self):
+        self.use_browser_form()
+        cancel = asyncio.Event()
+
+        async def stop(response):
+            cancel.set()
+
+        self.clients.http.event_hooks["response"].append(stop)
+        calls = [ToolCallPart("browser", {"command": "input", "index": 99, "text": "Taylor"}, "stale"),
+                 ToolCallPart("browser", {"command": "click", "index": 5}, "save")]
+        result = await self.run_step(lambda *_: ModelResponse(parts=calls), profile="browser_use", cancel=cancel)
+        self.assertEqual(result.status, "interrupted", result.error)
+        self.assertIsNone(result.uncertain_call_id)
+        self.assertEqual(result.observations, [])
+        self.assertEqual([r.url.path for r in self.requests], ["/interaction/input_text"])
 
     async def test_approval_rejects_mismatched_requests_and_decisions_before_execution(self):
         request, history = await self.pending_approval(
@@ -1038,6 +1219,40 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sleep.await_count, retries)
                 self.assertEqual(sum(e["event"] == "model_retry" for e in events), retries)
                 self.assertNotIn("private provider body", str(result) + str(events))
+
+    async def test_only_router_response_limit_502_skips_provider_retries(self):
+        from unittest.mock import AsyncMock, patch
+
+        self.settings.limits.model_retries = 2
+        for api, stream in (("chat", False), ("chat", True), ("responses", False)):
+            for oversized in (False, True):
+                with self.subTest(api=api, stream=stream, oversized=oversized):
+                    seen, events = [], []
+                    config = self.settings.model_for("terminal_use").model_copy(update={"api": api, "stream": stream})
+
+                    def provider(request):
+                        seen.append(request)
+                        # Same JSON in both cases. Only the router's header identifies overflow.
+                        return httpx2.Response(
+                            502, headers={"X-NOCA-Router-Error": "response_too_large"} if oversized else {},
+                            json={"error": {"code": "upstream_error", "type": "router_error",
+                                            "message": "private provider body"}},
+                        )
+
+                    with patch("noca_agent.executor.asyncio.sleep", new=AsyncMock()) as sleep:
+                        async with configured_model(config, 60, transport=httpx2.MockTransport(provider)) as model:
+                            result = await execute_step(
+                                step_id="s", instructions="Work", profile="terminal_use", settings=self.settings,
+                                clients=self.clients, workspace=self.root, approval_required=lambda tool, args: False,
+                                model=model, audit=events.append,
+                            )
+                    retries = 0 if oversized else self.settings.limits.model_retries
+                    self.assertEqual(result.error, "model_http_502")
+                    self.assertEqual(result.model_requests, retries + 1)
+                    self.assertEqual(len(seen), retries + 1)
+                    self.assertEqual(sleep.await_count, retries)
+                    self.assertEqual(sum(e["event"] == "model_retry" for e in events), retries)
+                    self.assertNotIn("private provider body", str(result) + str(events))
 
     async def test_continuation_reuses_evidence_without_repeating_action(self):
         calls = 0

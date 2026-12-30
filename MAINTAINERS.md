@@ -1,8 +1,12 @@
 # Maintainers
 
-NOCA is maintained by the NOCA maintainers.
-
-The initial named-maintainer list and GitHub handles must be confirmed before the repository is made public. Until then, review ownership is managed by the NVIDIA team responsible for this repository.
+| Name | GitHub handle |
+| --- | --- |
+| Joe Li | [@ljoenvidia](https://github.com/ljoenvidia) |
+| Abhishek Pillai | [@abhipi](https://github.com/abhipi) |
+| Samir | [@samirn-dev](https://github.com/samirn-dev) |
+| Samyak Shrimali | [@samsat701](https://github.com/samsat701) |
+| Yuan Chen | [@yuanchNV](https://github.com/yuanchNV) |
 
 ## Responsibilities
 

@@ -5,7 +5,7 @@
 Each loop reads the task's grader log, grader source, saved output files and the agent's own trace
 (tasks.sqlite3) through read-only tools that only reach the task's folders and the harness's grader
 code, then submits one finding: what the grader failed on, what the agent did that caused it, a
-category and a fix. It uses an OpenAI-compatible chat endpoint (the NVIDIA inference gateway) and
+category and a fix. It uses an OpenAI-compatible chat endpoint (OpenRouter) and
 only the Python standard library, so it runs on the bare runner host.
 """
 from __future__ import annotations
@@ -36,6 +36,13 @@ CATEGORIES = {
     "harness_gave_up": "Harness gave up (needs a decision)",
 }
 MAX_TOOL_OUTPUT = 12_000
+# Tokens, keys and cookies must never reach the report, even if a log or finding quotes one.
+_SECRET = re.compile(r"(nvapi-[\w-]{20,}|sk-[\w-]{20,}|glpat-[\w-]{20,}|ghp_\w{20,}|AKIA[0-9A-Z]{16}|\b[0-9a-f]{40}\b)")
+
+
+def redact(text: str) -> str:
+    return _SECRET.sub("[redacted]", text or "")
+
 
 SYSTEM_PROMPT = """You analyse why a computer-use agent lost points on one OSWorld benchmark task.
 
@@ -135,6 +142,13 @@ class Budget:
             return self.left <= 0
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep the authorization header and task data on the configured endpoint."""
+
+    def redirect_request(self, *args):
+        return None
+
+
 class Gateway:
     """Minimal OpenAI-compatible chat client with retries on 429 and 5xx."""
 
@@ -142,21 +156,37 @@ class Gateway:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.api_key, self.model, self.effort, self.max_tokens = api_key, model, effort, max_tokens
 
+    def _error_detail(self, exc: urllib.error.HTTPError) -> str:
+        """Only retain a bounded, redacted JSON error message from the provider."""
+        try:
+            body = json.loads(exc.read(16_384))
+        except (OSError, ValueError):
+            return ""
+        error = body.get("error") if isinstance(body, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str):
+            return ""
+        if self.api_key:
+            message = message.replace(self.api_key, "[redacted]")
+        return " ".join(redact(message).split())[:300]
+
     def chat(self, messages: list[dict], tools: list[dict]) -> dict:
         body = {"model": self.model, "messages": messages, "tools": tools, "max_tokens": self.max_tokens}
         if self.effort:
             body["reasoning_effort"] = self.effort
         data = json.dumps(body).encode()
+        opener = urllib.request.build_opener(NoRedirect)
         delay = 10.0
         for attempt in range(8):
             request = urllib.request.Request(self.url, data=data, headers={
                 "Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"})
             try:
-                with urllib.request.urlopen(request, timeout=900) as response:
+                with opener.open(request, timeout=900) as response:
                     return json.loads(response.read())
             except urllib.error.HTTPError as exc:
                 if exc.code not in (408, 409, 429, 500, 502, 503, 504) or attempt == 7:
-                    raise RuntimeError(f"gateway HTTP {exc.code}: {exc.read()[:300]!r}") from None
+                    detail = self._error_detail(exc)
+                    raise RuntimeError(f"gateway HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
             except (urllib.error.URLError, TimeoutError) as exc:
                 if attempt == 7:
                     raise RuntimeError(f"gateway unreachable: {exc}") from None
@@ -364,9 +394,8 @@ def analyse_all(contexts: list[TaskContext], gateway: Gateway, budget_tokens: in
 
 
 def gateway_from_env() -> Gateway | None:
-    key = os.environ.get("NVIDIA_API_KEY", "")
+    key = os.environ.get("OPENROUTER_API_KEY", "")
     if not key:
         return None
-    return Gateway(os.environ.get("REPORT_MODEL_BASE_URL", "https://inference-api.nvidia.com/v1"), key,
-                   os.environ.get("REPORT_MODEL", "aws/anthropic/bedrock-claude-opus-5-5"),
+    return Gateway("https://openrouter.ai/api/v1", key, "openai/gpt-6.2-astra",
                    os.environ.get("REPORT_MODEL_EFFORT", "high") or None)

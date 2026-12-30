@@ -32,6 +32,7 @@ class ImageReleaseTests(unittest.TestCase):
         self.records.mkdir()
         self.revision = "a" * 40
         self.digests = {"amd64": "sha256:" + "1" * 64, "arm64": "sha256:" + "2" * 64}
+        self.configs = {"amd64": "sha256:" + "a" * 64, "arm64": "sha256:" + "b" * 64}
         self.index_digest = "sha256:" + "3" * 64
         self.calls = []
         self.index = {"schemaVersion": 2, "manifests": [
@@ -49,7 +50,7 @@ class ImageReleaseTests(unittest.TestCase):
         for arch, digest in self.digests.items():
             (self.records / (arch + ".json")).write_text(json.dumps(dict(
                 repository=self.release.REPOSITORY, architecture=arch, digest=digest,
-                revision=self.revision, tag=tag)), encoding="utf-8")
+                config=self.configs[arch], revision=self.revision, tag=tag)), encoding="utf-8")
 
     def fake_run(self, *args, capture=False, env=None):
         self.calls.append(args)
@@ -58,6 +59,10 @@ class ImageReleaseTests(unittest.TestCase):
         if args[:2] in (("cosign", "sign"), ("cosign", "verify")):
             self.assertEqual(env["COSIGN_REPOSITORY"], self.release.REPOSITORY + "/signatures")
         if args[:4] == ("docker", "buildx", "imagetools", "inspect"):
+            for arch, digest in self.digests.items():
+                if args[-1] == self.release.REPOSITORY + "@" + digest:
+                    self.assertIn("--raw", args)
+                    return json.dumps({"schemaVersion": 2, "config": {"digest": self.configs[arch]}})
             return json.dumps(self.index) if "--raw" in args else self.index_digest + "\n"
         return None
 
@@ -106,8 +111,14 @@ class ImageReleaseTests(unittest.TestCase):
     def test_missing_or_mismatched_native_record_prevents_registry_operations(self):
         with patch.object(self.release, "run", side_effect=AssertionError("registry operation")):
             with self.assertRaises(ValueError):
-                self.release.read_digests(self.records, "v1.2.4", self.revision)
-            (self.records / "arm64.json").unlink()
+                self.release.read_records(self.records, "v1.2.4", self.revision)
+            path = self.records / "arm64.json"
+            record = json.loads(path.read_text())
+            del record["config"]
+            path.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "digest"):
+                self.publish()
+            path.unlink()
             with self.assertRaises(ValueError):
                 self.publish()
 
@@ -127,18 +138,61 @@ class ImageReleaseTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, name):
                 self.publish()
 
-    def test_record_checks_the_actual_pushed_architecture_and_source_labels(self):
-        image = dict(Os="linux", Architecture="amd64", Config={"Labels": {
-            "org.opencontainers.image.revision": self.revision, "org.opencontainers.image.version": "v1.2.3"}},
-            RepoDigests=[self.release.REPOSITORY + "@" + self.digests["amd64"]])
-        output = self.root / "record.json"
-        with patch.object(self.release, "run", return_value=json.dumps([image])):
-            self.release.record_image("candidate", "amd64", "v1.2.3", self.revision, output)
-            with self.assertRaises(ValueError):
-                self.release.record_image("candidate", "arm64", "v1.2.3", self.revision, output)
-            with self.assertRaises(ValueError):
-                self.release.record_image("candidate", "amd64", "v1.2.4", self.revision, output)
-        self.assertEqual(json.loads(output.read_text())["digest"], self.digests["amd64"])
+    def stage(self, architecture="amd64", tag="v1.2.3"):
+        self.release.stage_image("noca-agent:release", architecture, tag, self.revision, self.root / "record.json")
+
+    def fake_stage(self, *args, capture=False, env=None):
+        self.calls.append(args)
+        if args[:3] == ("docker", "image", "inspect"):
+            labels = {"org.opencontainers.image.revision": self.revision, "org.opencontainers.image.version": "v1.2.3"}
+            return json.dumps([dict(Os="linux", Architecture="amd64", Id=self.configs["amd64"], Config={"Labels": labels})])
+        if args[:3] == ("docker", "image", "save"):
+            self.assertEqual(args[-1], self.configs["amd64"])
+            self.archive = Path(args[args.index("--output") + 1])
+            self.archive.write_bytes(b"tested image")
+        elif args[:2] == ("skopeo", "copy"):
+            self.assertEqual(args[-2], f"docker-archive:{self.archive}")
+            self.assertTrue(self.archive.is_file())
+            self.assertEqual(args[-1], "docker://ghcr.io/nvidia/noca:build-123-2-amd64")
+            Path(args[args.index("--digestfile") + 1]).write_text(self.digests["amd64"])
+        else:
+            self.fail(f"Unexpected staging operation {args}")
+
+    def test_stage_exports_by_image_id_and_records_the_copy_digest(self):
+        with patch.object(self.release, "run", self.fake_stage):
+            self.stage()
+        record = json.loads((self.root / "record.json").read_text())
+        self.assertEqual(record["digest"], self.digests["amd64"])
+        self.assertEqual(record["config"], self.configs["amd64"])
+        self.assertEqual(len(self.calls), 3)
+        self.assertFalse(self.archive.exists())
+
+    def test_stage_checks_architecture_and_labels_before_export(self):
+        with patch.object(self.release, "run", self.fake_stage):
+            with self.assertRaisesRegex(ValueError, "target"):
+                self.stage(architecture="arm64")
+            with self.assertRaisesRegex(ValueError, "labels"):
+                self.stage(tag="v1.2.4")
+        self.assertTrue(all(args[:3] == ("docker", "image", "inspect") for args in self.calls))
+
+    def test_failed_or_invalid_copy_cannot_produce_a_record(self):
+        def fail_copy(*args, **kwargs):
+            if args[:2] == ("skopeo", "copy"):
+                raise subprocess.CalledProcessError(1, args)
+            return self.fake_stage(*args, **kwargs)
+        with patch.object(self.release, "run", fail_copy), self.assertRaises(subprocess.CalledProcessError):
+            self.stage()
+        self.assertFalse(self.archive.exists())
+        self.digests["amd64"] = "invalid"
+        with patch.object(self.release, "run", self.fake_stage), self.assertRaisesRegex(ValueError, "manifest digest"):
+            self.stage()
+        self.assertFalse((self.root / "record.json").exists())
+
+    def test_mismatched_config_blocks_index_creation_and_signing(self):
+        self.configs["arm64"] = self.configs["amd64"]
+        with patch.object(self.release, "run", self.fake_run), self.assertRaisesRegex(ValueError, "arm64"):
+            self.publish()
+        self.assertFalse(any(args[:2] == ("cosign", "sign") or "create" in args for args in self.calls))
 
     def test_index_rejects_missing_and_duplicate_platforms(self):
         self.index["manifests"][1]["platform"]["architecture"] = "amd64"

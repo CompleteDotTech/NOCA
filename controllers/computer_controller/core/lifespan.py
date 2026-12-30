@@ -10,6 +10,7 @@ import secrets
 import tempfile
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -189,6 +190,7 @@ async def lifespan(app: FastAPI):
     visual_provider = None
     supports_action = None
     visual_platform = None
+    watch_repaint = None
     visual_valid_keys = frozenset()
     visual_key_aliases = {}
     semantic_provider = None
@@ -237,8 +239,14 @@ async def lifespan(app: FastAPI):
             )
             from computer_controller.platforms.linux.x11 import X11VisualNative
 
+            native = X11VisualNative()
+            if config.linux_visual_successor_delay_ms:
+                watch_repaint = partial(
+                    native.watch_repaint,
+                    limit_ms=config.linux_visual_successor_delay_ms,
+                )
             visual_adapter = LinuxVisualAdapter(
-                native=X11VisualNative(), scheduler=scheduler,
+                native=native, scheduler=scheduler,
             )
             semantic_provider = LINUX_ATSPI_PROVIDER
             semantic_handler_factory = linux_atspi_semantic_handler_factory
@@ -394,6 +402,7 @@ async def lifespan(app: FastAPI):
             platform=visual_platform,
             adapter=visual_adapter,
             preflight=visual_preflight,
+            watch_repaint=watch_repaint,
         )
         app.state.visual_preflight = visual_preflight
     app.state.visual_capture = visual_capture

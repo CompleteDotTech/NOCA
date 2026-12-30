@@ -4,8 +4,7 @@
 #
 # Write, publish and summarise the report of one OSWorld run, on the self-hosted osworld runner.
 # Called by the osworld-weekly workflow after a full run, or for a "[osworld-report]" rebuild.
-# Env: BENCHMARK (1.0 or 2.1), RUN (run folder name), NVIDIA_API_KEY (the gateway key; when empty, the
-# host's AWS Secrets Manager key is used), RUN_URL, GITHUB_STEP_SUMMARY, RUNNER_TEMP.
+# Env: BENCHMARK (1.0 or 2.1), RUN (run folder name), RUN_URL, GITHUB_STEP_SUMMARY, RUNNER_TEMP.
 set -uo pipefail
 : "${BENCHMARK:?}" "${RUN:?}"
 [[ $RUN =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::invalid run folder name"; exit 1; }
@@ -36,16 +35,13 @@ if [ ! -f "$run_dir/results.csv" ]; then
   run_dir="$out/run/$RUN"
 fi
 
-if [ -z "${NVIDIA_API_KEY:-}" ]; then
-  NVIDIA_API_KEY=$(aws secretsmanager get-secret-value --region us-east-1 \
-    --secret-id "${NVIDIA_API_KEY_SECRET_ID:-noca-bench/nvidia-api-key}" --query SecretString --output text 2>/dev/null) \
-    || { NVIDIA_API_KEY=""; echo "::warning::no gateway key; the report has no failure analysis"; }
-fi
-export NVIDIA_API_KEY
+source "$(dirname "$0")/../osworld_openrouter.sh" || exit 1
+load_openrouter_key || echo "::warning::OpenRouter unavailable. Generating the report without failure analysis."
 
 python3 "$(dirname "$0")/osworld_report.py" --benchmark "$BENCHMARK" --run-dir "$run_dir" \
   --out-dir "$out" --harness "$harness" --publish --github-run-url "${RUN_URL:-}"
 status=$?
+unset OPENROUTER_API_KEY
 
 report=$(ls -1 "$out"/osworld*.md 2>/dev/null | head -1)
 if [ -n "$report" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

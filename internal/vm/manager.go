@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -278,44 +277,6 @@ func (m *Manager) List(_ context.Context) ([]Record, error) {
 		return nil, fmt.Errorf("store is required")
 	}
 	return m.Store.List()
-}
-
-func writeTempCloudInit(contents string) (string, func(), error) {
-	noCleanup := func() {
-		// No cleanup remains after an error: either no file was created or it was already removed.
-	}
-	f, err := os.CreateTemp("", "noca-cloud-init-*.yaml")
-	if err != nil {
-		return "", noCleanup, fmt.Errorf("create cloud-init temp file: %w", err)
-	}
-
-	name := f.Name()
-	cleanup := func() {
-		_ = os.Remove(name)
-	}
-
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		cleanup()
-		return "", noCleanup, fmt.Errorf("restrict cloud-init temp file permissions: %w", err)
-	}
-
-	if _, err := f.WriteString(contents); err != nil {
-		_ = f.Close()
-		cleanup()
-		return "", noCleanup, fmt.Errorf("write cloud-init temp file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		cleanup()
-		return "", noCleanup, fmt.Errorf("sync cloud-init temp file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return "", noCleanup, fmt.Errorf("close cloud-init temp file: %w", err)
-	}
-
-	return name, cleanup, nil
 }
 
 func desktopWebURL(host string) string {

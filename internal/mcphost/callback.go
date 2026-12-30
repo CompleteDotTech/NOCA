@@ -108,7 +108,7 @@ func (c *oauthCallback) fetch(ctx context.Context, args *auth.AuthorizationArgs)
 }
 
 func safeOAuthURL(u *url.URL) bool {
-	return u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")
+	return u.Scheme == "https" || u.Scheme == "http" && localmcp.IsOAuthLoopbackHost(u.Hostname())
 }
 func (c *oauthCallback) progress(v value) error {
 	if c.options.Progress != nil {

@@ -244,6 +244,15 @@ DETAIL_EXAMPLES = {
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
+    def test_linux_visual_successor_delay_bounds(self):
+        key = "LINUX_VISUAL_SUCCESSOR_DELAY_MS"
+        for value in (0, 1000):
+            config = load_runtime_config({key: str(value)})
+            self.assertEqual(config.linux_visual_successor_delay_ms, value)
+        for value in (-1, 1001):
+            with self.assertRaises(ValidationError):
+                load_runtime_config({key: str(value)})
+
     def test_scheduler_resource_capacity_reserves_service_binding_headroom(self):
         with self.assertRaises(ValidationError):
             RuntimeConfig(

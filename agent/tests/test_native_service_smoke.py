@@ -19,9 +19,10 @@ import tempfile
 import unittest
 from uuid import uuid4
 
+from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 
-from noca_agent.clients import ServiceClients, ServiceError
+from noca_agent.clients import ServiceClients
 from noca_agent.config import load_settings
 import test_executor as fixtures
 
@@ -154,13 +155,17 @@ class NativeServiceSmokeTests(unittest.IsolatedAsyncioTestCase):
             await self.clients.browser("navigate", url=url)
             session = self.clients.browser_session_id
             element = await index(r"\[(\d+)\]<input id=name\b")
+            with self.assertRaisesRegex(ModelRetry, "state"):
+                await self.clients.browser("input", index=999999, text="unexpected")
             await self.clients.browser("input", index=element, text="browser-live-marker")
+            with self.assertRaisesRegex(ModelRetry, "clipboard"):
+                await self.clients.browser("copy_text", index=element)
             element = await index(r"\[(\d+)\]<select id=choice\b")
             options = await self.clients.browser("dropdown_options", index=element)
             self.assertIn("Beta", json.dumps(options))
-            # The main-ax service must reject malformed dropdown indexes explicitly.
-            with self.assertRaisesRegex(ServiceError, "service_http_422"):
-                await self.clients.browser("select_dropdown", index=element, option_index="bad-index")
+            for invalid in ("bad-index", "99"):
+                with self.assertRaisesRegex(ModelRetry, "dropdown_options"):
+                    await self.clients.browser("select_dropdown", index=element, option_index=invalid)
             self.assertEqual(self.clients.browser_session_id, session)
             await self.clients.browser("select_dropdown", index=element, option_index="1")
             button = await index(r"\[(\d+)\]<button")

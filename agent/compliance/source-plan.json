@@ -83,8 +83,8 @@
     {
       "kind": "ubuntu",
       "source_package": "expat",
-      "source_version": "2.6.1-2ubuntu0.9",
-      "source_reference": "https://launchpad.net/ubuntu/+source/expat/2.6.1-2ubuntu0.9",
+      "source_version": "2.6.1-2ubuntu0.10",
+      "source_reference": "https://launchpad.net/ubuntu/+source/expat/2.6.1-2ubuntu0.10",
       "source_sha256": "",
       "source_delivery": "not verified; source archives are not included in this notice collection"
     },
@@ -99,8 +99,8 @@
     {
       "kind": "ubuntu",
       "source_package": "krb5",
-      "source_version": "1.20.1-6ubuntu2.12",
-      "source_reference": "https://launchpad.net/ubuntu/+source/krb5/1.20.1-6ubuntu2.12",
+      "source_version": "1.20.1-6ubuntu2.13",
+      "source_reference": "https://launchpad.net/ubuntu/+source/krb5/1.20.1-6ubuntu2.13",
       "source_sha256": "",
       "source_delivery": "not verified; source archives are not included in this notice collection"
     },
@@ -139,8 +139,8 @@
     {
       "kind": "ubuntu",
       "source_package": "sqlite3",
-      "source_version": "3.45.1-1ubuntu2.12",
-      "source_reference": "https://launchpad.net/ubuntu/+source/sqlite3/3.45.1-1ubuntu2.12",
+      "source_version": "3.45.1-1ubuntu2.15",
+      "source_reference": "https://launchpad.net/ubuntu/+source/sqlite3/3.45.1-1ubuntu2.15",
       "source_sha256": "",
       "source_delivery": "not verified; source archives are not included in this notice collection"
     },
@@ -323,9 +323,9 @@
     {
       "kind": "python",
       "source_package": "dnspython",
-      "source_version": "2.9.1",
-      "source_reference": "https://files.pythonhosted.org/packages/91/21/7fcd6780f61e9756aafaea760560509bb4111375daa2e23c1be7a89f33f1/dnspython-2.9.1.tar.gz",
-      "source_sha256": "sha256:9a6d30e55f8dc63e6052597666112bff0586b95a2474a9deda03afbbf820d37a",
+      "source_version": "2.9.2",
+      "source_reference": "https://files.pythonhosted.org/packages/76/49/900383b471c645a3c397f47b3211d1fcecb3a540c98f683494cdf86b33de/dnspython-2.9.2.tar.gz",
+      "source_sha256": "sha256:8d4d39a513e649d634004ce4d39ade2352efcea472a0247535a5c2d18a9d7ba9",
       "source_delivery": "not verified; source archives are not included in this notice collection"
     },
     {

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/NVIDIA/NOCA/internal/localmcp"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestGenericMCPPolicyKeepsEachHostsResolvedAddress(t *testing.T) {
@@ -38,6 +39,34 @@ func TestStdioMCPRegistrySyncDoesNotRequireNetworkEndpoints(t *testing.T) {
 	}
 	if got, want := runtime.callStages(), []string{"policy read", "registry mkdir", "registry upload"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("%v != %v", got, want)
+	}
+}
+
+func TestMCPRegistrySyncRelaysMixedCaseLocalhost(t *testing.T) {
+	path := writeLocalMCPRegistry(t, "servers:\n  docs:\n    url: http://LocalHost:8080/mcp\n    execution_host: auto\n")
+	runtime := newLocalMCPSyncRuntime(t, "sbx_localhost", path)
+	runtime.policyOutput = policyCommandOutput("version: 1\nnetwork_policies: {}\n")
+	manager := &Manager{Runtime: runtime, LookupMCPHost: func(_ context.Context, host string) ([]netip.Addr, error) {
+		t.Errorf("unexpected DNS lookup for %q", host)
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}}
+	if err := manager.SyncLocalMCP(t.Context(), "sbx_localhost"); err != nil {
+		t.Fatal(err)
+	}
+	if len(runtime.policySetContents) != 0 {
+		t.Error("host relay should not require a sandbox network policy")
+	}
+	if len(runtime.uploadContents) != 1 {
+		t.Fatalf("registry uploads = %d, want 1", len(runtime.uploadContents))
+	}
+	var uploaded localmcp.Registry
+	if err := yaml.Unmarshal(runtime.uploadContents[0], &uploaded); err != nil {
+		t.Fatal(err)
+	}
+	server := uploaded.Servers["docs"]
+	want := localmcp.RelayRoute{Socket: localmcp.SandboxRelaySocket, Server: "docs"}
+	if server.URL != "" || server.Relay == nil || *server.Relay != want {
+		t.Fatalf("uploaded URL = %q, relay = %+v, want only %+v", server.URL, server.Relay, want)
 	}
 }
 

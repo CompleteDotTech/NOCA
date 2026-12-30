@@ -12,10 +12,18 @@ from models.schemas import (
     ScrollRequest,
     SelectDropdownOptionRequest,
 )
+from services.browser_controller import BrowserOpsResult
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/interaction", tags=["interaction"])
+
+
+def _indexed_action_response(result: BrowserOpsResult):
+    if result.error:
+        headers = {"X-NOCA-Browser-Rejection": result.rejection} if result.rejection else None
+        raise HTTPException(status_code=result.status_code, detail=result.error, headers=headers)
+    return {"result": result.output}
 
 
 @router.post("/click_element")
@@ -26,11 +34,7 @@ async def click_element(request: ElementRequest):
         if not browser_use:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        result = await browser_use.click_element(request.index)
-        if result.error:
-            raise HTTPException(status_code=result.status_code, detail=result.error)
-
-        return {"result": result.output}
+        return _indexed_action_response(await browser_use.click_element(request.index))
 
     except HTTPException:
         raise
@@ -49,11 +53,7 @@ async def input_text(request: InputTextRequest):
         if not browser_use:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        result = await browser_use.input_text(request.index, request.text)
-        if result.error:
-            raise HTTPException(status_code=result.status_code, detail=result.error)
-
-        return {"result": result.output}
+        return _indexed_action_response(await browser_use.input_text(request.index, request.text))
 
     except HTTPException:
         raise
@@ -117,10 +117,7 @@ async def select_dropdown_option(request: SelectDropdownOptionRequest):
         result = await browser_use.select_dropdown_option(
             request.index, request.option_index
         )
-        if result.error:
-            raise HTTPException(status_code=result.status_code, detail=result.error)
-
-        return {"result": result.output}
+        return _indexed_action_response(result)
 
     except HTTPException:
         raise
@@ -139,11 +136,7 @@ async def copy_element_text(request: ElementRequest):
         if not browser_use:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        result = await browser_use.copy_element_text(request.index)
-        if result.error:
-            raise HTTPException(status_code=result.status_code, detail=result.error)
-
-        return {"result": result.output}
+        return _indexed_action_response(await browser_use.copy_element_text(request.index))
 
     except HTTPException:
         raise
@@ -162,11 +155,7 @@ async def paste_text(request: ElementRequest):
         if not browser_use:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        result = await browser_use.paste_text(request.index)
-        if result.error:
-            raise HTTPException(status_code=result.status_code, detail=result.error)
-
-        return {"result": result.output}
+        return _indexed_action_response(await browser_use.paste_text(request.index))
 
     except HTTPException:
         raise

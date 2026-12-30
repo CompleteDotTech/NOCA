@@ -34,17 +34,6 @@ async def get_operation_status(operation_id: str):
                 status_code=404, detail=f"Operation {operation_id} not found"
             )
 
-        # Convert result to TerminalResponse if available
-        result = None
-        if operation.result:
-            result = TerminalResponse(
-                success=operation.result.success,
-                output=operation.result.output,
-                error=operation.result.error,
-                return_code=operation.result.return_code,
-                working_directory=operation.result.working_directory,
-            )
-
         return OperationStatusResponse(
             operation_id=operation.operation_id,
             command=operation.command,
@@ -52,7 +41,7 @@ async def get_operation_status(operation_id: str):
             started_at=operation.started_at,
             completed_at=operation.completed_at,
             timeout=operation.timeout,
-            result=result,
+            result=operation.result,
             working_directory=operation.working_directory,
             elapsed_time=time.time() - operation.started_at,
         )
@@ -136,6 +125,8 @@ async def get_output():
         return TerminalResponse(
             success=True,
             output=terminal_service._last_output,
+            output_truncated=terminal_service._last_output_tail is not None,
+            output_tail=terminal_service._last_output_tail,
             working_directory=terminal_service.get_working_directory(),
         )
 

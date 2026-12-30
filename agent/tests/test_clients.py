@@ -26,12 +26,13 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.response = {"status": "success"}
         self.status = 200
+        self.headers = {}
 
         def handler(request):
             self.requests.append(request)
             if request.url.path == "/session/initiate":
                 return httpx2.Response(200, json={"session_id": "session-1"})
-            return httpx2.Response(self.status, json=self.response)
+            return httpx2.Response(self.status, json=self.response, headers=self.headers)
 
         self.clients = ServiceClients(self.settings, transport=httpx2.MockTransport(handler))
         self.addAsyncCleanup(self.clients.aclose)
@@ -92,6 +93,63 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("private", str(caught.exception))
                 self.assertEqual(len(self.requests), before + 1)
                 self.assertEqual(self.clients.browser_session_id, "session-1")
+
+    async def test_browser_corrections_are_sanitized_and_never_replayed(self):
+        await self.clients.browser("init")
+        self.response = {"detail": "private provider diagnostic"}
+        for command, kwargs, status, reason, hint in [
+            ("click", {}, 404, "element_not_found", "state"),
+            ("input", {"text": "private input"}, 404, "element_not_found", "state"),
+            ("select_dropdown", {"option_index": "1"}, 404, "element_not_found", "state"),
+            ("copy_text", {}, 404, "element_not_found", "state"),
+            ("paste", {}, 404, "element_not_found", "state"),
+            ("copy_text", {}, 422, "no_copyable_text", "clipboard"),
+            ("select_dropdown", {"option_index": "Ave"}, 422, "invalid_option_index", "dropdown_options"),
+        ]:
+            with self.subTest(command=command, reason=reason):
+                self.headers = {"x-noca-browser-rejection": reason}
+                self.status = status
+                before = len(self.requests)
+                with self.assertRaisesRegex(ModelRetry, hint) as caught:
+                    await self.clients.browser(command, index=3, **kwargs)
+                self.assertNotIn("private", str(caught.exception))
+                self.assertEqual(len(self.requests), before + 1)
+                self.assertEqual(self.clients.browser_session_id, "session-1")
+
+    async def test_browser_rejection_requires_matching_service_route_status_and_reason(self):
+        await self.clients.browser("init")
+        for service, route, status, reason, mutating in [
+            ("browser", "/interaction/input_text", 404, None, True),
+            ("browser", "/interaction/input_text", 404, "unknown", True),
+            ("browser", "/interaction/input_text", 422, "element_not_found", True),
+            ("browser", "/interaction/select_dropdown_option", 422, "no_copyable_text", True),
+            ("browser", "/interaction/copy_element_text", 422, "invalid_option_index", True),
+            ("browser", "/interaction/paste_text", 500, "element_not_found", True),
+            ("browser", "/interaction/get_dropdown_options", 404, "element_not_found", False),
+            ("browser", "/navigation/go_to_url", 404, "element_not_found", True),
+            ("terminal", "/interaction/input_text", 404, "element_not_found", True),
+        ]:
+            with self.subTest(service=service, route=route, status=status, reason=reason):
+                self.status = status
+                self.headers = {"X-NOCA-Browser-Rejection": reason} if reason else {}
+                self.response = {"detail": "Session not found"}
+                with self.assertRaises(ServiceError) as caught:
+                    await self.clients.request(service, "POST", route, mutating=mutating)
+                self.assertEqual((caught.exception.code, caught.exception.uncertain),
+                                 (f"service_http_{status}", mutating))
+
+    async def test_browser_rejection_marker_cannot_mask_failed_session_start(self):
+        def handler(request):
+            self.requests.append(request)
+            return httpx2.Response(404, headers={"X-NOCA-Browser-Rejection": "element_not_found"},
+                                   json={"detail": "Session not found"})
+
+        async with ServiceClients(self.settings, transport=httpx2.MockTransport(handler)) as clients:
+            with self.assertRaises(ServiceError) as caught:
+                await clients.browser("input", index=4, text="hello")
+            self.assertTrue(caught.exception.uncertain)
+            self.assertIsNone(clients.browser_session_id)
+            self.assertEqual([r.url.path for r in self.requests], ["/session/initiate"])
 
     async def test_terminal_retains_exit_code_operation_and_cwd(self):
         self.response = {
@@ -170,6 +228,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 point=Point(space="capture_px", x=1, y=2)))]}, True),
             ("browser", "state", {}, False),
             ("browser", "navigate", {"url": "https://example.com"}, True),
+            ("browser", "input", {"index": 1, "text": "hello"}, True),
             ("browser", "cleanup", {}, True),
             ("terminal", "read_file", {"path": "/tmp/file"}, False),
             ("terminal", "run", {"shell_command": "submit"}, True),

@@ -14,7 +14,7 @@ The terminal controller owns one persistent shell, one output-reader thread, and
 | Persistent shell | Bash or PowerShell child process reused until exit, timeout, or explicit replacement |
 | Command coroutine / task | Work scheduled in the web process's async event loop; cancelling it does not automatically terminate the native command |
 | Command lock | Serializes command submission and output collection for the shared shell |
-| Reader thread / queue | A background thread reads shell output lines into a thread-safe queue consumed by the command coroutine |
+| Reader thread | Reads the shell's output directly into the current command's bounded buffer |
 | Completion marker | A unique delimiter emitted after the command with its exit status; Bash also reports the directory |
 | Tracked directory | Shared service metadata used to resolve paths and prepare the shell before its next command |
 | Operation record | UUID-indexed command metadata, status, timestamps, and result; survives task completion until record cleanup |
@@ -25,7 +25,7 @@ The terminal controller owns one persistent shell, one output-reader thread, and
 | --- | --- | --- |
 | HTTPS admission | Verify service-wide bearer token and validate the route request | Authenticated operation parameters |
 | Command service | Serialize commands, prepare directory, manage shell replacement, and parse completion | One command lock and persistent shell |
-| Output reader | Read combined stdout/stderr lines in a daemon thread | Queue associated with the current shell |
+| Output reader | Read combined stdout/stderr in bounded chunks in a daemon thread | One reader per shell and one output buffer per command |
 | Async operation registry | Schedule command tasks and expose polling/cancellation | UUID records, task mappings, timestamps, and results |
 | File service | Perform text read/write and metadata predicates without shell interpolation | Uses shared tracked working directory and OS permissions |
 | Lifespan/cleanup | Initialize service and periodically remove completed operation records | Cleanup task and service singleton |
@@ -38,10 +38,9 @@ The source runner initializes logging, reads configuration, and starts the Uvico
 `TERMINAL_USE_RELOAD=false` disables it. Hidden-console mode disables reload.
 On Windows this entrypoint selects the Proactor event-loop policy.
 
-The packaged launcher initializes multiprocessing support and passes the application directly to Uvicorn. It starts a single server
-process at fixed `0.0.0.0:8002`. `TERMINAL_HOST` and `TERMINAL_PORT` affect the
-source runner; the executable launcher does not consume them. Both entrypoints
-require server certificate/key files and expose HTTPS.
+The packaged launcher initializes multiprocessing support and passes the application directly to a single Uvicorn process.
+Both entrypoints honor `TERMINAL_HOST` and `TERMINAL_PORT`, default to
+`0.0.0.0:8002`, and require a server certificate and key for HTTPS.
 
 Application startup:
 
@@ -60,8 +59,8 @@ flowchart TD
     Service --> Lock[Async command lock]
     Lock --> Shell[Persistent Bash or PowerShell]
     Shell --> Reader[Daemon reader thread]
-    Reader --> Queue[Thread-safe line queue]
-    Queue --> Service
+    Reader --> Output[Bounded command output]
+    Output --> Service
     File --> Files[Python filesystem calls]
     Operation --> Records[Operation records and tasks]
     Records --> Service
@@ -88,17 +87,17 @@ OS identity.
 | Service field | Owner and lifetime |
 | --- | --- |
 | `_process` | Persistent shell, replaced after exit or timeout. |
-| `_reader_thread`, `_output_queue` | Reader and queue associated with one shell; replacement gets a fresh queue. |
+| `_reader_thread` | Reads from one shell and feeds the current command's output buffer. |
 | `_command_lock` | Serializes `run_command()`, including background operations. |
 | `_working_directory`, `_shell_directory_stale` | Shared tracked directory and pending shell-directory adjustment. |
-| `_last_output` | Last normally assembled command output, not a live/per-operation stream. |
+| `_last_output`, `_last_output_tail` | Last normally assembled command output and its optional ending. A non-null tail indicates truncation. |
 | `_active_operations` | UUID-to-operation records, including finished records awaiting cleanup. |
 | `_background_tasks` | UUID-to-asyncio-task mapping for async execution/cancellation. |
 | `_operation_count` | Activity counter, not an admission limit. |
 
 `AsyncOperation` records command text, creation-time directory, timeout, status,
-timestamps, and result. Its captured directory is metadata: the execution task
-calls `run_command(command, timeout)` without restoring that captured directory.
+timestamps, and result. The service tracks submission internally to handle
+cancellation. It runs the command without restoring the captured directory.
 
 ## Command execution and directory handling
 
@@ -112,22 +111,28 @@ sequenceDiagram
     participant Route as Command route
     participant Service as TerminalService
     participant Shell
-    participant Reader as Reader thread and queue
+    participant Reader as Reader thread
     Client->>Route: CommandRequest
     Route->>Service: run_command(command, timeout, directory)
     Service->>Service: Lock; ensure shell; resolve directory
     Service->>Shell: Command plus unique completion marker
-    Shell->>Reader: Combined stdout/stderr lines
     loop Until marker, shell exit, or timeout
-        Service->>Reader: Consume queued output
+        Shell->>Reader: Combined stdout/stderr
+        Reader->>Reader: Retain beginning and end, scan for marker
     end
-    Service->>Service: Store output and release lock
+    alt Command completed or shell exited
+        Reader-->>Service: Signal completion
+        Service->>Service: Store output
+    else Timeout
+        Service->>Service: Close shell and discard partial output
+    end
+    Service->>Service: Release lock
     Service-->>Route: TerminalResponse
     Route-->>Client: Command outcome
 ```
 
-`_ensure_session()` detects shell exit, closes pipes, replaces the output queue,
-and starts a shell. If the tracked directory was removed, initialization falls
+`_ensure_session()` detects shell or reader exit, closes the pipes, and starts a new
+shell and reader. If the tracked directory was removed, initialization falls
 back to the user's home directory. A new shell loses shell-local variables and
 functions; target files remain.
 
@@ -171,24 +176,19 @@ Unlike Bash, the marker does not report the working directory.
 
 ### Output assembly and concurrency
 
-Output ownership follows the shell instance:
+1. The reader thread reads up to 64 KiB at a time from combined stdout and stderr. It feeds each chunk directly into the current command's `_CommandOutput` buffer.
+2. The reader scans until the marker, shell exit, or timeout. A marker can cross read boundaries or share an unterminated final line.
+3. Up to 1 MiB of normalized UTF-8 text fits in `output` with `output_tail` set to null. For longer results, `output` contains the beginning and `output_tail` contains up to 4,096 bytes from the end. Both parts preserve complete characters and together fit within 1 MiB.
 
-1. The reader thread captures that process and its queue, then reads stdout lines, strips line endings, and queues them.
-2. The command path clears stale queued output before submission and consumes until its own marker, process exit, or timeout.
-3. If the marker shares the final output line, preceding text is preserved. Collected lines are joined with `\n` for the response.
+Large input writes run off the event loop so the reader can drain output during submission. The command coroutine awaits completion without polling for chunks.
 
-Replacing a shell also replaces its queue, so its old reader does not begin writing into a new shell's queue.
-
-A normal result records `_last_output` and returns `success`, `output`, `error`,
-`return_code`, and `working_directory`. Status zero makes `success=true`.
+The command result, nested async `result`, and `/operation/output` report
+`output_truncated=true` when the controller omitted the middle. Truncation
+preserves the command's exit status and Bash directory updates. Status zero makes `success=true`.
 Shell exit before the marker can supply a process return code. There is no
 separate stderr channel, PTY protocol, or byte-preserving command-output stream.
 
-Concurrency has additional implementation limits:
-
-- The queue and collected output list have no explicit size ceiling.
-- Queue polling can block the event loop for 0.1 seconds at a time.
-- Pipe writes, shell closing, and file I/O are synchronous even when called through an async route.
+The 1 MiB limit applies to each command. The total size of retained async records has no fixed limit.
 
 ## Async operation lifecycle
 
@@ -204,13 +204,15 @@ The submit response uses `started`; tracked statuses are `pending`, `running`,
 `completed`, `failed`, and `cancelled`. Polling returns command text and the nested
 result. Listing includes completed records still retained. Polling computes
 `elapsed_time` as current wall time minus `started_at`, even after completion.
-For completed duration, subtract the stored timestamps.
+For completed commands, subtract the stored timestamps. For a cancelled
+operation, `completed_at` records cancellation and the shell may still be busy.
 
-`cancel_operation()` requests `task.cancel()` and immediately stores a cancelled
-result. It does not call `_close_session()` or signal the shell command.
-Cancellation can release the coroutine's lock while native execution continues;
-its later output can overlap the next request's protocol. A cancelled record is
-not evidence that the shell is ready for dependent work.
+`cancel_operation()` immediately records `cancelled`. If the task is waiting
+for the command lock, cancellation prevents submission. Once submission has
+started, the service holds the lock and drains output until completion, shell
+exit, or the original timeout. The cancelled result stays in the record and
+the command's output never replaces `/operation/output`. Normal completion
+preserves shell state, including any changes the command made.
 
 ## Timeouts and shutdown
 
@@ -219,12 +221,14 @@ not evidence that the shell is ready for dependent work.
 | Command timeout omitted | `CommandRequest` defaults to 300 seconds. |
 | Null or zero timeout reaches the service | `timeout or 30` selects 30 seconds. |
 | Waiting for the command lock | Execution timer has not started; no separate queue-wait deadline. |
-| Execution timeout | Closes shell and replaces queue; later command starts another shell. |
-| Task cancellation | Writes cancelled result without explicitly terminating native execution. |
+| Execution timeout | Closes the shell and discards partial output. A later command starts another shell. |
+| Task cancellation | Prevents queued commands from starting. A dispatched command can still run and affect the target. |
 | Client disconnect/HTTP timeout | No service-specific disconnect monitor or guaranteed command cancellation. |
 | `/operation/cleanup` | Deletes records with completion timestamps; does not reset the shell. |
 
-The execution timer starts after directory preparation and command submission. Shell closing then:
+The execution timer includes command submission and the wait for completion. It excludes waiting for the lock and preparing the shell and directory.
+
+On timeout the controller takes these steps to close the shell.
 
 1. Requests shell termination and waits up to two seconds.
 2. Kills and waits if necessary.
@@ -234,7 +238,7 @@ This cleanup can extend response time beyond the execution timeout. It does not 
 
 Periodic cleanup sleeps for `operation_cleanup_interval` and removes records
 older than that interval after completion. It does not cap active record count.
-The runtime uses fixed platform shell selection, per-request timeout values, and an uncapped active-operation registry. Apply client-side concurrency limits when controlling queue growth.
+The runtime uses fixed platform shell selection and per-request timeout values. Limit concurrent submissions at the client to control the number of waiting tasks.
 
 The lifespan cancels/awaits periodic cleanup and requests cancellation of command
 tasks. It does not explicitly close the shell or await every command task.
@@ -250,15 +254,12 @@ commands, and directory setters are not one serialized transaction.
 
 | Operation | Implementation consequence |
 | --- | --- |
-| Read | Preserve newline sequences |
+| Read | Preserve newline sequences. Limit both the file and the UTF-8 representation of its decoded text to 1 MiB |
 | Write | Encode before opening, preventing invalid encoding from truncating the destination; then replace contents without creating parents or using atomic rename |
 | Exists / is-directory | Return `True`/`False` as strings |
 | Encoding selection | Request default is UTF-8; null selects the configured service encoding |
 
-Expected filesystem errors return HTTP success with `success: false`, an error message, and `return_code: 1`. Unexpected route errors can become HTTP
-errors instead. The async-command route's broad exception handler also wraps
-its own invalid-directory HTTP exception as 500; route error handling is not
-uniform across the service.
+An oversized read returns HTTP 413 with an error in `detail` and no file content. Other read failures return HTTP 404. Write failures return HTTP 400. Path predicates can return HTTP 200 with `success: false` and `return_code: 1`. The async-command route's broad exception handler also wraps its own invalid-directory HTTP exception as 500.
 
 ## Diagnostics and response interpretation
 
@@ -268,8 +269,8 @@ uniform across the service.
 | --- | --- |
 | HTTP 200 with `success: false` | The handler returned a command/file failure; inspect `error` and `return_code` |
 | Async `status: "running"` | The task has started and may still be waiting for the shell lock |
-| Async `status: "cancelled"` | Python task cancellation was requested; native command termination is not established |
+| Async `status: "cancelled"` | A command that reached the shell may still be running. Check target effects before retrying. |
 | Shell replaced after timeout or exit | Shell-local variables/functions are lost; tracked directory and target files need separate inspection |
 | No record for a known operation | The record may have been cleaned or the controller restarted; missing metadata does not prove no target effect |
 
-After failures, inspect both the current operation and the shell's readiness for the next command. Timeout replacement, task cancellation, output queue ownership, and shared working-directory changes have different consequences for subsequent work.
+After failures, inspect both the current operation and the shell's readiness for the next command. Timeout replacement, task cancellation, and shared working-directory changes have different consequences for subsequent work.

@@ -154,6 +154,14 @@ package installer additionally requires a trusted signed manifest.
 
 Controller-only releases use `services-v<version>`; CLI releases use `v<version>`. The release workflow builds all required targets and only signs after its required build dependencies succeed. `scripts/controller_release.py` requires exactly the four controller archives before signing. It writes one Ed25519-signed `.manifest.json` per archive and `controller-checksums.txt`.
 
+Each native release build generates an SPDX 2.3 runtime SBOM for its archive.
+It checks the packed executables against the build output and maps bundled files
+to installed package records. The publish job checks each SBOM against its
+signed archive and uploads the four SPDX files with `controller-sboms.json`.
+The index records their SHA-256 hashes and identifies Python modules and native
+files whose package owners need review. Review statically linked components
+against the upstream build evidence when the embedded wheel SBOMs lack coverage.
+
 `SERVICE_PACKAGE_SIGNING_KEY` must match the checked-in `security/service-package-signing-public.pub`. A missing or mismatched key stops publication. The CLI verifies archive identity and signed manifest before deployment. A manual CI artifact without a trusted manifest cannot be installed through the Go CLI's signed-package workflow. It can be inspected and run directly for native qualification with explicit TLS and authentication configuration.
 
 Explicit CLI version lookup tries `services-v<version>` and falls back to `v<version>` only for HTTP 404. Latest lookup requires the platform archive and its manifest. Package availability is distinct from source OS support; the release matrix does not publish a macOS Intel controller archive.

@@ -61,6 +61,7 @@ class RuntimeConfig(StrictModel):
     semantic_depth_max: Annotated[int, Field(ge=1, le=100)] = 100
     progressive_page_nodes_max: Annotated[int, Field(ge=1, le=200)] = 200
     visual_state_ttl_ms: PositiveInt = 30_000
+    linux_visual_successor_delay_ms: Annotated[int, Field(ge=0, le=1_000)] = 350
     visual_states_global: PositiveInt = 64
     visual_bytes_max: PositiveInt = 268_435_456
     inline_image_bytes_max: Annotated[

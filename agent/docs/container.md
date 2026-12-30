@@ -209,6 +209,7 @@ in its layers:
 docker run --rm --init --read-only --tmpfs /tmp \
   -e NOCA_TEST_INSTALLED=1 \
   --mount type=bind,src="$PWD/tests",dst=/verification/tests,readonly \
+  --mount type=bind,src="$PWD/examples/models",dst=/verification/examples/models,readonly \
   --entrypoint python noca-agent:dev \
   -I -B -m unittest discover -s /verification/tests -v
 ```

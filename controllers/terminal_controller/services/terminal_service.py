@@ -4,9 +4,10 @@ Terminal service for handling terminal operations.
 
 import asyncio
 import base64
+import codecs
+import io
 import logging
 import os
-import queue
 import shlex
 import subprocess
 import sys
@@ -16,12 +17,149 @@ import uuid
 from pathlib import Path
 from typing import Dict, Optional, Union
 
-from models.schemas import TerminalResponse
+from models.schemas import OUTPUT_LIMIT, TAIL_LIMIT, TerminalResponse, utf8_size
 from service_child_env import host_child_environment
 
 logger = logging.getLogger(__name__)
 
 PathLike = Union[str, Path]
+READ_BYTES = 64 * 1024
+
+
+class _CommandOutput:
+    """Scan pipe reads for completion and keep both ends of oversized output."""
+
+    def __init__(self, marker: str):
+        self.marker = marker.encode("ascii")
+        self.pending = b""
+        self.data = bytearray()
+        self.tail = None
+        self.trailing_cr = False
+        self.decoder = None
+
+    def _append(self, chunk: bytes, *, final: bool = False) -> None:
+        # A command may emit arbitrary bytes. Count replacement characters in
+        # the output budget and carry incomplete UTF-8 sequences across reads.
+        if self.decoder is None and not chunk.isascii():
+            self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        if self.decoder is not None:
+            chunk = self.decoder.decode(chunk, final=final).encode("utf-8")
+        if not chunk:
+            return
+        if self.trailing_cr and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        self.trailing_cr = chunk.endswith(b"\r")
+        if b"\r" in chunk:
+            chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if self.tail is None:
+            # One extra byte may be a terminal newline, stripped at completion.
+            room = OUTPUT_LIMIT + 1 - len(self.data)
+            self.data.extend(chunk[:room])
+            if len(chunk) <= room:
+                return
+            self.tail = self.data[-(TAIL_LIMIT + 1):]
+            chunk = chunk[room:]
+        self.tail.extend(chunk[-(TAIL_LIMIT + 1):])
+        del self.tail[:-(TAIL_LIMIT + 1)]
+
+    def feed(self, chunk: bytes) -> Optional[tuple[int, str]]:
+        data = self.pending + chunk
+        self.pending = b""
+        offset = 0
+        while (start := data.find(self.marker, offset)) >= 0:
+            offset = start + len(self.marker)
+            newline = data.find(b"\n", offset)
+            if newline < 0:
+                if len(data) - offset > READ_BYTES:
+                    raise ValueError("Terminal completion line exceeds the size limit")
+                self._append(data[:start])
+                self.pending = data[start:]
+                return None
+            code, _, directory = data[offset:newline].removesuffix(b"\r").partition(b" ")
+            try:
+                return_code = int(code)
+            except ValueError:
+                # A shell trace (set -x or set -v) can echo the marker command
+                # before the actual status. Keep the trace as regular output.
+                continue
+            self._append(data[:start])
+            return return_code, directory.decode("utf-8")
+
+        # The marker may start anywhere, even on an unterminated line.
+        keep = len(self.marker) - 1
+        self._append(data[:-keep])
+        self.pending = data[-keep:]
+        return None
+
+    def finish(self) -> tuple[str, Optional[str]]:
+        self._append(self.pending, final=True)  # Flush incomplete UTF-8 even after a marker.
+        end = self.tail if self.tail is not None else self.data
+        if end.endswith(b"\n"):
+            end.pop()
+        if self.tail is None and len(self.data) <= OUTPUT_LIMIT:
+            return self.data.decode("utf-8"), None
+
+        # Save final diagnostics without joining two non-contiguous fragments.
+        start = len(end) - min(TAIL_LIMIT, OUTPUT_LIMIT // 2)
+        while start < len(end) and end[start] & 0xC0 == 0x80:
+            start += 1
+        tail = end[start:].decode("utf-8")
+        del self.data[OUTPUT_LIMIT - (len(end) - start):]
+        # A non-final decode leaves an incomplete last character out of the prefix.
+        return codecs.utf_8_decode(self.data, "strict", False)[0], tail
+
+
+class _OutputReader(threading.Thread):
+    """Drain one shell continuously. Notify the event loop once per command."""
+
+    def __init__(self, process):
+        super().__init__(daemon=True)
+        self.process = process
+        self.lock = threading.Lock()
+        self.active = None
+        self.closed = False
+
+    def begin(self, marker):
+        output = _CommandOutput(marker)
+        done = asyncio.get_running_loop().create_future()
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("Terminal reader has stopped")
+            self.active = (output, done)
+        return output, done
+
+    def _complete(self, result=None, *, closed=False, error=None):
+        with self.lock:
+            self.closed = closed
+            active, self.active = self.active, None
+        if active is None:
+            return
+        _, done = active
+
+        def notify():
+            if not done.done():
+                if error is None:
+                    done.set_result(result)
+                else:
+                    done.set_exception(error)
+
+        done.get_loop().call_soon_threadsafe(notify)
+
+    def run(self):
+        try:
+            # Popen uses bufsize=0. A raw read returns available bytes without
+            # waiting to fill the block or waiting for a line terminator.
+            while chunk := self.process.stdout.buffer.read(READ_BYTES):
+                with self.lock:
+                    active = self.active
+                if active is not None:
+                    result = active[0].feed(chunk)
+                    if result is not None:
+                        del active  # Do not pin the completed buffer during the next read.
+                        self._complete(result)
+            self._complete((self.process.wait(), ""), closed=True)
+        except Exception as exc:
+            self._complete(closed=True, error=exc)
 
 
 class AsyncOperation:
@@ -37,6 +175,7 @@ class AsyncOperation:
         self.operation_id = operation_id
         self.command = command
         self.status = "pending"
+        self.submitted = False
         self.started_at = time.time()
         self.completed_at = None
         self.timeout = timeout
@@ -50,6 +189,7 @@ class TerminalService:
     def __init__(self):
         self.encoding = "utf-8"
         self._last_output = ""
+        self._last_output_tail = None
         self._working_directory = os.getcwd()
         # set_working_directory records a directory; the shell moves there before its next command.
         self._shell_directory_stale = False
@@ -57,7 +197,6 @@ class TerminalService:
         self._active_operations: Dict[str, AsyncOperation] = {}
         self._background_tasks: Dict[str, asyncio.Task] = {}
         self._process = None
-        self._output_queue = queue.Queue()
         self._command_lock = asyncio.Lock()
         self._reader_thread = None
         self._initialize_session()
@@ -118,38 +257,18 @@ class TerminalService:
                 logger.info("Initialized bash session for Unix/Linux/Mac")
 
             # Start output reader thread for non-blocking reads
-            self._start_output_reader()
+            self._reader_thread = _OutputReader(self._process)
+            self._reader_thread.start()
 
         except Exception as e:
             logger.error(f"Failed to initialize terminal session: {e}")
             raise
 
-    def _start_output_reader(self):
-        """Start a background thread to read output from the process."""
-
-        process, output_queue = self._process, self._output_queue
-
-        def read_output():
-            try:
-                while process:
-                    line = process.stdout.readline()
-                    if line:
-                        output_queue.put(line.rstrip("\n\r"))
-                    else:
-                        break
-            except Exception as e:
-                logger.error(f"Error in output reader thread: {e}")
-                output_queue.put(f"ERROR: {e}")
-
-        self._reader_thread = threading.Thread(target=read_output, daemon=True)
-        self._reader_thread.start()
-
     def _ensure_session(self):
         """Ensure the terminal session is alive."""
-        if not self._process or self._process.poll() is not None:
+        if not self._process or self._process.poll() is not None or not self._reader_thread.is_alive():
             logger.warning("Terminal session died, reinitializing...")
             self._close_session()
-            self._output_queue = queue.Queue()
             self._initialize_session()
 
     async def read_file(
@@ -159,10 +278,26 @@ class TerminalService:
         try:
             self._operation_count += 1
 
-            with self._resolve_filesystem_path(path).open(
-                "r", encoding=encoding or self.encoding, newline=""
-            ) as stream:
-                content = stream.read()
+            with self._resolve_filesystem_path(path).open("rb") as stream:
+                raw = stream.read(OUTPUT_LIMIT + 1)
+            # UTF-8 (the default) needs no transcoding or second size check.
+            encoding = encoding or self.encoding
+            if len(raw) > OUTPUT_LIMIT:
+                content = None
+            elif encoding == "utf-8":
+                content = raw.decode("utf-8")
+            else:
+                # Preserve text-mode BOM checks, locale handling and newline sequences.
+                with io.TextIOWrapper(io.BytesIO(raw), encoding=encoding, newline="") as text:
+                    content = text.read()
+                if utf8_size(content) > OUTPUT_LIMIT:
+                    content = None
+            if content is None:
+                return TerminalResponse(
+                    success=False, output_truncated=True,
+                    error=f"File exceeds the {OUTPUT_LIMIT}-byte read limit",
+                    working_directory=self._working_directory, return_code=1,
+                )
             return TerminalResponse(
                 success=True, output=content,
                 working_directory=self._working_directory, return_code=0,
@@ -244,12 +379,13 @@ class TerminalService:
         cmd: str,
         timeout: Optional[float] = None,
         working_directory: Optional[str] = None,
+        *, operation: Optional[AsyncOperation] = None,
     ) -> TerminalResponse:
         """Serialize access to the persistent shell and its output markers."""
         async with self._command_lock:
-            return await self._run_command(cmd, timeout, working_directory)
+            return await self._run_command(cmd, timeout, working_directory, operation)
 
-    async def _run_command(self, cmd, timeout=None, working_directory=None):
+    async def _run_command(self, cmd, timeout=None, working_directory=None, operation=None):
         try:
             self._operation_count += 1
             self._ensure_session()
@@ -295,13 +431,6 @@ class TerminalService:
                 f"Running command: {cmd} in directory: {self._working_directory}"
             )
 
-            # Clear the output queue
-            while not self._output_queue.empty():
-                try:
-                    self._output_queue.get_nowait()
-                except queue.Empty:
-                    break
-
             # Add command termination marker
             marker = f"___COMMAND_DONE_{uuid.uuid4().hex}___"
 
@@ -326,66 +455,49 @@ class TerminalService:
                 # The marker also reports the shell's directory, which commands may change with cd.
                 marker_cmd = f"printf '%s%s %s\\n' '{marker}' $? \"$PWD\""
 
-            # Execute command with marker
-            self._process.stdin.write(f"{cmd}\n{marker_cmd}\n")
-            self._process.stdin.flush()
+            # Register the reader before submission. It drains stdout even while
+            # the shell is still accepting a large script on stdin.
+            script = f"{cmd}\n{marker_cmd}\n"
+            effective_timeout = timeout or 30
+            if operation is not None:
+                operation.submitted = True
+            try:
+                async with asyncio.timeout(effective_timeout):
+                    output, done = self._reader_thread.begin(marker)
+                    stdin = self._process.stdin
+                    if len(script) > 1024:
+                        await asyncio.to_thread(stdin.write, script)
+                    else:
+                        stdin.write(script)
+                    stdin.flush()
+                    return_code, shell_directory = await done
+            except TimeoutError:
+                await asyncio.to_thread(self._close_session)
+                return TerminalResponse(
+                    success=False,
+                    error=f"Command timed out after {effective_timeout} seconds",
+                    working_directory=self._working_directory,
+                    return_code=1,
+                )
+            except (asyncio.CancelledError, Exception):
+                # If the caller disappears or the pipe fails mid-command, its
+                # unread output must never be assigned to a subsequent command.
+                await asyncio.to_thread(self._close_session)
+                raise
 
-            # Read output until marker with timeout
-            output_lines = []
-            start_time = time.monotonic()
-            marker_found = False
-            return_code = None
-            effective_timeout = timeout or 30  # Default 30 second timeout
-
-            while not marker_found:
-                if (time.monotonic() - start_time) > effective_timeout:
-                    # A timed-out shell can still emit output and its marker.
-                    # Discard the session so these cannot enter the next result.
-                    self._close_session()
-                    self._output_queue = queue.Queue()
-                    return TerminalResponse(
-                        success=False,
-                        error=f"Command timed out after {effective_timeout} seconds",
-                        working_directory=self._working_directory,
-                        return_code=1,
-                    )
-
-                try:
-                    # Non-blocking read from queue
-                    line = self._output_queue.get(timeout=0.1)
-                    # Commands need not end their output with a newline. The
-                    # marker may therefore share the final output line.
-                    prefix, separator, status = line.partition(marker)
-                    if separator:
-                        status, _, shell_directory = status.partition(" ")
-                        try:
-                            return_code = int(status)
-                        except ValueError:
-                            pass
-                        else:
-                            if shell_directory:
-                                self._working_directory = shell_directory
-                            if prefix:
-                                output_lines.append(prefix)
-                            marker_found = True
-                            break
-                    output_lines.append(line)
-                except queue.Empty:
-                    if self._process.poll() is not None and not self._reader_thread.is_alive():
-                        return_code = self._process.returncode
-                        break
-                    await asyncio.sleep(0.1)
-                    continue
-                except Exception as e:
-                    logger.error(f"Error reading output: {e}")
-                    break
-
-            output_str = "\n".join(output_lines)
+            if shell_directory:
+                self._working_directory = shell_directory
+            if operation is not None and operation.status == "cancelled":
+                return operation.result
+            output_str, tail = output.finish()
             self._last_output = output_str
+            self._last_output_tail = tail
 
             return TerminalResponse(
                 success=return_code == 0,
                 output=output_str,
+                output_truncated=tail is not None,
+                output_tail=tail,
                 error=None if return_code == 0 else f"Command exited with status {return_code}",
                 return_code=return_code,
                 working_directory=self._working_directory,
@@ -424,7 +536,9 @@ class TerminalService:
         """Run command asynchronously and update operation status."""
         try:
             operation.status = "running"
-            result = await self.run_command(operation.command, operation.timeout)
+            result = await self.run_command(operation.command, operation.timeout, operation=operation)
+            if operation.status == "cancelled":
+                return
             operation.result = result
             operation.status = "completed" if result.success else "failed"
         except Exception as e:
@@ -436,7 +550,8 @@ class TerminalService:
             )
             operation.status = "failed"
         finally:
-            operation.completed_at = time.time()
+            if operation.completed_at is None:
+                operation.completed_at = time.time()
             # Remove from background tasks
             if operation.operation_id in self._background_tasks:
                 del self._background_tasks[operation.operation_id]
@@ -451,23 +566,23 @@ class TerminalService:
 
     def cancel_operation(self, operation_id: str) -> bool:
         """Cancel an async operation."""
-        if operation_id in self._background_tasks:
-            task = self._background_tasks[operation_id]
+        task = self._background_tasks.get(operation_id)
+        operation = self._active_operations.get(operation_id)
+        if task is None or operation is None or operation.completed_at is not None:
+            return False
+
+        # A submitted command still owns the shell through its marker or timeout.
+        # Keep draining it under the command lock even after the caller cancels.
+        if not operation.submitted:
             task.cancel()
-
-            if operation_id in self._active_operations:
-                operation = self._active_operations[operation_id]
-                operation.status = "cancelled"
-                operation.completed_at = time.time()
-                operation.result = TerminalResponse(
-                    success=False,
-                    error="Operation cancelled",
-                    working_directory=operation.working_directory,
-                    return_code=1,
-                )
-
-            return True
-        return False
+            self._background_tasks.pop(operation_id, None)
+        operation.status = "cancelled"
+        operation.completed_at = time.time()
+        operation.result = TerminalResponse(
+            success=False, error="Operation cancelled",
+            working_directory=operation.working_directory, return_code=1,
+        )
+        return True
 
     def get_working_directory(self) -> str:
         """Get current working directory."""

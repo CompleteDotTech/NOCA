@@ -10,7 +10,7 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -113,6 +113,8 @@ def _persistent_chromium_launcher() -> Optional[Path]:
 
 class BrowserOpsResult(BaseModel):
     status_code: int = 500
+    # Only set when the requested interaction is known not to have run.
+    rejection: Optional[Literal["element_not_found", "no_copyable_text", "invalid_option_index"]] = None
     output: Union[str, dict, Any] = Field(
         default="", description="Output of the operation"
     )
@@ -128,6 +130,31 @@ class BrowserOpsResult(BaseModel):
 
     def __str__(self):
         return f"Error: {self.error}" if self.error else self.output
+
+    @classmethod
+    def element_not_found(cls, index: int):
+        return cls(
+            status_code=404, error=f"Element with index {index} not found",
+            rejection="element_not_found",
+        )
+
+
+def _direct_select_options(element, data: dict, options: list) -> bool:
+    """Only a direct native select with a complete index list confirms a safe lookup."""
+    return (
+        str(getattr(element, "node_name", "")).lower() == "select"
+        and data.get("type") == "select"
+        and data.get("source") == "target"
+        and "error" not in data
+        and bool(options)
+        and all(
+            isinstance(option, dict)
+            and type(option.get("index")) is int
+            and option["index"] == position
+            and isinstance(option.get("text"), str)
+            for position, option in enumerate(options)
+        )
+    )
 
 
 class BrowserUseUtil(BaseModel):
@@ -550,10 +577,7 @@ class BrowserUseUtil(BaseModel):
                 element = await browser.get_dom_element_by_index(index)
 
                 if not element:
-                    return BrowserOpsResult(
-                        status_code=404,
-                        error=f"Element with index {index} not found"
-                    )
+                    return BrowserOpsResult.element_not_found(index)
 
                 # Check if the element might trigger a download by examining its attributes
                 # We can get element info from the DOM element directly
@@ -818,10 +842,7 @@ class BrowserUseUtil(BaseModel):
                 element = await browser.get_dom_element_by_index(index)
 
                 if not element:
-                    return BrowserOpsResult(
-                        status_code=404,
-                        error=f"Element with index {index} not found"
-                    )
+                    return BrowserOpsResult.element_not_found(index)
 
                 # Use TypeTextEvent for browser-use 0.7.0
                 type_event = TypeTextEvent(node=element, text=text)
@@ -876,10 +897,13 @@ class BrowserUseUtil(BaseModel):
                 browser = await self._ensure_browser()
                 element = await browser.get_dom_element_by_index(index)
                 if not element:
-                    return BrowserOpsResult(status_code=404, error=f"Element with index {index} not found")
+                    return BrowserOpsResult.element_not_found(index)
                 text = element.get_all_children_text()
                 if not text:
-                    return BrowserOpsResult(status_code=422, error=f"No text content found in element with index {index}")
+                    return BrowserOpsResult(
+                        status_code=422, error=f"No text content found in element with index {index}",
+                        rejection="no_copyable_text",
+                    )
                 import json
                 actual = await self._clipboard_evaluate(browser,
                     f"(async () => {{ await navigator.clipboard.writeText({json.dumps(text)}); return await navigator.clipboard.readText(); }})()")
@@ -895,7 +919,7 @@ class BrowserUseUtil(BaseModel):
                 browser = await self._ensure_browser()
                 element = await browser.get_dom_element_by_index(index)
                 if not element:
-                    return BrowserOpsResult(status_code=404, error=f"Element with index {index} not found")
+                    return BrowserOpsResult.element_not_found(index)
                 click = ClickElementEvent(node=element)
                 await browser.event_bus.dispatch(click)
                 await click.event_result(raise_if_any=True, raise_if_none=False)
@@ -1096,9 +1120,14 @@ class BrowserUseUtil(BaseModel):
                 browser = await self._ensure_browser()
                 element = await browser.get_dom_element_by_index(index)
                 if not element:
+                    return BrowserOpsResult.element_not_found(index)
+
+                # browser-use can focus and click ARIA comboboxes just to list
+                # options. Reject labels before requesting that lookup.
+                if not (option_index.isascii() and option_index.isdecimal()):
                     return BrowserOpsResult(
-                        status_code=404,
-                        error=f"Element with index {index} not found"
+                        status_code=422, error="Dropdown option index not found",
+                        rejection="invalid_option_index",
                     )
 
                 options_event = GetDropdownOptionsEvent(node=element)
@@ -1137,7 +1166,10 @@ class BrowserUseUtil(BaseModel):
                     None,
                 )
                 if option_text is None:
-                    return BrowserOpsResult(error="Dropdown option index not found", status_code=422)
+                    return BrowserOpsResult(
+                        status_code=422, error="Dropdown option index not found",
+                        rejection="invalid_option_index" if _direct_select_options(element, data, options) else None,
+                    )
                 select_event = SelectDropdownOptionEvent(
                     node=element, text=option_text
                 )

@@ -191,10 +191,10 @@ Use `noca` to manage agents from your terminal. The OpenShell gateway starts and
 
 1. **Install the CLI for a complete release.**
 
-   This example uses [v0.0.1](https://github.com/NVIDIA/NOCA/releases/tag/v0.0.1). If you choose another [release](https://github.com/NVIDIA/NOCA/releases), check that it includes the CLI, signed controllers and `agent-image.json`. Keep the same terminal open so all three use the same tag.
+   This example uses [v0.0.2](https://github.com/NVIDIA/NOCA/releases/tag/v0.0.2). If you choose another [release](https://github.com/NVIDIA/NOCA/releases), check that it includes the CLI, signed controllers and `agent-image.json`. Keep the same terminal open so all three use the same tag.
 
    ```bash
-   NOCA_TAG=v0.0.1
+   NOCA_TAG=v0.0.2
    ```
 
    For a private release, follow the [authenticated download instructions](/docs/quickstart/installation#private-releases). For a public release, run the installer below. If you already have this version, skip to the version check.
@@ -210,7 +210,7 @@ Use `noca` to manage agents from your terminal. The OpenShell gateway starts and
    noca version
    ```
 
-   The version should match the tag without its leading `v`. For example, `v0.0.1` should print `noca 0.0.1` followed by the commit and build date.
+   The version should match the tag without its leading `v`. For example, `v0.0.2` should print `noca 0.0.2` followed by the commit and build date.
 
 3. **Configure credentials on Linux and WSL2 only.** On macOS, skip to the next step.
 
@@ -222,6 +222,8 @@ Use `noca` to manage agents from your terminal. The OpenShell gateway starts and
    ```
 
    A headless Linux host can instead use the systemd backend when `systemd-creds --user` encryption and decryption are available. See [credential backend setup](https://github.com/NVIDIA/NOCA/blob/main/docs/credential-storage.md) before selecting that alternative. Resolve any credential check failures before continuing.
+
+   For headless Linux systems, follow the [package upgrade and systemd backend setup](/docs/docs/credentials#headless-linux-systems).
 
 4. **Start the gateway and check its status.**
 

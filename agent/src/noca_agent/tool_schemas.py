@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from pydantic_ai.profiles import JsonSchemaTransformer
 from pydantic_ai.profiles.openai import OpenAIJsonSchemaTransformer
 
 
@@ -63,3 +64,23 @@ class TaggedUnionJsonSchemaTransformer(OpenAIJsonSchemaTransformer):
         if "const" in schema and "enum" not in schema:
             schema["enum"] = [schema.pop("const")]
         return super().transform(schema)
+
+
+class _OmitToolPatterns:
+    """Some tool grammars reject regexes. Keep property names, literals and local validators intact."""
+    def transform(self, schema):
+        if isinstance(schema.get("pattern"), str):
+            schema.pop("pattern")
+        return super().transform(schema)
+
+
+class WithoutPatterns(_OmitToolPatterns, JsonSchemaTransformer):
+    """Remove only schema patterns before the SDK applies its normal profile."""
+
+
+class PatternFreeJsonSchemaTransformer(_OmitToolPatterns, OpenAIJsonSchemaTransformer):
+    pass
+
+
+class PatternFreeTaggedUnionTransformer(_OmitToolPatterns, TaggedUnionJsonSchemaTransformer):
+    pass

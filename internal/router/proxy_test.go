@@ -4,13 +4,17 @@
 package router
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"time"
 )
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -515,6 +519,114 @@ func TestProxy_StreamingUpstreamError(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, "rate limited") {
 		t.Errorf("error body should pass through, got: %s", body)
+	}
+}
+
+func TestProxy_BufferedResponseLimit(t *testing.T) {
+	const (
+		chat   = `{"model":"chat","messages":[]}`
+		stream = `{"model":"chat","messages":[],"stream":true}`
+		parser = `{"model":"parser","image":"image-data"}`
+	)
+	for _, tc := range []struct {
+		name, request        string
+		size, upstream, want int
+	}{
+		{"below", chat, maxResponseBody - 1, 200, 200},
+		{"exact", chat, maxResponseBody, 200, 200},
+		{"oversized", chat, maxResponseBody + 1, 200, 502},
+		{"parser exact", parser, maxResponseBody, 200, 200},
+		{"parser oversized", parser, maxResponseBody + 1, 200, 502},
+		{"parser error", parser, maxResponseBody + 1, 400, 502},
+		{"stream error", stream, maxResponseBody + 1, 429, 502},
+		{"successful stream", stream, maxResponseBody + 1, 200, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Repeat([]byte{'x'}, tc.size)
+			contentType := jsonContentType
+			if tc.request == stream && tc.upstream == http.StatusOK {
+				contentType = "text/event-stream"
+				copy(data, "data: ")
+				copy(data[len(data)-2:], "\n\n")
+			} else {
+				copy(data, `{"text":"`)
+				copy(data[len(data)-2:], `"}`)
+			}
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set(contentTypeHeader, contentType)
+				w.WriteHeader(tc.upstream)
+				// Send a chunked response so the router cannot rely on Content-Length.
+				w.(http.Flusher).Flush()
+				_, _ = w.Write(data)
+			}))
+			defer upstream.Close()
+
+			p := newTestProxy(Config{
+				Routes: map[string]Route{
+					"chat":   {Provider: "fixture", Model: "chat"},
+					"parser": {Provider: "fixture", Model: "parser", Capability: CapabilityParser},
+				},
+				Providers: map[string]Provider{"fixture": {Type: "local", BaseURL: upstream.URL}},
+			})
+			w := postJSON(p, "/v1/completions", tc.request)
+			if calls.Load() != 1 {
+				t.Fatalf("upstream calls = %d, want 1", calls.Load())
+			}
+			checkResponseLimit(t, p, w, tc.want, data)
+		})
+	}
+}
+
+func checkResponseLimit(t *testing.T, p *Proxy, w *httptest.ResponseRecorder, want int, data []byte) {
+	t.Helper()
+	if w.Code != want {
+		t.Fatalf("status %d, want %d", w.Code, want)
+	}
+	recent := p.tel.snapshot(time.Now()).Recent
+	if len(recent) != 1 || recent[0].Status != statusLabel(want) {
+		t.Fatalf("unexpected telemetry: %+v", recent)
+	}
+	if want == http.StatusBadGateway {
+		if got := w.Header().Get("X-NOCA-Router-Error"); got != "response_too_large" {
+			t.Errorf("unexpected router error header %q", got)
+		}
+		errObj, _ := decodeBody(t, w)["error"].(map[string]any)
+		if errObj["code"] != "upstream_error" {
+			t.Errorf("unexpected error code: %v", errObj["code"])
+		}
+	} else if !bytes.Equal(w.Body.Bytes(), data) {
+		t.Errorf("response changed: got %d bytes, want %d", w.Body.Len(), len(data))
+	}
+}
+
+func TestBufferedOverflowWithFinalReadError(t *testing.T) {
+	// Readers may return the last bytes and a non-EOF error in the same call.
+	reader := iotest.DataErrReader(io.MultiReader(
+		bytes.NewReader(make([]byte, maxResponseBody+1)), iotest.ErrReader(io.ErrUnexpectedEOF),
+	))
+	w := httptest.NewRecorder()
+	body, ok := readUpstreamBody(w, reader, "failed to read upstream response")
+	if ok || body != nil || w.Code != http.StatusBadGateway {
+		t.Fatalf("unexpected response: ok=%t, bytes=%d, status=%d", ok, len(body), w.Code)
+	}
+	if got := w.Header().Get("X-NOCA-Router-Error"); got != "response_too_large" {
+		t.Fatalf("overflow must remain non-retryable, got header %q", got)
+	}
+}
+
+func TestForwardInferenceResponseReadFailure(t *testing.T) {
+	w := httptest.NewRecorder()
+	reader := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(reader)}
+	forwardInferenceResponse(w, resp, &OpenAITranslator{})
+	if got := w.Header().Get("X-NOCA-Router-Error"); got != "" {
+		t.Errorf("read failure must remain retryable, got router error header %q", got)
+	}
+	errObj, _ := decodeBody(t, w)["error"].(map[string]any)
+	if w.Code != http.StatusBadGateway || errObj["code"] != "upstream_error" || errObj["message"] != "failed to read upstream response" {
+		t.Errorf("response = %d, error = %v", w.Code, errObj)
 	}
 }
 

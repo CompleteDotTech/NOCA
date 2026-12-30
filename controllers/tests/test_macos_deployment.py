@@ -36,9 +36,22 @@ class MacOSDeploymentTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX packaging fixture")
     def test_mac_archive_contains_notices_and_dependency_summary(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "scripts").mkdir()
+            checkout = Path(directory)
+            root = checkout / "controllers"
+            (root / "scripts").mkdir(parents=True)
             (root / "dist").mkdir()
+            site_packages = checkout / "site-packages"
+            notices = []
+            for package, version in (("MouseInfo", "0.1.3"), ("PyGetWindow", "0.0.9")):
+                metadata = site_packages / f"{package}-{version}.dist-info" / "METADATA"
+                metadata.parent.mkdir(parents=True)
+                metadata.write_text(f"Name: {package}\nVersion: {version}\n", encoding="utf-8")
+                relative = (Path("third_party/licenses/python") / f"{package.lower()}@{version}"
+                            / "upstream-reference/LICENSE.txt")
+                target = checkout / relative
+                target.parent.mkdir(parents=True)
+                shutil.copyfile(ROOT.parent / relative, target)
+                notices.append(relative.as_posix())
             for name in ("package_macos.sh", "stage_package.py", "verify_service_artifacts.py"):
                 shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
             for name in ("browser_controller", "computer_controller", "terminal_controller"):
@@ -56,16 +69,19 @@ class MacOSDeploymentTests(unittest.TestCase):
                 path = tools / name
                 path.write_text("#!/bin/sh\n" + body + "\n")
                 path.chmod(0o755)
-            environment = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
+            environment = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", PYTHONPATH=str(site_packages),
                                NOCA_BUILD_PYTHON=os.sys.executable,
                                NOCA_PACKAGE_TAG="v1.2.3")
             result = subprocess.run(["bash", str(root / "scripts/package_macos.sh")],
                                     env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             with tarfile.open(root / "dist/noca-controllers-macos-arm64-v1.2.3.tar.gz") as archive:
-                members = {name.removeprefix("./") for name in archive.getnames()}
-            self.assertTrue({"LICENSE", "NOTICE", "THIRD-PARTY.txt", "THIRD_PARTY_NOTICES.md",
-                             "third_party/SUMMARY.csv", "third_party/LICENSE_SOURCES.json"} <= members)
+                members = {name.removeprefix("./"): name for name in archive.getnames()}
+                self.assertTrue({"LICENSE", "NOTICE", "THIRD-PARTY.txt", "THIRD_PARTY_NOTICES.md",
+                                 "third_party/SUMMARY.csv", "third_party/LICENSE_SOURCES.json"} <= members.keys())
+                for notice in notices:
+                    with archive.extractfile(members[notice]) as packaged:
+                        self.assertEqual(packaged.read(), (ROOT.parent / notice).read_bytes())
 
     @unittest.skipIf(os.name == "nt", "POSIX shell fixture")
     def test_missing_credentials_does_not_submit_jobs_and_releases_lock(self):
