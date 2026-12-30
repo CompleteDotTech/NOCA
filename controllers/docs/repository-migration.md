@@ -81,8 +81,9 @@ Package deployment through the Go CLI uses signed release archives.
 ## Continuous integration and builds
 
 [Controllers CI](../../.github/workflows/ci-controllers.yml) runs source, deployment,
-contract and adapter tests on hosted Linux AMD64, Linux ARM64, Windows AMD64,
-and macOS runners. It verifies source notices and the OpenAPI snapshot. It has
+contract and adapter tests on hosted Linux AMD64, Linux ARM64 and Windows AMD64
+runners, and on macOS ARM64. The macOS job uses the self-hosted runner in
+`NVIDIA/NOCA` and a hosted one in copies of the repository. The workflow verifies source notices and the OpenAPI snapshot. It has
 read-only repository permissions and uses no signing key.
 
 The macOS source-test job selects Homebrew OpenSSL 3 through `GITHUB_PATH`.
