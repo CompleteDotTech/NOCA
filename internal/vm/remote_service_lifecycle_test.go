@@ -538,6 +538,15 @@ func encodedScriptIndex(t *testing.T, commands []string, want string) int {
 	return -1
 }
 
-func noOpServiceLock(_ context.Context, _ sshClient, _ string, i RemoteServiceInstaller) (RemoteServiceInstaller, func(), error) {
+func noOpServiceLock(_ context.Context, _ sshClient, platform string, i RemoteServiceInstaller) (RemoteServiceInstaller, func(), error) {
+	// Record the public command through the same fake transport without
+	// appending stdin to the command history.
+	if isLinuxServicePlatform(platform) && i.RunInput == nil && i.RunCommand != nil {
+		run := i.RunCommand
+		i.RunInput = func(ctx context.Context, client sshClient, command string, _ []byte) error {
+			_, err := run(ctx, client, command)
+			return err
+		}
+	}
 	return i, func() {}, nil
 }

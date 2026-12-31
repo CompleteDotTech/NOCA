@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/NVIDIA/NOCA/internal/buildinfo"
+	"github.com/NVIDIA/NOCA/internal/termtext"
 	"github.com/NVIDIA/NOCA/internal/tui/state"
 	"github.com/NVIDIA/NOCA/internal/tui/ui"
 )
@@ -594,7 +595,7 @@ func latestErrorFooterStatus(logs []state.LogLine, width int, showLogsShortcut b
 		if msg == "" {
 			continue
 		}
-		status := "Error: " + msg
+		status := "Error: " + termtext.Escape(msg)
 		if showLogsShortcut {
 			status += " · 5 Logs"
 		}
@@ -993,17 +994,17 @@ func formatLowerLogLine(line state.LogLine, width int) string {
 	}
 	ts := ui.Muted(line.Time.Format("15:04:05"))
 	lvl := formatLowerLogLevel(line.Level)
-	source := ui.Accent(string(line.Source))
-	msg := singleLogLine(line.Msg + formatLogFields(line))
-	plainBudget := width - 2 - len("15:04:05") - 2 - 5 - 2 - ui.Width(string(line.Source)) - 2
+	source := termtext.Escape(string(line.Source))
+	msg := termtext.Escape(line.Msg) + formatLogFields(line)
+	plainBudget := width - 2 - len("15:04:05") - 2 - 5 - 2 - ui.Width(source) - 2
 	if plainBudget < 12 {
 		plainBudget = 12
 	}
-	return fmt.Sprintf("%s  %s  %s  %s", ts, lvl, source, ui.Plain(padLogText(msg, plainBudget)))
+	return fmt.Sprintf("%s  %s  %s  %s", ts, lvl, ui.Accent(source), ui.Plain(padLogText(msg, plainBudget)))
 }
 
 func formatLowerLogLevel(level state.LogLevel) string {
-	label := strings.ToUpper(string(level))
+	label := termtext.Escape(strings.ToUpper(string(level)))
 	if label == "" {
 		label = "INFO"
 	}
@@ -1028,21 +1029,13 @@ func formatLogFields(line state.LogLine) string {
 	if line.RunID != "" {
 		parts = append(parts, "run="+line.RunID)
 	}
-	keys := make([]string, 0, len(line.Fields))
-	for key := range line.Fields {
-		if key == "run" {
-			continue
-		}
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
+	for _, key := range sortedLogFieldKeys(line.Fields, true) {
 		parts = append(parts, key+"="+line.Fields[key])
 	}
 	if len(parts) == 0 {
 		return ""
 	}
-	return " " + strings.Join(parts, " ")
+	return " " + termtext.Escape(strings.Join(parts, " "))
 }
 
 func appendLogTail(lines []state.LogLine, line state.LogLine) []state.LogLine {
@@ -1146,16 +1139,12 @@ func taskFailureToast(evt state.BridgeEvent) string {
 	}
 	detail := ""
 	if v, ok := evt.Payload["error"]; ok {
-		detail = strings.TrimSpace(fmt.Sprint(v))
+		detail = termtext.Escape(strings.TrimSpace(fmt.Sprint(v)))
 	}
 	if detail == "" {
 		return "task failed to start"
 	}
-	const max = 140
-	if len(detail) > max {
-		detail = detail[:max] + "…"
-	}
-	return "task failed: " + detail
+	return "task failed: " + ui.FitText(detail, 140)
 }
 
 func keyMatches(msg tea.KeyMsg, b interface{ Keys() []string }) bool {

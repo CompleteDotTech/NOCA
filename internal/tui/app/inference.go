@@ -15,6 +15,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/NVIDIA/NOCA/internal/termtext"
 	"github.com/NVIDIA/NOCA/internal/tui/state"
 	"github.com/NVIDIA/NOCA/internal/tui/ui"
 )
@@ -602,7 +603,7 @@ func (m inferenceScreen) renderStatusLine(width int) string {
 		case state.LogInfo:
 			tone = ui.ToneInfo
 		}
-		return ui.Text("  » "+ui.FitText("latest inference: "+line.Msg, width-4), tone)
+		return ui.Text("  » "+ui.FitText("latest inference: "+termtext.Escape(line.Msg), width-4), tone)
 	}
 	if m.snap.AuthStatus == "missing key" {
 		return ui.Warning("  » " + ui.FitText("TUI process is missing a provider key; route tests may still work only if the router has it", width-4))

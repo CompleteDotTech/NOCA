@@ -22,6 +22,7 @@ import (
 	"github.com/NVIDIA/NOCA/internal/sandbox"
 	"github.com/NVIDIA/NOCA/internal/sandboxcfg"
 	"github.com/NVIDIA/NOCA/internal/sandboxpkg"
+	"github.com/NVIDIA/NOCA/internal/termtext"
 )
 
 var taskCmd = &cobra.Command{
@@ -495,7 +496,7 @@ func runTaskLogs(cmd *cobra.Command, target string) error {
 	if output == "" {
 		return nil
 	}
-	_, err = fmt.Fprintln(cmd.OutOrStdout(), output)
+	_, err = fmt.Fprintln(cmd.OutOrStdout(), termtext.Escape(output))
 	return err
 }
 

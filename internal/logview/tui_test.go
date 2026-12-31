@@ -20,6 +20,34 @@ type viewerTestSource struct {
 	calls int
 }
 
+func TestLogViewerEscapesTerminalControls(t *testing.T) {
+	events, err := decodeManagedExecutionEvents([]byte(`{
+		"task_id":"run\u0007",
+		"events":[{"type":"audit","data":{"source":"tool\u007f","item":{"text":"雪\u001b"},"extra":{"key\u0007":"nested\u009b"}}}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := BuildExecutionRun("run\x07", events)
+	check := func(name, got string, want ...string) {
+		t.Helper()
+		if strings.ContainsAny(got, "\x07\x7f\u009b") || strings.Contains(got, "雪\x1b") {
+			t.Errorf("%s has raw log controls: %q", name, got)
+		}
+		for _, part := range want {
+			if !strings.Contains(ansi.Strip(got), part) {
+				t.Errorf("%s missing %q in %q", name, part, got)
+			}
+		}
+	}
+	check("container", renderContainerRow("[time] 雪\x1b"), "雪\\u001b")
+	check("summary", FormatExecutionEventRow(events[0]), "tool\\u007f", "雪\\u001b")
+	check("execution", renderExecutionEventRow(events[0], true), "tool\\u007f", "雪\\u001b")
+	check("sidebar", renderExecutionSidebarRow(run, false, false), "run\\u0007")
+	check("detail", strings.Join(FormatExecutionEventDetails(run.ID, events[0]), "\n"),
+		"key\\u0007", "nested\\u009b", "run\\u0007")
+}
+
 func TestContainerScopeNoteTracksDatasetAndTab(t *testing.T) {
 	model := NewViewerModel(Dataset{ContainerNote: "Showing events for task: task-1"})
 	model.width, model.height = 100, 24

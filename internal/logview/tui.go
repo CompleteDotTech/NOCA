@@ -14,6 +14,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+
+	"github.com/NVIDIA/NOCA/internal/termtext"
 )
 
 const (
@@ -313,7 +315,7 @@ func (m ViewerModel) View() string {
 		return ""
 	}
 
-	title := constrainWidth(titleStyle.Render(fmt.Sprintf("Sandbox Log Viewer: %s", m.data.Target)), m.width)
+	title := constrainWidth(titleStyle.Render("Sandbox Log Viewer: "+termtext.Escape(m.data.Target)), m.width)
 	tabs := constrainWidth(strings.Join([]string{
 		m.renderTab(TabContainer, "Container"),
 		m.renderTab(TabExecution, "Execution"),
@@ -328,7 +330,7 @@ func (m ViewerModel) View() string {
 
 	note := ""
 	if m.activeTab == TabContainer {
-		note = constrainWidth(footerStyle.Render(m.data.ContainerNote), m.width)
+		note = constrainWidth(footerStyle.Render(termtext.Escape(m.data.ContainerNote)), m.width)
 	}
 	view := strings.Join([]string{title, tabs, note, body, "", footer, ""}, "\n")
 	if m.detailModalOpen {
@@ -694,7 +696,7 @@ func (m ViewerModel) joinFooterFields(parts []string) string {
 
 func (m ViewerModel) footerText() string {
 	if m.activeTab == TabExecution {
-		runLabel := fmt.Sprintf("run: %s", m.selectedExecutionLabel())
+		runLabel := "run: " + termtext.Escape(m.selectedExecutionLabel())
 		parts := append(m.leadingFooterFields(), runLabel)
 		if m.executionFilterText != "" {
 			parts = append(parts, fmt.Sprintf("filter: %s", m.executionFilterText))
@@ -1031,6 +1033,10 @@ func (m ViewerModel) renderExecutionSidebar(width int) []string {
 }
 
 func renderExecutionSidebarRow(item ExecutionRun, selected, focused bool) string {
+	item.ID = termtext.Escape(item.ID)
+	item.Status = termtext.Escape(item.Status)
+	item.StartedAt = termtext.Escape(item.StartedAt)
+	item.Summary = termtext.Escape(item.Summary)
 	if item.Status == "" {
 		return formatExecutionSidebarRow(item)
 	}
@@ -1256,6 +1262,7 @@ func (m ViewerModel) selectedMergedExecutionEvent(index int) (ExecutionEvent, st
 }
 
 func renderContainerRow(row string) string {
+	row = termtext.Escape(row)
 	if !strings.HasPrefix(row, "[") {
 		return containerBodyStyle.Render(row)
 	}
@@ -1276,30 +1283,27 @@ func renderContainerRow(row string) string {
 
 func renderExecutionEventRow(event ExecutionEvent, selected bool) string {
 	parts := make([]string, 0, 5)
-	if event.Timestamp != "" {
-		parts = append(parts, selectionAwareStyle(timestampStyle, selected).Render(event.Timestamp))
+	add := func(style lipgloss.Style, text string) {
+		if text != "" {
+			parts = append(parts, selectionAwareStyle(style, selected).Render(termtext.Escape(text)))
+		}
 	}
-	if event.Level != "" {
-		parts = append(parts, selectionAwareStyle(executionLevelStyle(event.Level), selected).Render(event.Level))
-	}
+	add(timestampStyle, event.Timestamp)
+	add(executionLevelStyle(event.Level), event.Level)
 	if event.Source != "" {
-		parts = append(parts, selectionAwareStyle(sourceStyle, selected).Render(event.Source))
+		add(sourceStyle, event.Source)
 	} else if event.RawType != "" {
-		parts = append(parts, selectionAwareStyle(sourceStyle, selected).Render(event.RawType))
-	} else if event.Type != "" {
-		parts = append(parts, selectionAwareStyle(sourceStyle, selected).Render(event.Type))
+		add(sourceStyle, event.RawType)
+	} else {
+		add(sourceStyle, event.Type)
 	}
-	if event.Agent != "" {
-		parts = append(parts, selectionAwareStyle(agentStyle, selected).Render(event.Agent))
-	}
-	if event.Message != "" {
-		parts = append(parts, selectionAwareStyle(messageStyle, selected).Render(event.Message))
-	}
+	add(agentStyle, event.Agent)
+	add(messageStyle, event.Message)
 	return joinExecutionRowParts(parts, selected)
 }
 
 func renderMergedExecutionRow(row MergedExecutionEvent, selected bool) string {
-	return selectionAwareStyle(sourceStyle, selected).Render(row.ExecutionID) +
+	return selectionAwareStyle(sourceStyle, selected).Render(termtext.Escape(row.ExecutionID)) +
 		executionRowSeparator(selected) +
 		renderExecutionEventRow(row.Event, selected)
 }

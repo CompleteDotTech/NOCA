@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/NVIDIA/NOCA/internal/termtext"
 	"github.com/NVIDIA/NOCA/internal/tui/state"
 	"github.com/NVIDIA/NOCA/internal/tui/ui"
 )
@@ -250,8 +251,8 @@ func formatLine(l state.LogLine, asJSON bool) string {
 		tone = ui.ToneDanger
 	}
 	ts := ui.Muted(l.Time.Format("15:04:05.000"))
-	src := ui.Accent(fmt.Sprintf("%-12s", l.Source))
-	lvlTxt := ui.Text(fmt.Sprintf("%-5s", strings.ToUpper(string(l.Level))), tone)
+	src := ui.Accent(fmt.Sprintf("%-12s", termtext.Escape(string(l.Source))))
+	lvlTxt := ui.Text(fmt.Sprintf("%-5s", termtext.Escape(strings.ToUpper(string(l.Level)))), tone)
 
 	if asJSON {
 		pairs := []string{jsonPair("t", l.Time.Format("15:04:05.000")), jsonPair("lvl", string(l.Level)), jsonPair("src", string(l.Source)), jsonPair("msg", l.Msg)}
@@ -261,17 +262,10 @@ func formatLine(l state.LogLine, asJSON bool) string {
 		for _, k := range sortedLogFieldKeys(l.Fields, false) {
 			pairs = append(pairs, jsonPair(k, l.Fields[k]))
 		}
-		return ui.Plain("{" + strings.Join(pairs, ",") + "}")
+		return ui.Plain(termtext.Escape("{" + strings.Join(pairs, ",") + "}"))
 	}
 
-	extras := ""
-	if l.RunID != "" {
-		extras += " run=" + l.RunID
-	}
-	for _, k := range sortedLogFieldKeys(l.Fields, true) {
-		extras += fmt.Sprintf(" %s=%s", k, l.Fields[k])
-	}
-	return ts + "  " + lvlTxt + "  " + src + "  " + ui.Plain(l.Msg+ui.Muted(extras))
+	return ts + "  " + lvlTxt + "  " + src + "  " + ui.Plain(termtext.Escape(l.Msg)+ui.Muted(formatLogFields(l)))
 }
 
 func jsonPair(key, value string) string {

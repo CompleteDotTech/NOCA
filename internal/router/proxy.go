@@ -40,7 +40,7 @@ type Proxy struct {
 
 // NewProxy creates a Proxy with the given initial config.
 func NewProxy(cfg Config) *Proxy {
-	cfg, credentialError := prepareCredentials(cfg)
+	cfg, credentialError := prepareCredentials(prepareTokenizers(cfg))
 	p := &Proxy{
 		credentialError: credentialError,
 		config:          cfg,
@@ -64,7 +64,7 @@ func NewProxy(cfg Config) *Proxy {
 func (p *Proxy) ReloadConfig(cfg Config) {
 	p.credentialMu.Lock()
 	defer p.credentialMu.Unlock()
-	prepared, err := prepareCredentials(cfg)
+	prepared, err := prepareCredentials(prepareTokenizers(cfg))
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.publishCredentials(prepared, err)
@@ -226,21 +226,21 @@ func (p *Proxy) handleCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	route, provider, ok := p.lookupRoute(w, modelVal)
+	target, ok := p.lookupRoute(w, modelVal)
 	if !ok {
 		return
 	}
-	if routeCapability(route) == CapabilityParser {
-		p.handleParserPayload(w, r, payload, modelVal, route, provider)
+	if routeCapability(target.Route) == CapabilityParser {
+		p.handleParserPayload(w, r, payload, modelVal, target.Route, target.provider)
 		return
 	}
-	if routeCapability(route) != CapabilityChat {
+	if routeCapability(target.Route) != CapabilityChat {
 		writeError(w, http.StatusBadRequest, "capability_mismatch",
-			fmt.Sprintf("route %q has capability %q and cannot be used for inference", modelVal, routeCapability(route)))
+			fmt.Sprintf("route %q has capability %q and cannot be used for inference", modelVal, routeCapability(target.Route)))
 		return
 	}
 
-	p.forwardInference(w, r, body, payload, modelVal, route, provider)
+	p.forwardInference(w, r, body, payload, modelVal, target)
 }
 
 func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request) {
@@ -255,20 +255,21 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	route, provider, ok := p.lookupRoute(w, modelVal)
+	target, ok := p.lookupRoute(w, modelVal)
 	if !ok {
 		return
 	}
-	if routeCapability(route) != CapabilityChat {
+	if routeCapability(target.Route) != CapabilityChat {
 		writeError(w, http.StatusBadRequest, "capability_mismatch",
-			fmt.Sprintf("route %q has capability %q and cannot be used for inference", modelVal, routeCapability(route)))
+			fmt.Sprintf("route %q has capability %q and cannot be used for inference", modelVal, routeCapability(target.Route)))
 		return
 	}
 
-	p.forwardInference(w, r, body, payload, modelVal, route, provider)
+	p.forwardInference(w, r, body, payload, modelVal, target)
 }
 
-func (p *Proxy) forwardInference(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, alias string, route Route, provider Provider) {
+func (p *Proxy) forwardInference(w http.ResponseWriter, r *http.Request, body []byte, payload map[string]any, alias string, target resolvedRoute) {
+	route, provider := target.Route, target.provider
 	start := time.Now()
 	sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	w = sr
@@ -284,10 +285,9 @@ func (p *Proxy) forwardInference(w http.ResponseWriter, r *http.Request, body []
 			StatusCode: sr.status,
 		})
 	}()
-	if r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses" {
-		if !p.checkGuardrails(w, r, payload) {
-			return
-		}
+	body, ok := p.guardInference(w, r, body, payload, target)
+	if !ok {
+		return
 	}
 
 	translator := TranslatorForType(provider.Type)
@@ -504,7 +504,10 @@ func readJSONPayload(w http.ResponseWriter, r *http.Request) ([]byte, map[string
 		return nil, nil, false
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
+	// Token IDs must be checked as integers before any float rounding.
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil || len(bytes.Trim(body[decoder.InputOffset():], " \n\r\t")) != 0 {
 		writeError(w, http.StatusBadRequest, "bad_request", "request body must be valid JSON")
 		return nil, nil, false
 	}
@@ -526,9 +529,17 @@ func routeCapability(route Route) string {
 	return route.Capability
 }
 
-func (p *Proxy) lookupRoute(w http.ResponseWriter, alias string) (Route, Provider, bool) {
+// One snapshot keeps the model, vocabulary and policy together during reload.
+type resolvedRoute struct {
+	Route
+	provider   Provider
+	guardrails GuardrailsConfig
+}
+
+func (p *Proxy) lookupRoute(w http.ResponseWriter, alias string) (resolvedRoute, bool) {
 	p.mu.RLock()
 	route, routeOK := p.config.Routes[alias]
+	rails := p.config.Guardrails
 	var provider Provider
 	var providerOK bool
 	if routeOK {
@@ -539,14 +550,14 @@ func (p *Proxy) lookupRoute(w http.ResponseWriter, alias string) (Route, Provide
 	if !routeOK {
 		writeError(w, http.StatusNotFound, "alias_not_found",
 			fmt.Sprintf("no route found for model alias %q", alias))
-		return Route{}, Provider{}, false
+		return resolvedRoute{}, false
 	}
 	if !providerOK {
 		writeError(w, http.StatusBadGateway, "upstream_error",
 			fmt.Sprintf("provider %q not found in config", route.Provider))
-		return Route{}, Provider{}, false
+		return resolvedRoute{}, false
 	}
-	return route, provider, true
+	return resolvedRoute{Route: route, provider: provider, guardrails: rails}, true
 }
 
 func writeUpstreamRequestError(w http.ResponseWriter, err error, timeoutMessage, failurePrefix string) {

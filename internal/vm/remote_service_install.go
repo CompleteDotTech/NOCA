@@ -256,10 +256,10 @@ func (i RemoteServiceInstaller) executeInstallPlan(ctx context.Context, client s
 			err = fmt.Errorf("%w; controller replacement failed after a managed-service stop was attempted; controllers may remain stopped and no automatic rollback was performed", err)
 		}
 	}()
-	if err := i.prepareRemoteInstall(ctx, client, opts, plan, &replacementStarted); err != nil {
+	if err := i.prepareRemoteInstall(ctx, client, opts, &plan, &replacementStarted); err != nil {
 		return err
 	}
-	if err := i.runRemoteHostSetup(ctx, client, opts.Progress, plan); err != nil {
+	if err := i.runRemoteHostSetup(ctx, client, opts, plan); err != nil {
 		return err
 	}
 	launchOutput, err := i.launchRemoteServices(ctx, client, opts, plan)
@@ -279,9 +279,9 @@ func (i RemoteServiceInstaller) executeInstallPlan(ctx context.Context, client s
 	return i.writeActiveServiceStage(ctx, client, opts.Package.Platform, opts.Package.Version, plan.stageDir)
 }
 
-func (i RemoteServiceInstaller) prepareRemoteInstall(ctx context.Context, client sshClient, opts InstallOptions, plan remoteInstallPlan, replacementStarted *bool) error {
+func (i RemoteServiceInstaller) prepareRemoteInstall(ctx context.Context, client sshClient, opts InstallOptions, plan *remoteInstallPlan, replacementStarted *bool) error {
 	remoteInstallProgress(opts.Progress, "Preparing service staging directory: %s", plan.stageDir)
-	if _, err := i.runCommand()(ctx, client, plan.createCmd); err != nil {
+	if _, err := i.runInstallStep(ctx, client, opts, plan.createCmd, stagingFailureHint); err != nil {
 		return fmt.Errorf("prepare remote staging dir %s: %w", plan.stageDir, err)
 	}
 	if i.local {
@@ -296,7 +296,7 @@ func (i RemoteServiceInstaller) prepareRemoteInstall(ctx context.Context, client
 		return fmt.Errorf("upload archive to %s: %w", plan.remoteArchive, err)
 	}
 	var stopErr error
-	*replacementStarted, stopErr = i.stopServicesForInstall(ctx, client, opts, plan.stageDir)
+	*replacementStarted, stopErr = i.stopServicesForInstall(ctx, client, opts, plan)
 	if stopErr != nil {
 		return stopErr
 	}
@@ -321,12 +321,41 @@ func (i RemoteServiceInstaller) prepareRemoteInstall(ctx context.Context, client
 	return nil
 }
 
-func (i RemoteServiceInstaller) runRemoteHostSetup(ctx context.Context, client sshClient, progress RemoteInstallProgressFunc, plan remoteInstallPlan) error {
+const (
+	stagingFailureHint = "check sudo authentication and permissions on the target"
+	setupFailureHint   = "check host prerequisites and sudo permission for ./noca-host-setup.sh"
+)
+
+func (i RemoteServiceInstaller) usesInstallPassword(opts InstallOptions) bool {
+	return !i.local && !opts.SecureCredentials && isLinuxServicePlatform(opts.Package.Platform) && opts.Connection.Password != ""
+}
+
+// Only staging and host setup may need a sudo password. Keep the lifecycle
+// lock held, but use a separate SSH channel: the lock runner owns its stdin
+// and deliberately gives child commands /dev/null.
+func (i RemoteServiceInstaller) runInstallStep(ctx context.Context, client sshClient, opts InstallOptions, command, failureHint string) (string, error) {
+	if !i.usesInstallPassword(opts) {
+		return i.runCommand()(ctx, client, command)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := i.runCredentialInput(ctx, client, command, []byte(opts.Connection.Password+"\n")); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		// Never propagate untrusted output or transport errors from a credential-bearing step.
+		return "", fmt.Errorf("%s (output withheld)", failureHint)
+	}
+	return "", nil
+}
+
+func (i RemoteServiceInstaller) runRemoteHostSetup(ctx context.Context, client sshClient, opts InstallOptions, plan remoteInstallPlan) error {
 	if plan.hostSetupCmd == "" {
 		return nil
 	}
-	remoteInstallProgress(progress, "Installing Linux host prerequisites with sudo")
-	setupOutput, err := i.runCommand()(ctx, client, plan.hostSetupCmd)
+	remoteInstallProgress(opts.Progress, "Installing Linux host prerequisites with sudo")
+	setupOutput, err := i.runInstallStep(ctx, client, opts, plan.hostSetupCmd, setupFailureHint)
 	if err != nil {
 		return remoteServiceCommandError("run Linux host setup", plan.stageDir, err, "setup", setupOutput)
 	}
@@ -1086,7 +1115,47 @@ do {
 	return encodedPowerShellCommand(script)
 }
 
-func linuxHostSetupCommand(stageDir, sudoPassword string) string {
+// sudo must authorize the installer itself. A privileged shell would require
+// a broader sudoers rule. Give sudo a one-shot askpass helper so the installer
+// sees EOF even if sudo never asks for a password. Only the pipe carries input.
+const linuxSetupAskpass = `auth=$(mktemp -d "$PWD/.noca-askpass.XXXXXXXX")
+cleanup() {
+  trap '' HUP INT TERM
+  if [ -n "${writer:-}" ]; then
+    # An unused writer may still be in the shell opening the FIFO, before
+    # it can handle TERM. Stop only this helper's child, then reap it.
+    if [ ! -p "$auth/used" ]; then kill -KILL "$writer" 2>/dev/null || :; fi
+    wait "$writer" 2>/dev/null || :
+  fi
+  rm -f "$auth/input" "$auth/used" "$auth/askpass"
+  rmdir "$auth"
+}
+writer=
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkfifo -m 600 "$auth/input"
+cat >"$auth/askpass" <<'NOCA_ASKPASS'
+#!/bin/sh
+set -eu
+input=${0%/*}/input
+exec 3<"$input"
+mv "$input" "${0%/*}/used"
+exec cat <&3
+NOCA_ASKPASS
+chmod 700 "$auth/askpass"
+# Preserve SSH input across the background job's implicit /dev/null redirect.
+exec 3<&0
+cat 2>/dev/null <&3 >"$auth/input" &
+writer=$!
+exec 3<&-
+SUDO_ASKPASS="$auth/askpass" sudo -A -E ./noca-host-setup.sh </dev/null 2>&1
+`
+
+func linuxHostSetupCommand(stageDir string, withPassword bool) string {
+	sudo := "exec sudo -n -E ./noca-host-setup.sh </dev/null 2>&1"
+	if withPassword {
+		sudo = linuxSetupAskpass
+	}
 	script := fmt.Sprintf(`set -eu
 cd %s
 if [ ! -x ./noca-host-setup.sh ]; then
@@ -1094,16 +1163,16 @@ if [ ! -x ./noca-host-setup.sh ]; then
   exit 1
 fi
 if [ "$(id -u)" -eq 0 ]; then
-  ./noca-host-setup.sh 2>&1
-else
-  if ! command -v sudo >/dev/null 2>&1; then
-    echo "sudo is required to install Linux host prerequisites. Run: sudo -E ./noca-host-setup.sh" >&2
-    exit 1
-  fi
-  printf '%%s\n' %s | sudo -S -E -p '' ./noca-host-setup.sh 2>&1
+  exec ./noca-host-setup.sh </dev/null 2>&1
 fi
-`, shellQuote(stageDir), shellQuote(sudoPassword))
-	return shellCommandPrefix + shellQuote(script)
+if ! command -v sudo >/dev/null 2>&1; then
+  echo "sudo is required to install Linux host prerequisites. Run: sudo -E ./noca-host-setup.sh" >&2
+  exit 1
+fi
+%s
+`, shellQuote(stageDir), sudo)
+	// Login profiles must not consume sudo's input.
+	return "sh -c " + shellQuote(script)
 }
 
 func linuxServiceLaunchCommand(stageDir string) string {
@@ -1539,17 +1608,17 @@ func (i RemoteServiceInstaller) buildLinuxPlan(opts InstallOptions, version, fil
 
 	stageDir := path.Join(linuxServiceInstallRoot, version)
 	remoteArchive := path.Join(stageDir, fileName)
-	createCmd := fmt.Sprintf(
-		"sudo install -d -m 0755 -o \"$(id -u)\" -g \"$(id -g)\" %s %s",
-		shellQuote(linuxServiceInstallRoot),
-		shellQuote(stageDir),
-	)
+	sudo := "sudo -S -p ''"
 	if i.local || opts.SecureCredentials {
-		createCmd = strings.Replace(createCmd, "sudo install", "sudo -n install", 1)
+		sudo = "sudo -n"
 	}
+	createCmd := fmt.Sprintf(
+		"%s install -d -m 0755 -o \"$(id -u)\" -g \"$(id -g)\" %s %s",
+		sudo, shellQuote(linuxServiceInstallRoot), shellQuote(stageDir),
+	)
 	extractCmd := fmt.Sprintf("tar -xzf %s -C %s", shellQuote(remoteArchive), shellQuote(stageDir))
 	authCmd := linuxServiceAuthTokenCommand(stageDir, opts.ServiceAuthToken)
-	hostSetupCmd := linuxHostSetupCommand(stageDir, opts.Connection.Password)
+	hostSetupCmd := linuxHostSetupCommand(stageDir, opts.Connection.Password != "")
 	if i.local || opts.SecureCredentials {
 		hostSetupCmd = localLinuxHostSetupCommand(stageDir)
 	}

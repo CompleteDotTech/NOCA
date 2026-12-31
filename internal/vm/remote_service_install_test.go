@@ -79,7 +79,7 @@ func assertLinuxServiceInstall(t *testing.T, commands []string, uploadedLocalPat
 	if !strings.Contains(uploadedRemotePath, "noca-controllers-linux-x86_64-v0.0.60.tar.gz") {
 		t.Fatalf("uploadedRemotePath = %q, want archive name", uploadedRemotePath)
 	}
-	if !containsCommand(commands, "sudo install -d") ||
+	if !containsCommand(commands, "sudo -S -p '' install -d") ||
 		!containsCommand(commands, `-o "$(id -u)"`) ||
 		!containsCommand(commands, linuxServiceInstallRoot+"/0.0.60") {
 		t.Fatalf("commands = %#v, want persistent staging directory owned by the SSH user", commands)
@@ -93,11 +93,11 @@ func assertLinuxServiceInstall(t *testing.T, commands []string, uploadedLocalPat
 	if !containsCommand(commands, "./noca-host-setup.sh") {
 		t.Fatalf("commands = %#v, want Linux host setup script", commands)
 	}
-	if !containsCommand(commands, "sudo -S -E -p") {
-		t.Fatalf("commands = %#v, want sudo host setup using stdin password", commands)
+	if !containsCommand(commands, "sudo -A -E ./noca-host-setup.sh") {
+		t.Fatalf("commands = %#v, want sudo to authorize the named installer", commands)
 	}
-	if !containsCommand(commands, "secret") {
-		t.Fatalf("commands = %#v, want VM SSH password passed to sudo", commands)
+	if containsCommand(commands, "secret") {
+		t.Fatal("VM SSH password must not appear in installer commands")
 	}
 	if !containsCommand(commands, "./run_executables.sh") {
 		t.Fatalf("commands = %#v, want linux launcher", commands)
@@ -120,7 +120,7 @@ func assertLinuxServiceInstall(t *testing.T, commands []string, uploadedLocalPat
 	if !containsCommand(commands, "8000 8001 8002") {
 		t.Fatalf("commands = %#v, want service port verification", commands)
 	}
-	assertCommandOrder(t, commands, "sudo install -d", "tar -xzf", "./noca-host-setup.sh", "./run_executables.sh", "8000 8001 8002")
+	assertCommandOrder(t, commands, "sudo -S -p '' install -d", "tar -xzf", "./noca-host-setup.sh", "./run_executables.sh", "8000 8001 8002")
 }
 
 func TestRemoteServiceInstallerInstallLinuxConfiguresTLSForBrowserAndTerminal(t *testing.T) {
@@ -272,7 +272,7 @@ func TestRemoteServiceInstallerInstallLinuxWritesServiceAuthToken(t *testing.T) 
 	}
 }
 
-func TestRemoteServiceInstallerInstallReportsLinuxHostSetupOutput(t *testing.T) {
+func TestRemoteServiceInstallerInstallReportsLinuxHostSetupFailure(t *testing.T) {
 	installer := RemoteServiceInstaller{verifyPackage: fixtureServicePackageVerifier, LockServices: noOpServiceLock,
 		UploadText: testRemoteTextUpload,
 		Dial: func(context.Context, string, string, *ssh.ClientConfig) (sshClient, error) {
@@ -316,8 +316,9 @@ func TestRemoteServiceInstallerInstallReportsLinuxHostSetupOutput(t *testing.T) 
 	}
 	for _, want := range []string{
 		"run Linux host setup in /opt/noca/services/0.0.63",
-		"Process exited with status 1",
-		"setup output: sudo: authentication failure",
+		"host prerequisites",
+		"sudo permission for ./noca-host-setup.sh",
+		"output withheld",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Install() error = %v, want %q", err, want)

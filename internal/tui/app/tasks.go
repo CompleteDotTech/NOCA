@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/NVIDIA/NOCA/internal/termtext"
 	"github.com/NVIDIA/NOCA/internal/tui/state"
 	"github.com/NVIDIA/NOCA/internal/tui/ui"
 )
@@ -415,12 +416,13 @@ func (m tasksScreen) renderInspectorPane(width, height int, evts []state.BridgeE
 	cursor := m.runViewState(m.selectedRunID()).evtCursor
 	if cursor < len(evts) {
 		ev := evts[cursor]
-		b.WriteString(ui.Plain(fmt.Sprintf("evt: %s\nrun: %s\nphase: %s\nkind: %s\nterminal: %t\nexit_code: %d",
-			ev.EventID, ev.RunID, ev.Phase, ev.Kind, ev.Terminal, ev.ExitCode)))
+		meta := fmt.Sprintf("evt: %s\nrun: %s\nphase: %s\nkind: %s\nterminal: %t\nexit_code: %d",
+			ev.EventID, ev.RunID, ev.Phase, ev.Kind, ev.Terminal, ev.ExitCode)
+		b.WriteString(ui.Plain(termtext.Escape(meta)))
 		b.WriteString("\n\n")
 		b.WriteString(ui.PanelTitle("payload"))
 		b.WriteString("\n")
-		b.WriteString(ui.Plain(prettyJSON(ev.Payload, width-4)))
+		b.WriteString(ui.Plain(termtext.Escape(prettyJSON(ev.Payload, width-4))))
 	} else {
 		b.WriteString(ui.Muted("select an event (↑↓)"))
 	}
@@ -561,10 +563,15 @@ func bridgeLinesAround(evts []state.BridgeEvent, width, height, cursor int) stri
 	return strings.TrimRight(b.String(), "\n")
 }
 
+func bridgeEventText(e state.BridgeEvent) (id, kind, summary string) {
+	return termtext.Escape(e.EventID), termtext.Escape(e.Kind), termtext.Escape(summarizePayload(e.Payload))
+}
+
 func renderBridgeEventLine(e state.BridgeEvent, width int) string {
 	if width < 36 {
 		return ui.Plain(plainBridgeEventLine(e, width))
 	}
+	id, kind, summary := bridgeEventText(e)
 	tsW, idW, kindW := 12, 8, 20
 	payloadW := width - tsW - idW - kindW - 6
 	if payloadW < 0 {
@@ -573,17 +580,18 @@ func renderBridgeEventLine(e state.BridgeEvent, width int) string {
 	var b strings.Builder
 	b.WriteString(ui.Muted(padRight(e.Timestamp.Format("15:04:05.000"), tsW)))
 	b.WriteString("  ")
-	b.WriteString(ui.Plain(padRight(e.EventID, idW)))
+	b.WriteString(ui.Plain(padRight(id, idW)))
 	b.WriteString("  ")
-	b.WriteString(renderEventKind(e.Kind))
+	b.WriteString(renderEventKind(kind))
 	b.WriteString("  ")
-	b.WriteString(ui.Muted(padRight(summarizePayload(e.Payload), payloadW)))
+	b.WriteString(ui.Muted(padRight(summary, payloadW)))
 	return b.String()
 }
 
 func plainBridgeEventLine(e state.BridgeEvent, width int) string {
+	id, kind, summary := bridgeEventText(e)
 	if width < 36 {
-		return truncate(fmt.Sprintf("%s %s", e.Kind, summarizePayload(e.Payload)), width)
+		return truncate(kind+" "+summary, width)
 	}
 	tsW, idW, kindW := 12, 8, 20
 	payloadW := width - tsW - idW - kindW - 6
@@ -592,9 +600,9 @@ func plainBridgeEventLine(e state.BridgeEvent, width int) string {
 	}
 	line := fmt.Sprintf("%s  %s  %s  %s",
 		padRight(e.Timestamp.Format("15:04:05.000"), tsW),
-		padRight(e.EventID, idW),
-		padRight(e.Kind, kindW),
-		padRight(summarizePayload(e.Payload), payloadW),
+		padRight(id, idW),
+		padRight(kind, kindW),
+		padRight(summary, payloadW),
 	)
 	return truncate(line, width)
 }

@@ -107,6 +107,25 @@ func TestTailLogLinesReturnsMostRecentLines(t *testing.T) {
 	}
 }
 
+func TestSandboxLogTailEscapesTerminalControls(t *testing.T) {
+	t.Setenv("NOCA_CREDENTIAL_ROOT", t.TempDir())
+	dir := filepath.Join(config.Dir(), "simulated", "demo")
+	if err := os.MkdirAll(filepath.Join(dir, "executions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	input := "old\ncafé\t✓\nlast\x1b\x07\u009b\n"
+	if err := os.WriteFile(filepath.Join(dir, "container.log"), []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := runSandboxLogTail(&output, "demo", 2); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := output.String(), "café\t✓\nlast\\u001b\\u0007\\u009b\n"; got != want {
+		t.Fatalf("tail = %q, want %q", got, want)
+	}
+}
+
 func TestSandboxLogCommandDelegatesToRunner(t *testing.T) {
 	oldRunner := sandboxLogRunner
 	defer func() { sandboxLogRunner = oldRunner }()

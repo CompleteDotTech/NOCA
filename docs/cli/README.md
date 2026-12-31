@@ -795,6 +795,8 @@ The `noca sandbox log` command opens a TUI with:
 - **Search/filter** to find specific entries
 - **Auto-scroll** with toggle
 
+The viewer and `noca sandbox log --tail` display terminal control characters from logs as visible escapes. The JSON returned by `noca task logs` preserves the original field values when decoded.
+
 ### Sandbox model settings
 
 Automatic model selection requires no extra steps. For a regular native-agent
@@ -947,6 +949,10 @@ printf 'secret\n' | noca vm add \
 ```
 
 `--password-stdin` is the documented password path for non-interactive `vm add` because the password does not appear in argv, process listings, or wrapper command strings. For safer automation, pipe the value from a secret manager instead of typing the secret directly into shell history.
+
+For password-based remote Linux installation, NOCA sends the password through SSH standard input. During setup, a temporary sudo askpass helper reads it from a private pipe. The helper contains no password. Sudo runs `./noca-host-setup.sh` directly with its input closed, including when authorization is cached.
+
+NOCA withholds output from steps that receive the password. If staging fails, check the account’s sudo credentials and permissions. If host setup fails, check the host prerequisites and permission to run the installer with `sudo -E` before retrying.
 
 After `noca vm create` or `noca vm add`, the CLI prints a ready-to-copy `noca sandbox link <sandbox-name> <vm-name>` hint. That link controls the sticky `services.base_host` rewrite inside the sandbox.
 

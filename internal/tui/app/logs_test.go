@@ -275,19 +275,89 @@ func TestAdvancedLogLineFieldsRenderDeterministically(t *testing.T) {
 	}
 }
 
+func TestLogPanesEscapeTaskOutput(t *testing.T) {
+	line := state.LogLine{
+		Level: state.LogError, Source: state.SourceBridge, RunID: "run\x07",
+		Msg: "tool 雪\x1b", Fields: map[string]string{"field\x7f": "result\u009b"},
+	}
+	for name, got := range map[string]string{
+		"advanced": formatLine(line, false),
+		"lower":    formatLowerLogLine(line, 180),
+	} {
+		if strings.ContainsAny(got, "\x07\x7f\u009b") {
+			t.Errorf("%s has raw controls: %q", name, got)
+		}
+		for _, want := range []string{"tool 雪\\u001b", "run\\u0007", "field\\u007f=result\\u009b"} {
+			if !strings.Contains(stripANSI(got), want) {
+				t.Errorf("%s missing %q in %q", name, want, got)
+			}
+		}
+	}
+	screen := newLogsScreen()
+	screen.Resize(180, 12)
+	line.Fields, line.RunID = nil, ""
+	screen.IngestLogLine(line)
+	screen.IngestLogLine(state.LogLine{Source: state.SourceBridge, Level: state.LogInfo, Msg: "[fragment"})
+	got := stripANSI(screen.View(180, 12))
+	if !strings.Contains(got, "tool 雪\\u001b") || !strings.Contains(got, "[fragment") {
+		t.Fatalf("fragmented log text missing: %q", got)
+	}
+}
+
+func TestTaskLogLineLayoutAndStatus(t *testing.T) {
+	line := state.LogLine{Level: state.LogError, Source: state.SourceInference, Msg: "first\n雪\x07"}
+	logs := []state.LogLine{line}
+	screen := inferenceScreen{snap: state.Snapshot{Logs: logs}}
+	event := state.BridgeEvent{Kind: "task.failed", Terminal: true, Payload: map[string]any{"error": line.Msg}}
+	for name, got := range map[string]string{
+		"lower":     formatLowerLogLine(line, 120),
+		"status":    latestErrorFooterStatus(logs, 120, false),
+		"inference": screen.renderStatusLine(120),
+		"toast":     taskFailureToast(event),
+	} {
+		if strings.ContainsAny(got, "\n\x07") || !strings.Contains(got, "first 雪\\u0007") {
+			t.Errorf("%s should keep a single readable line: %q", name, got)
+		}
+	}
+	got := stripANSI(formatLine(line, false))
+	first, second, ok := strings.Cut(got, "\n")
+	if !ok || !strings.HasSuffix(strings.TrimSpace(first), "first") || strings.TrimSpace(second) != "雪\\u0007" {
+		t.Fatalf("log lost line break: %q", got)
+	}
+}
+
+func TestTaskEventViewsEscapeNestedToolOutput(t *testing.T) {
+	event := state.BridgeEvent{Kind: "tool.result", Payload: map[string]any{
+		"result": map[string]any{"text": "nested\x07"},
+	}}
+	for name, view := range map[string]string{
+		"live":      renderBridgeEventLine(event, 120),
+		"selected":  plainBridgeEventLine(event, 120),
+		"inspector": (tasksScreen{}).renderInspectorPane(120, 16, []state.BridgeEvent{event}),
+	} {
+		if strings.Contains(view, "\x07") || !strings.Contains(view, "nested\\u0007") {
+			t.Errorf("%s should quote nested controls: %q", name, view)
+		}
+	}
+}
+
 func TestAdvancedLogLineJSONModeRendersParseableJSON(t *testing.T) {
 	line := state.LogLine{
 		Time:   time.Date(2026, 5, 6, 1, 2, 3, 0, time.UTC),
 		Level:  state.LogWarn,
 		Source: state.SourceBridge,
 		RunID:  "run-json",
-		Msg:    `quoted "message"`,
+		Msg:    "quoted \"message\"\n雪\x1b\x7f\u009b",
 		Fields: map[string]string{
 			"path": `C:\tmp\quoted "value"`,
 		},
 	}
 
-	got := stripANSI(formatLine(line, true))
+	raw := formatLine(line, true)
+	if strings.ContainsAny(raw, "\x7f\u009b") {
+		t.Fatalf("raw control in JSON mode: %q", raw)
+	}
+	got := stripANSI(raw)
 
 	var fields map[string]string
 	if err := json.Unmarshal([]byte(got), &fields); err != nil {

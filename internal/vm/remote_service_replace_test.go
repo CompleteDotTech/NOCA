@@ -271,7 +271,7 @@ func TestSecureReplacementLeavesOtherInstallModesAlone(t *testing.T) {
 	for _, opts := range []InstallOptions{
 		{Package: ServicePackageRef{Platform: "unsupported"}},
 	} {
-		attempted, err := installer.stopServicesForInstall(t.Context(), &fakeSSHClient{}, opts, "stage")
+		attempted, err := installer.stopServicesForInstall(t.Context(), &fakeSSHClient{}, opts, &remoteInstallPlan{stageDir: "stage"})
 		if attempted || err != nil {
 			t.Fatalf("unexpected replacement: %v", err)
 		}

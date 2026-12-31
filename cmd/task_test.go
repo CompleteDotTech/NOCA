@@ -6,6 +6,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -247,7 +248,7 @@ func TestTaskLogsReadsCodexSQLiteEvents(t *testing.T) {
 		taskLogsCmd.Flags().Lookup("limit").Changed = false
 	})
 
-	fakeRuntime := &fakeGatewayRuntime{currentAgent: true, result: openshell.Result{Stdout: `{"command":"events","task_id":"task-1","ok":true,"data":{"events":[{"seq":1,"kind":"audit","data":{"message":"hello"}}]}}`}}
+	fakeRuntime := &fakeGatewayRuntime{currentAgent: true, result: openshell.Result{Stdout: `{"command":"events","task_id":"task-1","ok":true,"data":{"events":[{"seq":1,"kind":"audit","data":{"message":"hello\n雪\u001b\u007f\u009b"}}]}}`}}
 	resolveGatewayRuntime = func(stdout io.Writer) (gatewayCommandRunner, error) {
 		return fakeRuntime, nil
 	}
@@ -272,8 +273,17 @@ func TestTaskLogsReadsCodexSQLiteEvents(t *testing.T) {
 	}
 
 	output := stdout.String()
-	if !strings.Contains(output, "hello") {
-		t.Fatalf("stdout = %q", output)
+	if strings.ContainsAny(output, "\x1b\x7f\u009b") {
+		t.Fatalf("raw control in task logs: %q", output)
+	}
+	var result struct {
+		Events []struct{ Data map[string]string }
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Events) != 1 || result.Events[0].Data["message"] != "hello\n雪\x1b\x7f\u009b" {
+		t.Fatalf("task logs lost event content: %q", output)
 	}
 	got := strings.Join(fakeRuntime.args, " ")
 	if !strings.Contains(got, "run_with_harness.py") || !strings.Contains(got, "events") || !strings.Contains(got, "/runs") {

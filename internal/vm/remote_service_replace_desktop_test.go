@@ -134,7 +134,7 @@ func TestDesktopReplacementRejectsForeignMarkerBeforeStop(t *testing.T) {
 				}
 				return fmt.Sprintf(`{"version":"1.0.0","path":%q}`, foreign), nil
 			}}
-			attempted, err := installer.stopServicesForInstall(t.Context(), &fakeSSHClient{}, InstallOptions{Package: ServicePackageRef{Platform: platform}}, root+"/dev-1.2.3")
+			attempted, err := installer.stopServicesForInstall(t.Context(), &fakeSSHClient{}, InstallOptions{Package: ServicePackageRef{Platform: platform}}, &remoteInstallPlan{stageDir: root + "/dev-1.2.3"})
 			if err == nil || attempted {
 				t.Fatalf("foreign stage accepted: %v", err)
 			}

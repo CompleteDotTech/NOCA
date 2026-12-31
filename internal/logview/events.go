@@ -10,6 +10,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/NVIDIA/NOCA/internal/termtext"
 )
 
 const scannerBufferSize = 1024 * 1024
@@ -158,7 +160,7 @@ func FormatExecutionEventRow(event ExecutionEvent) string {
 	if event.Message != "" {
 		parts = append(parts, event.Message)
 	}
-	return strings.Join(parts, " ")
+	return termtext.Escape(strings.Join(parts, " "))
 }
 
 // BuildExecutionRun derives display metadata for one execution file.
@@ -241,7 +243,7 @@ func deriveExecutionSummary(events []ExecutionEvent) string {
 
 // FormatMergedExecutionEventRow renders a merged all-runs table row.
 func FormatMergedExecutionEventRow(row MergedExecutionEvent) string {
-	return row.ExecutionID + " " + FormatExecutionEventRow(row.Event)
+	return termtext.Escape(row.ExecutionID) + " " + FormatExecutionEventRow(row.Event)
 }
 
 // FormatExecutionEventDetails renders a structured detail view for one execution event.
@@ -268,6 +270,10 @@ func FormatExecutionEventDetails(executionID string, event ExecutionEvent) []str
 
 	lines = appendExecutionMap(lines, "Workflow Context:", event.WorkflowContext, "task_id")
 	lines = appendExecutionMap(lines, "Data:", event.Data, "")
+	// Escape after formatting to cover arbitrary nested data and map keys.
+	for i, line := range lines {
+		lines[i] = termtext.Escape(line)
+	}
 	return lines
 }
 

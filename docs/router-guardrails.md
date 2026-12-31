@@ -1,8 +1,38 @@
 # NeMo Guardrails input checks for the router
 
-The router can preflight the text of user input through a standalone NeMo Guardrails server before forwarding Chat Completions or Responses requests to a model. This is an opt-in deployment setting until the companion service is provisioned; once enabled, it applies to every chat-capability route by default. A `blocked` check returns HTTP 403. A `modified` check or a failed/unavailable check stops the request with HTTP 503 rather than forwarding the original text.
+When you enable NeMo Guardrails, the router checks user text before forwarding Chat Completions, Responses, and legacy Completions requests to a model. The same checks apply to streaming requests. A `blocked` decision returns HTTP 403. If the check fails, changes the text, or is unavailable, the router returns HTTP 503. In both cases the model provider receives no request.
+
+For legacy `/v1/completions` requests to a chat model, send a `prompt` string, a non-empty array of prompt strings, or a chat-style `messages` array. With checks enabled, the router returns HTTP 400 for mixed input formats or a `suffix` alongside `messages`. Image-only parser routes on this same endpoint remain outside the text policy.
 
 This initial integration checks text input only. It does not inspect model output, tool-call arguments, tool results, images, files, parser completions, or embeddings. Requests with non-text user content are rejected while the check is enabled. Requests with no user message (such as tool continuations) are not checked.
+
+The router checks each prompt in a batch separately, in order, using the same rules as a single prompt. For each check, it appends any non-empty `suffix` to that prompt after a newline. All checks share the configured guardrail timeout. If any prompt is blocked, the entire request returns HTTP 403. If a check fails or times out, the request returns HTTP 503. The provider receives the batch once, only after all checks pass.
+
+With guardrails enabled, a batch can require up to 128 checks and 25 MiB of checked UTF-8 text. The router counts the suffix and its preceding newline for each check. It skips a plain text prompt when both the prompt and suffix are empty or whitespace only. Decoded token prompts always count. If either limit is exceeded, the router returns HTTP 400 before contacting the guardrail service or provider. Split the batch into smaller requests.
+
+## Legacy token IDs
+
+A token ID has meaning only within a particular model’s vocabulary. To accept token IDs on a guarded legacy route, obtain the trusted local `.tiktoken` mergeable-rank file for the provider’s **exact model**. Verify its SHA-256 against a trusted release. Add a top-level `tokenizers` entry to `~/.noca/router.yaml` using the provider name, then the model name from the route. Replace both example names, the absolute path and checksum.
+
+```yaml
+tokenizers:
+  my-provider:
+    my-model:
+      file: /opt/noca/vocab/my-model.tiktoken
+      sha256: "<64 hexadecimal characters>"
+```
+
+The router reads the local file at startup or when it reloads `router.yaml`. It makes no network call to decode tokens. Each file must be a regular file up to 16 MiB with one base64 byte sequence and its decimal ID per line. Use the provider’s ordinary mergeable ranks only. Keep special and reserved IDs out of the table. After changing the vocabulary, update its checksum and reload the configuration.
+
+A single array of IDs becomes one string. A batch of arrays becomes an array of strings. The router checks each decoded prompt with its suffix, then sends the approved **text** to the provider. The provider may tokenize it differently, affecting token counts or log probabilities. Workloads that depend on exact token boundaries should account for this behavior.
+
+- Missing mappings, unknown IDs, non-integers, empty sequences and invalid UTF-8 return HTTP 400. The decoded request must fit the router’s 25 MiB request limit.
+- An unreadable, malformed or mismatched configured vocabulary returns HTTP 503 for token prompts. Ordinary text requests still receive their usual checks.
+- These errors stop the request before model dispatch. Routes with checks disabled retain their original input handling.
+
+## Large policy replies
+
+The router permits an echoed prompt plus bounded policy metadata. The response budget is 1 MiB plus six times the UTF-8 input byte count, capped at 50 MiB. This allows for JSON escapes. A passing decision must return the complete original text unchanged. An oversized, truncated or ambiguous reply, or extra data after the JSON object, returns HTTP 503 without a model request.
 
 ## Managed CLI commands
 

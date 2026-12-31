@@ -392,14 +392,15 @@ printf '%%b' "$service_lines"
 	return shellCommandPrefix + shellQuote(posixControllerExecutableResolver+script)
 }
 
-func linuxServiceStopCommand(stageDir string) string {
-	script := fmt.Sprintf(`set -eu
+func linuxListenerOwnershipScript(stageDir string) string {
+	return fmt.Sprintf(`set -eu
 stage=%s
 if ! command -v lsof >/dev/null 2>&1; then
   echo "lsof is required to inspect NOCA service listeners" >&2
   exit 1
 fi
 
+listeners_present=false
 assert_owned_listener() {
   port=$1
   executable=$2
@@ -412,13 +413,18 @@ assert_owned_listener() {
       echo "refusing to stop foreign listener on port $port: pid=$pid, path=$actual_path" >&2
       exit 1
     fi
+    listeners_present=true
   done
 }
 
 assert_owned_listener 8000 computer-interaction-service
 assert_owned_listener 8001 browser-use-service
 assert_owned_listener 8002 terminal-use-service
-secure_unit="noca-services-$(printf '%%s' "$stage" | sha256sum | cut -c1-16).service"
+`, shellQuote(stageDir))
+}
+
+func linuxServiceStopCommand(stageDir string) string {
+	script := linuxListenerOwnershipScript(stageDir) + `secure_unit="noca-services-$(printf '%s' "$stage" | sha256sum | cut -c1-16).service"
 if [ -s "$stage/$secure_unit" ]; then sudo -n systemctl stop "$secure_unit"; fi
 
 owned_pids=""
@@ -427,7 +433,7 @@ for proc_exe in /proc/[0-9]*/exe; do
   actual_path=$(readlink -f "$proc_exe" 2>/dev/null || true)
   case "$actual_path" in
     "$stage/computer-interaction-service"|"$stage/browser-use-service"|"$stage/terminal-use-service"|"$stage/computer_controller"|"$stage/browser_controller"|"$stage/terminal_controller")
-      pid=${proc_exe#/proc/}; pid=${pid%%/*}
+      pid=${proc_exe#/proc/}; pid=${pid%/*}
       owned_pids="$owned_pids $pid"
       ;;
   esac
@@ -435,14 +441,14 @@ done
 
 if [ -n "$owned_pids" ]; then
   kill $owned_pids 2>/dev/null || true
-  deadline=$(($(date +%%s)+5))
+  deadline=$(($(date +%s)+5))
   while true; do
     remaining=""
     for pid in $owned_pids; do
       if kill -0 "$pid" 2>/dev/null; then remaining="$remaining $pid"; fi
     done
     [ -z "$remaining" ] && break
-    [ "$(date +%%s)" -ge "$deadline" ] && break
+    [ "$(date +%s)" -ge "$deadline" ] && break
     sleep 1
   done
   for pid in $remaining; do
@@ -453,7 +459,7 @@ if [ -n "$owned_pids" ]; then
   done
 fi
 
-deadline=$(($(date +%%s)+5))
+deadline=$(($(date +%s)+5))
 while true; do
   occupied=""
   for port in 8000 8001 8002; do
@@ -467,14 +473,14 @@ while true; do
     esac
   done
   [ -z "$occupied$remaining" ] && break
-  if [ "$(date +%%s)" -ge "$deadline" ]; then
+  if [ "$(date +%s)" -ge "$deadline" ]; then
     echo "services did not stop: remaining PIDs:$remaining; occupied ports:$occupied" >&2
     exit 1
   fi
   sleep 0.1
 done
 printf 'NOCA_SERVICES_STOPPED=true\n'
-`, shellQuote(stageDir))
+`
 	return shellCommandPrefix + shellQuote(posixControllerExecutableResolver+script)
 }
 

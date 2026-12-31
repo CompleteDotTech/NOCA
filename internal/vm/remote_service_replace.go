@@ -11,7 +11,8 @@ import (
 	"strings"
 )
 
-func (i RemoteServiceInstaller) stopServicesForInstall(ctx context.Context, client sshClient, opts InstallOptions, destination string) (bool, error) {
+func (i RemoteServiceInstaller) stopServicesForInstall(ctx context.Context, client sshClient, opts InstallOptions, plan *remoteInstallPlan) (bool, error) {
+	destination := plan.stageDir
 	platform := opts.Package.Platform
 	if isMacOSServicePlatform(platform) || platform == "windows" {
 		stages, err := i.replacementStages(ctx, client, platform, destination)
@@ -33,9 +34,65 @@ func (i RemoteServiceInstaller) stopServicesForInstall(ctx context.Context, clie
 		if err != nil {
 			return false, err
 		}
+		if err := i.prepareLinuxReplacement(ctx, client, opts, plan, stages[len(stages)-1]); err != nil {
+			return false, err
+		}
 		return i.stopLegacyLinuxReplacement(ctx, client, stages)
 	}
 	return i.stopSecureLinuxReplacement(ctx, client, platform, destination, opts.Progress)
+}
+
+// Run the standalone prerequisite installer while existing controllers still
+// serve requests. The stop command checks listener ownership again after setup.
+func (i RemoteServiceInstaller) prepareLinuxReplacement(ctx context.Context, client sshClient, opts InstallOptions, plan *remoteInstallPlan, current string) error {
+	if !i.usesInstallPassword(opts) || plan.hostSetupCmd == "" {
+		return nil
+	}
+	script := linuxSetupCheckScript(current, plan.stageDir)
+	output, err := i.runCommand()(ctx, client, shellCommandPrefix+shellQuote(script))
+	if err != nil {
+		return fmt.Errorf("inspect controller listeners before host setup: %w", err)
+	}
+	if strings.TrimSpace(output) == "" {
+		return nil // Fresh installation. Extract the package just once.
+	}
+	if _, err := i.runCommand()(ctx, client, stageLinuxSetupCommand(plan.stageDir, plan.remoteArchive)); err != nil {
+		return fmt.Errorf("prepare Linux host setup before stopping controllers: %w", err)
+	}
+	if err := i.runRemoteHostSetup(ctx, client, opts, *plan); err != nil {
+		return err
+	}
+	plan.hostSetupCmd = "" // Do not run setup again after stopping the services.
+	return nil
+}
+
+// A failed attempt can leave an installer even with no listeners or active
+// marker. Inspect the destination for it, including dangling symlinks.
+func linuxSetupCheckScript(current, destination string) string {
+	return posixControllerExecutableResolver + linuxListenerOwnershipScript(current) + fmt.Sprintf(`
+setup=%s
+if [ "$listeners_present" = true ] || [ -e "$setup" ] || [ -L "$setup" ]; then
+  echo NOCA_SETUP_REQUIRED
+fi`, shellQuote(path.Join(destination, "noca-host-setup.sh")))
+}
+
+// Keep the exact path authorized by sudoers. Extract into an empty directory
+// so a missing archive member can never select an old installer. GNU tar's
+// --no-anchored accepts both ./name and name. Only a root-level file is used.
+func stageLinuxSetupCommand(stage, archive string) string {
+	return fmt.Sprintf(`set -eu
+cd %s
+tmp=$(mktemp -d .noca-setup.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+name=noca-host-setup.sh
+tar -xzf %s -C "$tmp" --no-anchored --no-recursion "$name"
+test ! -L "$tmp/$name"
+test -f "$tmp/$name"
+test -s "$tmp/$name"
+test -x "$tmp/$name"
+test ! -L "$name"
+mv -fT -- "$tmp/$name" "$name"`, shellQuote(stage), shellQuote(archive))
 }
 
 // Called under the installation lock, after verification, preflight and upload,

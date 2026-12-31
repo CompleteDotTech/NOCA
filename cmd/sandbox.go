@@ -27,6 +27,7 @@ import (
 	"github.com/NVIDIA/NOCA/internal/sandbox"
 	"github.com/NVIDIA/NOCA/internal/sandboxcfg"
 	"github.com/NVIDIA/NOCA/internal/sandboxpkg"
+	"github.com/NVIDIA/NOCA/internal/termtext"
 	"github.com/NVIDIA/NOCA/internal/vm"
 )
 
@@ -403,7 +404,7 @@ func runSandboxLogTail(stdout io.Writer, target string, limit int) error {
 		return err
 	}
 	for _, line := range tailLogLines(data.ContainerLines, limit) {
-		if _, err := fmt.Fprintln(stdout, line); err != nil {
+		if _, err := fmt.Fprintln(stdout, termtext.Escape(line)); err != nil {
 			return err
 		}
 	}

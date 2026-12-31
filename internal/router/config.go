@@ -20,14 +20,15 @@ import (
 
 // Config is the top-level router configuration.
 type Config struct {
-	Listen     string              `yaml:"listen"`
-	PublicURL  string              `yaml:"public_url,omitempty"`
-	Guardrails GuardrailsConfig    `yaml:"guardrails,omitempty"`
-	Routes     map[string]Route    `yaml:"routes"`
-	Providers  map[string]Provider `yaml:"providers"`
+	Listen     string                                `yaml:"listen"`
+	PublicURL  string                                `yaml:"public_url,omitempty"`
+	Guardrails GuardrailsConfig                      `yaml:"guardrails,omitempty"`
+	Routes     map[string]Route                      `yaml:"routes"`
+	Providers  map[string]Provider                   `yaml:"providers"`
+	Tokenizers map[string]map[string]TokenizerConfig `yaml:"tokenizers,omitempty"`
 }
 
-// GuardrailsConfig configures the input check applied to chat and Responses requests.
+// GuardrailsConfig configures the input check applied to text inference requests.
 // The Guardrails service must be independent of this router to avoid recursion.
 type GuardrailsConfig struct {
 	Enabled        bool   `yaml:"enabled"`
@@ -43,6 +44,7 @@ type Route struct {
 	Model      string `yaml:"model"`
 	Capability string `yaml:"capability,omitempty"`
 	Timeout    int    `yaml:"timeout"`
+	vocabulary *tokenVocabulary
 }
 
 // Provider describes a backend AI provider.
